@@ -13,6 +13,7 @@ export function createSkillsCliFixture(workspace) {
     names: { mattpocock: ['tdd', 'code-review'], ssre2: ['ssre2-design', 'ssre2-review'], bundled: ['amirc-research'] },
     failSource: false,
     failAfter: Infinity,
+    crash: false,
     removeAfter: Infinity,
     generation: 'first',
     afterWrite: undefined,
@@ -55,6 +56,8 @@ export function createSkillsCliFixture(workspace) {
     assert.deepEqual(args.slice(-INSTALL_FLAGS.length), INSTALL_FLAGS);
     assert.ok(args.includes('--skill'));
     assert.ok(!args.includes('--all'));
+    // 模拟 CLI 异常退出：非零退出码且标准输出为空
+    if (state.crash) return { code: 1, stdout: '', failed: false };
     const selection = args.slice(args.indexOf('--skill') + 1, args.indexOf('--agent'));
     if (!selection.includes('*')) names = names.filter(name => selection.includes(name));
     const results = [];

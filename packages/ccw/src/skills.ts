@@ -370,8 +370,7 @@ async function refresh(
           { env: cliEnvironment(ctx), ...(signal ? { signal } : {}) },
         );
         receipt = commandReceipt(result, 'skill-command-failed');
-        const entries: unknown = JSON.parse(result.stdout);
-        if (!Array.isArray(entries)) throw new Error('skill-cli-output-invalid');
+        const entries = cliEntries(result.stdout, receipt.failure === null);
         await verify(async () => {
           for (const entry of entries) {
             if (!isObject(entry) || entry.status !== 'installed') continue;
@@ -423,6 +422,27 @@ async function refresh(
     action: targets.some(target => target.before !== null) ? 'update' : 'install',
     skillDirectories: targets.map(target => target.directory),
   };
+}
+
+/**
+ * 解析技能 CLI 输出的成员数组
+ *
+ * @param stdout - 命令标准输出
+ * @param commandSucceeded - 命令是否成功返回
+ * @returns 成员数组；命令已失败且输出不可解析时为空数组，沿用命令报告的问题码
+ * @throws Error - 命令成功但输出不是 JSON 数组时抛出 skill-cli-output-invalid
+ */
+function cliEntries(stdout: string, commandSucceeded: boolean): readonly unknown[] {
+  let entries: unknown;
+  try {
+    entries = JSON.parse(stdout);
+  } catch {
+    entries = undefined;
+  }
+  if (Array.isArray(entries)) return entries;
+  // 命令已失败时输出可能不完整，沿用命令报告的问题码
+  if (commandSucceeded) throw new Error('skill-cli-output-invalid');
+  return [];
 }
 
 function cliEnvironment(ctx: Context) {

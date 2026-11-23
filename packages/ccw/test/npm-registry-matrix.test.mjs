@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { test } from 'node:test';
 import { createTestEnvironment, fail, ok, npmConfig } from './test-environment.mjs';
+import { compareVersions } from '../dist/npm-registry.js';
 
 const npmOf = (scenario, command) => scenario.calls.filter(call => call.kind === 'npm' && call.target === command);
 const registryOf = args => option(args, '--registry');
@@ -59,7 +60,7 @@ const viewResult = outcome =>
 
 async function createNpmScenario(
   testContext,
-  { configuredView = 'ok', mirrorView = 'ok', install = 'ok', installed = false } = {},
+  { configuredView = 'ok', mirrorView = 'ok', install = 'ok', installed = false, installedVersion = '2.0.1' } = {},
 ) {
   const workspace = await createTestEnvironment(testContext, { seed: { settings: {}, state: {} } });
   const binary = path.join(workspace.cclineRoot, process.platform === 'win32' ? 'ccline.exe' : 'ccline');
@@ -68,7 +69,7 @@ async function createNpmScenario(
   const world = npmPackage({
     name: PACKAGE,
     npmRoot,
-    version: installed ? '2.0.1' : null,
+    version: installed ? installedVersion : null,
     view: args => viewResult(registryOf(args) === MIRROR ? mirrorView : configuredView),
     install: async () => {
       if (install === 'fail') return fail();
@@ -118,7 +119,7 @@ test('安装 CCometixLine：复用镜像与查询期限', async testContext => {
   assert.equal(scopedRegistryOf(installs[0].args, '@cometix'), MIRROR);
   assert.ok(installs[0].args.includes('--fetch-retries=1'));
   assert.ok(installs[0].args.includes('--fetch-timeout=30000'));
-  assert.ok(npmOf(scenario, 'ls').every(call => call.options?.timeoutMs > 0 && call.options.timeoutMs <= 5_000));
+  assert.ok(npmOf(scenario, 'ls').every(call => call.options?.timeoutMs > 0 && call.options.timeoutMs <= 30_000));
 });
 
 test('Claude npm 自动更新：固定 stable 版本', async testContext => {
@@ -203,6 +204,68 @@ test('卸载 CCometixLine：限时读取 npm 记录', async testContext => {
     localReads.every(call => call.options?.timeoutMs === 5_000),
     JSON.stringify(localReads),
   );
+});
+
+test('npm 读取时限由所在作用域决定：派发前为观察时限，最终核验时与版本探测共用核验预算', async testContext => {
+  const scenario = await createNpmScenario(testContext);
+  const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'ccline' }] });
+  let dispatchAt = -1;
+  let finalFrom = scenario.calls.length;
+  const result = await scenario.ccw.apply(plan.id, undefined, event => {
+    // 一个条目可多次派发；派发前指首次派发之前
+    if (event.kind === 'started' && dispatchAt === -1) dispatchAt = scenario.calls.length;
+    if (event.kind === 'checked') finalFrom = scenario.calls.length;
+  });
+  assert.equal(result.state, 'done', JSON.stringify(result));
+  assert.ok(dispatchAt > 0, '应有派发');
+  const isRead = call => call.kind === 'npm' && ['ls', 'root'].includes(call.target);
+  const isProbe = call => call.kind === 'execute' && call.args.includes('--version');
+  const observed = scenario.calls.slice(0, dispatchAt).filter(isRead);
+  assert.ok(observed.length > 0, '派发前应有 npm 读取');
+  for (const call of observed) assert.equal(call.options.timeoutMs, 5_000, JSON.stringify(call));
+  const final = scenario.calls.slice(finalFrom);
+  const reads = final.filter(isRead);
+  const probes = final.filter(isProbe);
+  assert.ok(reads.length > 0 && probes.length > 0, JSON.stringify(final));
+  for (const call of [...reads, ...probes])
+    assert.ok(call.options.timeoutMs > 5_000 && call.options.timeoutMs <= 30_000, JSON.stringify(call));
+});
+
+// 版本先后：降级保护依赖全序比较
+for (const [left, right, sign] of [
+  ['2.1.1-beta', '2.1.0', 1],
+  ['2.1.1-beta', '2.1.1', -1],
+  ['2.1.1-beta.2', '2.1.1-beta.11', -1],
+  ['2.1.1-1', '2.1.1-beta', -1],
+  ['2.1.1-beta', '2.1.1-beta.1', -1],
+  ['2.1.1-alpha.beta', '2.1.1-beta', -1],
+  ['2.1.1-rc.1', '2.1.1', -1],
+  ['2.1.1+build.5', '2.1.1', 0],
+  ['2.1.1', '2.1.1', 0],
+  ['10.0.0', '9.0.0', 1],
+  ['2.0.1', '2.0.1-beta', 1],
+])
+  test(`比较版本：${left} 对 ${right}`, () => {
+    assert.equal(Math.sign(compareVersions(left, right)), sign);
+  });
+
+test('比较版本：不是版本号时拒绝，不返回 NaN', () => {
+  for (const value of ['latest', '2.2', '2.1.1 beta', ''])
+    assert.throws(() => compareVersions(value, '2.1.0'), /invalid-npm-result/);
+});
+
+test('已安装较新的预发布版本：保留而不降级到 latest', async testContext => {
+  const scenario = await createNpmScenario(testContext, { installed: true, installedVersion: '2.0.2-beta' });
+  const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'ccline' }] });
+  assert.equal(plan.items[0]?.problem, 'newer-version-preserved', JSON.stringify(plan));
+  assert.equal(npmOf(scenario, 'install').length, 0);
+});
+
+test('已安装较早的预发布版本：可更新到同号正式版本', async testContext => {
+  const scenario = await createNpmScenario(testContext, { installed: true, installedVersion: '2.0.1-beta' });
+  const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'ccline' }] });
+  assert.equal(plan.items[0]?.problem, null, JSON.stringify(plan));
+  assert.equal((await scenario.ccw.apply(plan.id)).state, 'done');
 });
 
 // 配置源与镜像的选择边界

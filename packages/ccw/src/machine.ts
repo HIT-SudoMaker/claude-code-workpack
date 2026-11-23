@@ -12,7 +12,8 @@ export interface CommandResult {
   readonly code: number | null;
   readonly stdout: string;
   readonly failed: boolean;
-  readonly reason?: 'npm-not-found';
+  /** 未取得命令自身退出结果的原因：npm 不可用，或命令被取消信号终止 */
+  readonly reason?: 'npm-not-found' | 'cancelled';
 }
 /** 目录直属条目的类型与字节大小 */
 interface FileEntry {
@@ -80,7 +81,7 @@ export interface Machine {
    * 流式计算普通文件的 SHA-256 摘要
    *
    * @param file - 待读取的普通文件路径
-   * @param signal - 可选取消信号；已取消时抛出其 reason，流式读取时也会响应取消
+   * @param signal - 可选取消信号；已取消时以 cancelled 拒绝，流式读取时也会响应取消
    * @returns 十六进制摘要；路径不存在时为 null
    * @throws 文件类型不符、读取失败或信号取消时 Promise 拒绝
    */
@@ -106,7 +107,7 @@ export interface Machine {
    *
    * @param args - 传给 npm 的参数，不经过 shell 展开
    * @param options - 环境、工作目录、默认 5 分钟时限与取消信号
-   * @returns 退出码与标准输出；解析失败、进程失败、超时或取消通过失败结果返回
+   * @returns 退出码与标准输出；解析失败、进程失败、超时或取消通过失败结果返回，取消与 npm 缺失另由 reason 标明
    * @throws Error - 固定入口或内容变化时以 npm-changed 拒绝 Promise；本实例不会改用新的 npm 身份
    */
   npm(args: readonly string[], options?: CommandOptions): Promise<CommandResult>;
@@ -121,7 +122,7 @@ export interface Machine {
    * 计算文件、目录树或链接目标文本的 SHA-256 摘要，不跟随链接
    *
    * @param file - 待核验的文件、目录或链接路径
-   * @param signal - 可选取消信号；已取消时抛出其 reason，遍历及文件读取期间也会检查
+   * @param signal - 可选取消信号；已取消时以 cancelled 拒绝，遍历及文件读取期间也会检查
    * @returns 十六进制摘要；路径不存在时为 null
    * @throws 遇到特殊文件、读取失败或信号取消时 Promise 拒绝
    */
@@ -174,7 +175,7 @@ export interface Machine {
    * @param executable - 可执行文件名或路径；Windows 的 .ps1 文件与 scoop 可通过 PowerShell 执行
    * @param args - 传给进程的参数，不经过 shell 展开
    * @param options - 环境覆盖、工作目录、交互模式、时限与取消信号
-   * @returns 退出码与捕获的标准输出；进程错误、超时、取消或输出超限通常以 failed 返回
+   * @returns 退出码与捕获的标准输出；进程错误、超时、取消或输出超限通常以 failed 返回，取消另由 reason 标明
    * @throws 启动准备或终端交接失败时可同步抛出或拒绝 Promise
    * @remarks 非交互标准输出上限为 1 MiB，标准错误不进入结果；交互执行继承终端流
    * 默认时限为非交互 5 分钟、交互 15 分钟；非零退出码须结合 succeeded 判断
@@ -588,12 +589,13 @@ export function createMachine(
           options,
         );
       } catch (error) {
-        if (errorCode(error) === 'npm-changed') throw error;
+        const code = errorCode(error);
+        if (code === 'npm-changed') throw error;
         return {
           code: null,
           stdout: '',
           failed: true,
-          ...(errorCode(error) === 'npm-not-found' ? { reason: 'npm-not-found' as const } : {}),
+          ...(code === 'npm-not-found' || code === 'cancelled' ? { reason: code } : {}),
         };
       }
     },
@@ -666,13 +668,24 @@ async function read(file: string): Promise<string | null> {
   return fs.readFile(file, 'utf8');
 }
 
+/** 读取期间的取消统一以 cancelled 拒绝，不泄漏中止信号的内部错误码 */
+async function unlessCancelled<T>(signal: AbortSignal | undefined, read: () => Promise<T>): Promise<T> {
+  if (signal?.aborted) throw new Error('cancelled');
+  try {
+    return await read();
+  } catch (error) {
+    throw signal?.aborted ? new Error('cancelled', { cause: error }) : error;
+  }
+}
+
 async function fingerprint(file: string, signal?: AbortSignal): Promise<string | null> {
-  signal?.throwIfAborted();
-  const stat = await fileStat(file);
-  if (stat === null) return null;
-  const hash = createHash('sha256');
-  await pipeline(createReadStream(file), hash, { signal });
-  return hash.digest('hex');
+  return unlessCancelled(signal, async () => {
+    const stat = await fileStat(file);
+    if (stat === null) return null;
+    const hash = createHash('sha256');
+    await pipeline(createReadStream(file), hash, { signal });
+    return hash.digest('hex');
+  });
 }
 
 async function editJson(file: string, edit: (value: Record<string, unknown>) => void) {
@@ -713,20 +726,21 @@ async function entries(directory: string): Promise<readonly FileEntry[]> {
 }
 
 async function treeStamp(file: string, signal?: AbortSignal): Promise<string | null> {
-  signal?.throwIfAborted();
-  try {
-    const stat = await fs.lstat(file);
-    const hash = createHash('sha256');
-    if (stat.isSymbolicLink()) return hash.update(`link:${await fs.readlink(file)}`).digest('hex');
-    if (stat.isFile()) return fingerprint(file, signal);
-    if (!stat.isDirectory()) throw new Error('special-file');
-    for (const entry of await entries(file))
-      hash.update(`${entry.name}\0${await treeStamp(path.join(file, entry.name), signal)}\0`);
-    return hash.digest('hex');
-  } catch (error) {
-    if (errorCode(error) === 'ENOENT') return null;
-    throw error;
-  }
+  return unlessCancelled(signal, async () => {
+    try {
+      const stat = await fs.lstat(file);
+      const hash = createHash('sha256');
+      if (stat.isSymbolicLink()) return hash.update(`link:${await fs.readlink(file)}`).digest('hex');
+      if (stat.isFile()) return fingerprint(file, signal);
+      if (!stat.isDirectory()) throw new Error('special-file');
+      for (const entry of await entries(file))
+        hash.update(`${entry.name}\0${await treeStamp(path.join(file, entry.name), signal)}\0`);
+      return hash.digest('hex');
+    } catch (error) {
+      if (errorCode(error) === 'ENOENT') return null;
+      throw error;
+    }
+  });
 }
 
 async function removeFile(file: string, expectedFingerprint: string) {
@@ -890,7 +904,7 @@ async function run(
   cwd: string,
   options: CommandOptions = {},
 ): Promise<CommandResult> {
-  if (options.signal?.aborted) return { code: null, stdout: '', failed: true };
+  if (options.signal?.aborted) return { code: null, stdout: '', failed: true, reason: 'cancelled' };
   if (process.platform === 'win32') {
     if (path.extname(executable).toLowerCase() === '.ps1' || executable === 'scoop') {
       const candidates =
@@ -923,6 +937,7 @@ async function run(
     let sizeBytes = 0;
     let hasFailed = false;
     let isStopping = false;
+    let isCancelled = false;
     const decoder = new StringDecoder('utf8');
     let forceStop: ReturnType<typeof setTimeout> | undefined;
     const stop = () => {
@@ -968,8 +983,13 @@ async function run(
       stop,
       options.timeoutMs ?? (options.isInteractive ? INTERACTIVE_COMMAND_TIMEOUT_MS : COMMAND_TIMEOUT_MS),
     );
-    options.signal?.addEventListener('abort', stop, { once: true });
-    if (options.signal?.aborted) stop();
+    // 只有取消信号触发的终止记为 cancelled；超时与输出超限仍按失败处理
+    const abort = () => {
+      isCancelled = true;
+      stop();
+    };
+    options.signal?.addEventListener('abort', abort, { once: true });
+    if (options.signal?.aborted) abort();
     child.stdout?.on('data', (chunk: Buffer) => {
       sizeBytes += chunk.length;
       if (sizeBytes > OUTPUT_LIMIT_BYTES) stop();
@@ -985,8 +1005,8 @@ async function run(
       if (sizeBytes <= OUTPUT_LIMIT_BYTES) stdout += decoder.end();
       clearTimeout(timer);
       clearTimeout(forceStop);
-      options.signal?.removeEventListener('abort', stop);
-      resolve({ code, stdout, failed: hasFailed });
+      options.signal?.removeEventListener('abort', abort);
+      resolve({ code, stdout, failed: hasFailed, ...(isCancelled ? { reason: 'cancelled' as const } : {}) });
     });
   });
 }

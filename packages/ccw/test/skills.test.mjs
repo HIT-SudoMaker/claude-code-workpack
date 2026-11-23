@@ -186,6 +186,17 @@ test('CLI 移除一部分后失败，保留真实结果并能继续重装', asyn
   assert.equal(Object.keys(await scenario.read(scenario.records)).length, 2);
 });
 
+test('CLI 异常退出且没有输出：报告 CLI 安装失败，不改写为原因未知', async testContext => {
+  const scenario = await createSkillsScenario(testContext);
+  scenario.state.crash = true;
+  const result = await scenario.apply(['skill-set:mattpocock']);
+  assert.equal(result.state, 'failed');
+  const codes = result.items[0].effects.map(effect => effect.code);
+  assert.ok(codes.includes('skill-command-failed'), JSON.stringify(result));
+  assert.ok(!codes.includes('operation-failed'), JSON.stringify(result));
+  assert.equal(await exists(path.join(scenario.claudeRoot, 'skills/tdd')), false);
+});
+
 test('预览后来源记录或目录改变，执行前拒绝清理', async testContext => {
   const scenario = await createSkillsScenario(testContext);
   await scenario.apply(['skill-set:mattpocock']);

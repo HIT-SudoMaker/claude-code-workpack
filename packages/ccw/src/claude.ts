@@ -2,7 +2,7 @@ import { prepareDefaultSettings } from './settings.js';
 import { knownTitle } from './management-catalog.js';
 import type { Context, Domain, Inspection, Prepared, Selection } from './model.js';
 import path from 'node:path';
-import { isObject } from './machine.js';
+import { READ_COMMAND_TIMEOUT_MS, isObject } from './machine.js';
 import { claudeRunning } from './claude-program.js';
 import { isExactVersion, NPM_OFFICIAL, resolveNpmView } from './npm-registry.js';
 import type { NpmResolution } from './npm-registry.js';
@@ -18,8 +18,6 @@ import type { ClaudeProgram } from './claude-program.js';
 import { npmProgram } from './program-operations.js';
 import { step, sequence } from './work.js';
 import { kindOf } from './model.js';
-
-const STABLE_METADATA_TIMEOUT_MS = 5_000;
 
 /**
  * 管理 Claude Code 程序
@@ -153,7 +151,7 @@ async function stableClaudeVersion(ctx: Context): Promise<NpmResolution<string>>
   try {
     const metadata: unknown = JSON.parse(
       await ctx.machine.fetchText(`${NPM_OFFICIAL}/@anthropic-ai%2Fclaude-code/stable`, {
-        timeoutMs: STABLE_METADATA_TIMEOUT_MS,
+        timeoutMs: READ_COMMAND_TIMEOUT_MS,
       }),
     );
     if (!isObject(metadata)) throw new Error('invalid-release');

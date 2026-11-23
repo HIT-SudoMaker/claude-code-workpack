@@ -2,7 +2,7 @@ import path from 'node:path';
 import { isObject } from './machine.js';
 import { normalizePath, success } from './model.js';
 import type { Context } from './model.js';
-import { NPM_READ_TIMEOUT_MS } from './npm-registry.js';
+import { isVersion } from './npm-registry.js';
 
 /** 冻结一次 npm 操作使用的全局安装目录、显式参数与可执行身份 */
 export interface FrozenNpmScope {
@@ -62,11 +62,10 @@ export async function verifyNpmScope(ctx: Context, scope: FrozenNpmScope) {
  * @returns 已校验的版本；包未登记、确认全局目录缺失或默认检查中 npm 缺失时返回 null
  * @throws Error - 指定范围时 npm 缺失、命令失败、安装记录异常或版本字段无效时拒绝 Promise
  * @remarks 退出码 1 仍需检查返回记录，不单凭非零退出码判定失败；版本记录不证明入口存在
+ * 读取时限取自当前读取作用域
  */
 export async function npmVersion(ctx: Context, name: string, root?: string): Promise<string | null> {
-  const result = await ctx.machine.npm(['ls', '-g', ...npmScopeArgs(ctx, root), '--depth=0', '--json', name], {
-    timeoutMs: NPM_READ_TIMEOUT_MS,
-  });
+  const result = await ctx.machine.npm(['ls', '-g', ...npmScopeArgs(ctx, root), '--depth=0', '--json', name]);
   if (result.reason === 'npm-not-found') {
     if (root !== undefined) throw new Error('npm-not-found');
     return null;
@@ -97,8 +96,7 @@ export async function npmVersion(ctx: Context, name: string, root?: string): Pro
   if (!isObject(npmResult.dependencies)) throw new Error('invalid-npm-result');
   const entry = npmResult.dependencies[name];
   if (entry === undefined) return null;
-  if (!isObject(entry) || typeof entry.version !== 'string' || !/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(entry.version))
-    throw new Error('invalid-npm-result');
+  if (!isObject(entry) || !isVersion(entry.version)) throw new Error('invalid-npm-result');
   return entry.version;
 }
 
@@ -118,11 +116,10 @@ export function samePath(ctx: Context, left: string, right: string) {
  * @param expected - 已确认的包目录；省略时读取当前默认范围
  * @returns npm 返回的绝对包目录，不创建或修改目录
  * @throws Error - npm 不可用、查询失败或返回路径无效时拒绝
+ * @remarks 读取时限取自当前读取作用域
  */
 export async function npmGlobalRoot(ctx: Context, expected?: string) {
-  const result = await ctx.machine.npm(['root', '-g', ...npmScopeArgs(ctx, expected)], {
-    timeoutMs: NPM_READ_TIMEOUT_MS,
-  });
+  const result = await ctx.machine.npm(['root', '-g', ...npmScopeArgs(ctx, expected)]);
   if (result.reason === 'npm-not-found') throw new Error('npm-not-found');
   const root = success(result).trim();
   if (!path.isAbsolute(root) || /[\r\n]/.test(root)) throw new Error('invalid-npm-root');

@@ -1,4 +1,4 @@
-import { errorCode, succeeded } from './machine.js';
+import { errorCode, READ_COMMAND_TIMEOUT_MS, succeeded } from './machine.js';
 import type { ReadMachine } from './machine.js';
 
 /** npm 公开来源输入；null 在查询时表示读取当前配置，在卸载计划中表示无需来源 */
@@ -15,23 +15,42 @@ export interface NpmResolution<T> {
 const NPM_MIRROR = 'https://registry.npmmirror.com';
 /** npm 官方公共注册表 */
 export const NPM_OFFICIAL = 'https://registry.npmjs.org';
-/** npm 只读子进程的最长等待时间，单位为毫秒 */
-export const NPM_READ_TIMEOUT_MS = 5_000;
 
 const NPM_AUDIT_FREE = ['--no-audit', '--no-fund'] as const;
 /** Claude 与 CCometixLine 所需的安装期脚本开关，集中维护该固定策略 */
 export const NPM_ENABLE_SCRIPTS = ['--ignore-scripts=false'] as const;
-const QUERY_FLAGS = ['--fetch-retries=0', '--fetch-timeout=4000'] as const;
-const INSTALL_FLAGS = ['--fetch-retries=1', '--fetch-timeout=30000'] as const;
+/** npm 在 CCW 终止查询进程前自行放弃网络请求的余量 */
+const NPM_EXIT_MARGIN_MS = 1_000;
+// 查询时限须短于 CCW 的观察时限，让 npm 自行超时退出，而不是被终止
+const QUERY_FETCH_TIMEOUT_MS = READ_COMMAND_TIMEOUT_MS - NPM_EXIT_MARGIN_MS;
+const INSTALL_FETCH_TIMEOUT_MS = 30_000;
+const QUERY_FLAGS = ['--fetch-retries=0', `--fetch-timeout=${QUERY_FETCH_TIMEOUT_MS}`] as const;
+const INSTALL_FLAGS = ['--fetch-retries=1', `--fetch-timeout=${INSTALL_FETCH_TIMEOUT_MS}`] as const;
+
+/** 三段数字版本，可带预发布或构建后缀 */
+const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/;
+
+/** 三段数字核心与预发布标识；构建后缀不参与先后比较 */
+interface ParsedVersion {
+  readonly core: readonly [number, number, number];
+  readonly prerelease: readonly (number | string)[];
+}
 
 /**
- * 判断输入是否为不含前后缀的三段数字版本号
+ * 判断输入是否为可比较的版本：三段数字，可带预发布或构建后缀
+ *
+ * @param value - 待校验的边界数据
+ * @returns 是否为版本字符串
+ */
+export const isVersion = (value: unknown): value is string => typeof value === 'string' && VERSION_PATTERN.test(value);
+
+/**
+ * 判断输入是否为不含预发布或构建后缀的三段数字版本号
  *
  * @param value - 待校验的边界数据
  * @returns 是否可收窄为精确版本字符串
  */
-export const isExactVersion = (value: unknown): value is string =>
-  typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value);
+export const isExactVersion = (value: unknown): value is string => isVersion(value) && !/[-+]/.test(value);
 
 /**
  * 从当前 npm 来源及镜像查询并校验元数据
@@ -42,6 +61,7 @@ export const isExactVersion = (value: unknown): value is string =>
  * @returns 首个有效值及来源；npm 不可用或全部查询无效时为 null
  * @throws Error - 来源配置或地址无法确认、配置查询拒绝或 npm 身份变化时拒绝
  * @remarks 单次查询失败或内容无效时尝试镜像；返回来源供安装绑定，不修改 npm 配置
+ * 单个查询的时限取自当前读取作用域
  */
 export async function resolveNpmView<T>(
   machine: Pick<ReadMachine, 'npm'>,
@@ -54,7 +74,7 @@ export async function resolveNpmView<T>(
     if (registry === null) return null;
     const args = ['view', packageSpec, field, '--json', ...QUERY_FLAGS, ...registryFlags(registry, packageSpec)];
     try {
-      const result = await machine.npm(args, { timeoutMs: NPM_READ_TIMEOUT_MS });
+      const result = await machine.npm(args);
       if (!succeeded(result)) continue;
       const value = parse(JSON.parse(result.stdout) as unknown);
       if (value !== null) return { value, registry };
@@ -101,28 +121,70 @@ export function npmUninstallArgs(args: readonly string[]): readonly string[] {
 }
 
 /**
- * 比较三段数字版本，用于阻止程序降级
+ * 按先后比较两个版本号，用于阻止程序降级
  *
- * @param left - 左侧版本，正常比较要求为三段数字
- * @param right - 右侧版本，正常比较要求为三段数字
- * @returns 正值表示左侧更新，负值表示右侧更新，零表示三段相同
- * @remarks 仅比较前三段且缺失段按零处理；不校验输入或解析版本后缀，非数字段可能产生 NaN
+ * @param left - 左侧版本
+ * @param right - 右侧版本
+ * @returns 正值表示左侧更新，负值表示右侧更新，零表示先后相同
+ * @throws Error - 任一侧不是三段数字版本时抛出 invalid-npm-result
+ * @remarks 预发布版本早于同号正式版本；数字标识按数值比较且早于字母标识；构建后缀不参与比较
  */
-export function compareVersions(left: string, right: string) {
-  const leftParts = left.split('.').map(Number);
-  const rightParts = right.split('.').map(Number);
+export function compareVersions(left: string, right: string): number {
+  const leftVersion = parseVersion(left);
+  const rightVersion = parseVersion(right);
+  if (leftVersion === null || rightVersion === null) throw new Error('invalid-npm-result');
   for (let index = 0; index < 3; index++) {
-    const difference = (leftParts[index] ?? 0) - (rightParts[index] ?? 0);
+    const difference = (leftVersion.core[index] ?? 0) - (rightVersion.core[index] ?? 0);
     if (difference !== 0) return difference;
   }
-  return 0;
+  return comparePrerelease(leftVersion.prerelease, rightVersion.prerelease);
+}
+
+function parseVersion(value: string): ParsedVersion | null {
+  if (!isVersion(value)) return null;
+  // 核心版本不含连字符和加号，首个出现的符号即后缀分隔符
+  const suffixAt = value.search(/[-+]/);
+  const core = (suffixAt === -1 ? value : value.slice(0, suffixAt)).split('.').map(Number);
+  const [major, minor, patch] = core;
+  if (major === undefined || minor === undefined || patch === undefined) return null;
+  const suffix = suffixAt === -1 ? '' : value.slice(suffixAt);
+  return {
+    core: [major, minor, patch],
+    prerelease: suffix.startsWith('-')
+      ? suffix
+          .slice(1)
+          .split('.')
+          .map(identifier => (/^\d+$/.test(identifier) ? Number(identifier) : identifier))
+      : [],
+  };
+}
+
+/**
+ * 逐位比较预发布标识
+ *
+ * @remarks 无预发布的正式版本最晚；前面的标识全部相同时，标识较多者靠后
+ */
+function comparePrerelease(left: readonly (number | string)[], right: readonly (number | string)[]): number {
+  if (left.length === 0) return right.length === 0 ? 0 : 1;
+  if (right.length === 0) return -1;
+  for (const [index, identifier] of left.entries()) {
+    const other = right[index];
+    if (other === undefined) break;
+    // 数字标识按数值比较，且早于字母标识
+    if (typeof identifier === 'number' && typeof other === 'number') {
+      if (identifier !== other) return identifier - other;
+    } else if (typeof identifier === 'number') return -1;
+    else if (typeof other === 'number') return 1;
+    else if (identifier !== other) return identifier < other ? -1 : 1;
+  }
+  return left.length - right.length;
 }
 
 // 按 npm view 的项目及用户配置解析作用域来源，再将同一来源绑定到全局安装
 async function configuredRegistry(machine: Pick<ReadMachine, 'npm'>, packageSpec: string): Promise<string | null> {
   const scope = packageScope(packageSpec);
   for (const key of [...(scope ? [`${scope}:registry`] : []), 'registry']) {
-    const result = await machine.npm(['config', 'get', key], { timeoutMs: NPM_READ_TIMEOUT_MS });
+    const result = await machine.npm(['config', 'get', key]);
     if (result.reason === 'npm-not-found') return null;
     if (!succeeded(result)) throw new Error('source-registry-unconfirmed');
     const value = result.stdout.trim();

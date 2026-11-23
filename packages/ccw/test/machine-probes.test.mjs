@@ -126,6 +126,7 @@ test('只读命令超时：结束子进程', { timeout: 3_000 }, async () => {
   });
   assert.equal(result.failed, true);
   assert.notEqual(result.code, 0);
+  assert.equal(result.reason, undefined);
 });
 
 test('交互命令超时：强制终止拒绝退出', () => {
@@ -177,7 +178,28 @@ test('取消只读命令：释放子进程', { timeout: 3_000 }, async () => {
     });
     assert.equal(result.failed, true);
     assert.notEqual(result.code, 0);
+    assert.equal(result.reason, 'cancelled');
   } finally {
     clearTimeout(timer);
   }
+});
+
+test('取消信号先于派发触发：不启动子进程并标明取消', async () => {
+  const controller = new AbortController();
+  controller.abort();
+  const result = await createMachine().execute(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    signal: controller.signal,
+  });
+  assert.deepEqual(result, { code: null, stdout: '', failed: true, reason: 'cancelled' });
+});
+
+test('取消文件读取：以 cancelled 拒绝，不泄漏中止信号的内部错误码', async () => {
+  const machine = createMachine();
+  const controller = new AbortController();
+  controller.abort();
+  for (const reading of [
+    () => machine.fingerprint(process.execPath, controller.signal),
+    () => machine.treeStamp(os.tmpdir(), controller.signal),
+  ])
+    await assert.rejects(reading(), { name: 'Error', message: 'cancelled' });
 });

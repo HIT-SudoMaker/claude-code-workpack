@@ -645,14 +645,43 @@ test('逐项最终核验拥有独立预算，较慢查询不会让后续项目�
   let checked = 0;
   testContext.mock.method(performance, 'now', () => now);
   scenario.state.onNpm = args => {
-    if (final && args[0] === 'ls') now += 3000;
+    // 每项核验不超预算，各项累计超过一个预算：共用预算时后一项必然超时
+    if (final && args[0] === 'ls') now += 16_000;
   };
   const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'claude' }, { id: 'ccline' }] });
   assert.ok(plan.items.every(item => item.problem === null));
   const result = await scenario.ccw.apply(plan.id, undefined, event => {
     if (event.kind === 'checked' && ++checked === 2) final = true;
   });
+  assert.ok(now > 30_000, '各项最终核验累计耗时须超过单个预算，否则无法区分逐项预算与共用预算');
   assert.equal(result.state, 'done', JSON.stringify(result));
+});
+
+test('最终核验超出预算：仅该项记为 verification-timeout，后续项目不受影响', async testContext => {
+  const scenario = await createInstallationScenario(testContext);
+  let now = 0;
+  let final = false;
+  let checked = 0;
+  let exhausted = false;
+  testContext.mock.method(performance, 'now', () => now);
+  scenario.state.onNpm = args => {
+    if (final && args[0] === 'ls' && !exhausted) {
+      exhausted = true;
+      now += 31_000;
+    }
+  };
+  const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'claude' }, { id: 'ccline' }] });
+  const result = await scenario.ccw.apply(plan.id, undefined, event => {
+    if (event.kind === 'checked' && ++checked === 2) final = true;
+  });
+  const claude = result.items.find(item => item.id === 'claude');
+  assert.equal(claude.state, 'partial');
+  assert.ok(
+    claude.effects.some(effect => effect.code === 'verification-timeout'),
+    JSON.stringify(result),
+  );
+  assert.equal(result.items.find(item => item.id === 'ccline').state, 'done', JSON.stringify(result));
+  assert.equal(result.state, 'partial');
 });
 
 test('已经安装完成的插件不因随后 Claude 核验失败而被降为部分完成', async testContext => {
@@ -660,7 +689,7 @@ test('已经安装完成的插件不因随后 Claude 核验失败而被降为部
   let final = false;
   let checked = 0;
   scenario.state.onNpm = args => {
-    if (final && args[0] === 'ls') throw new Error('inspection-timeout');
+    if (final && args[0] === 'ls') throw new Error('verification-timeout');
   };
   const plan = await scenario.ccw.plan({
     task: 'install',
