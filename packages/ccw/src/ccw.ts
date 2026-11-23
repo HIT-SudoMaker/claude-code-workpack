@@ -76,9 +76,9 @@ export function createCcw(options: CcwOptions): Ccw {
   const ctx = context(options);
   let busy = false;
   let approved: ApprovedPlan | undefined;
-  const effectScope = createEffectScope(options.machine);
-  const effects = effectScope.machine;
   const readScope = new AsyncLocalStorage<ReadScope>();
+  const effectScope = createEffectScope(options.machine, () => readScope.getStore()?.denyWrites === true);
+  const effects = effectScope.machine;
   const preparationContext = { ...ctx, effects, machine: createReadMachine(ctx.machine, () => readScope.getStore()) };
   const plan = createPlanner(preparationContext, readScope);
 
@@ -128,6 +128,7 @@ export function createCcw(options: CcwOptions): Ccw {
           deadlineMs: performance.now() + VERIFICATION_TIMEOUT_MS,
           commandTimeoutMs: VERIFICATION_TIMEOUT_MS,
           timeoutCode: 'verification-timeout',
+          denyWrites: true,
         },
         read,
       );

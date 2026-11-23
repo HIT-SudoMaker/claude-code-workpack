@@ -4,16 +4,19 @@ import type { EffectMachine } from './machine.js';
 /**
  * 创建写入作用域
  *
+ * @param machine - 底层写入能力
+ * @param denied - 可选的附加拒绝条件；返回 true 时本次写入以 effect-not-authorized 拒绝
  * @returns 受保护的写入能力和授予当前异步调用链资格的 run 方法
+ * @remarks 取消检查先于附加条件；附加条件只参与资格检查，不影响已派发的操作
  */
-export function createEffectScope(machine: EffectMachine) {
+export function createEffectScope(machine: EffectMachine, denied?: () => boolean) {
   const execution = new AsyncLocalStorage<{ readonly signal?: AbortSignal }>();
   let active: ReturnType<typeof execution.getStore>;
   return {
     machine: createEffectMachine(machine, () => {
       if (active === undefined || execution.getStore() !== active) return false;
       if (active.signal?.aborted) throw new Error('cancelled');
-      return true;
+      return denied?.() !== true;
     }),
     /**
      * 授予当前调用链写入资格

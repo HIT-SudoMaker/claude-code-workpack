@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import fs from 'node:fs/promises';
 import { test } from 'node:test';
 
 import { createReadMachine } from '../dist/read-machine.js';
@@ -349,6 +351,63 @@ test('效果作用域取消后拒绝同一操作中的后续写入', async () =>
     await assert.rejects(async () => scope.machine.removeTree('second', 'stamp'), /cancelled/);
   }, abort.signal);
   assert.deepEqual(writes, ['first']);
+});
+
+// 核验作用域：读取可以继续，写入没有资格
+const VERIFICATION_SCOPE = { denyWrites: true };
+const scopedEffects = writes => {
+  const readScope = new AsyncLocalStorage();
+  const scope = createEffectScope(
+    { removeTree: async file => writes.push(file) },
+    () => readScope.getStore()?.denyWrites === true,
+  );
+  return { readScope, scope };
+};
+
+test('核验作用域：带禁止写入标记的读取作用域内，写入以 effect-not-authorized 拒绝', async () => {
+  const writes = [];
+  const { readScope, scope } = scopedEffects(writes);
+  await scope.run(async () => {
+    await scope.machine.removeTree('before', 'stamp');
+    await readScope.run(VERIFICATION_SCOPE, async () => {
+      await assert.rejects(async () => scope.machine.removeTree('during', 'stamp'), /effect-not-authorized/);
+    });
+    await scope.machine.removeTree('after', 'stamp');
+  });
+  assert.deepEqual(writes, ['before', 'after']);
+});
+
+test('核验作用域：取消先于禁止写入条件', async () => {
+  const writes = [];
+  const { readScope, scope } = scopedEffects(writes);
+  const abort = new AbortController();
+  await scope.run(async () => {
+    abort.abort();
+    await readScope.run(VERIFICATION_SCOPE, async () => {
+      await assert.rejects(async () => scope.machine.removeTree('cancelled', 'stamp'), /cancelled/);
+    });
+  }, abort.signal);
+  assert.deepEqual(writes, []);
+});
+
+test('核验作用域：没有附加条件的作用域不因读取作用域拒绝写入', async () => {
+  const writes = [];
+  const readScope = new AsyncLocalStorage();
+  const scope = createEffectScope({ removeTree: async file => writes.push(file) });
+  await scope.run(async () => {
+    await readScope.run(VERIFICATION_SCOPE, async () => scope.machine.removeTree('allowed', 'stamp'));
+  });
+  assert.deepEqual(writes, ['allowed']);
+});
+
+test('核验作用域：apply 的核验读取带禁止写入标记，效果作用域读取该标记', async () => {
+  const source = await fs.readFile(new URL('../src/ccw.ts', import.meta.url), 'utf8');
+  const verify = source.slice(source.indexOf('const verify ='), source.indexOf('const resultFor ='));
+  assert.match(verify, /denyWrites: true/);
+  assert.match(
+    source,
+    /createEffectScope\(\s*options\.machine,\s*\(\)\s*=>\s*readScope\.getStore\(\)\?\.denyWrites\s*===\s*true,?\s*\)/,
+  );
 });
 
 test('Skills 发现能力只允许固定版本的 list，部署必须经效果能力', async () => {

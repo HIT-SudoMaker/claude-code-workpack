@@ -16,6 +16,8 @@ export interface ReadScope {
   readonly deadlineMs?: number;
   readonly commandTimeoutMs?: number;
   readonly timeoutCode?: 'verification-timeout';
+  /** 核验作用域的标记：期间写入能力没有资格 */
+  readonly denyWrites?: true;
   readonly report?: (stage: PreparationStage) => void;
 }
 
