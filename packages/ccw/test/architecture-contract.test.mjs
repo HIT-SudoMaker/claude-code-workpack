@@ -146,6 +146,27 @@ for (const replacement of ['discovery', 'content'])
   });
 
 // 已发生效果的确认与取消
+test('未装 Claude：依赖它的插件项记为跳过，不记为失败', async testContext => {
+  const workspace = await createTestEnvironment(testContext, { seed: { settings: {}, state: {} } });
+  const npmRoot = path.join(workspace.root, 'npm', 'node_modules');
+  const ccw = workspace.ccw(
+    workspace.machine({
+      locate: async () => [],
+      npm: async args => {
+        if (args[0] === 'config') return npmConfig(args);
+        if (args[0] === 'root') return ok(npmRoot);
+        if (args[0] === 'ls') return ok(JSON.stringify({ dependencies: {} }));
+        throw new Error('unexpected npm command: ' + args[0]);
+      },
+    }),
+  );
+  const plan = await ccw.plan({ task: 'install', selected: [{ id: 'plugin:github@claude-plugins-official' }] });
+  assert.equal(plan.items[0].problem, 'claude-not-installed');
+  const result = await ccw.apply(plan.id);
+  assert.equal(result.items[0].state, 'skipped');
+  assert.deepEqual(result.items[0].effects, [{ state: 'skipped', code: 'claude-not-installed' }]);
+});
+
 for (const { title, task = 'install', cancelled = false, receipt = 'returned', capture = 'normal', problem } of [
   { title: 'npm 安装完成后取消：仍核验程序且不继续配置', cancelled: true },
   { title: 'npm 安装丢失回执：仍按版本和捕获的入口确认完成', receipt: 'lost' },

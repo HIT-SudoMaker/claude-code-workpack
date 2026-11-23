@@ -83,6 +83,8 @@ export function createSkillsCliFixture(workspace) {
       await state.afterWrite?.(name);
     }
     const lockFile = path.join(options.env.XDG_STATE_HOME, 'skills/.skill-lock.json');
+    // 模拟取消信号终止 CLI：子进程被杀，没有完整输出
+    if (options.signal?.aborted) return { code: null, stdout: '', failed: true, reason: 'cancelled' };
     const lock = await fs.readFile(lockFile, 'utf8').then(JSON.parse, () => ({ version: 3, skills: {} }));
     for (const item of results.filter(item => item.status === 'installed'))
       lock.skills[item.name] = {

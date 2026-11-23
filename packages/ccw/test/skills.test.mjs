@@ -186,6 +186,21 @@ test('CLI 移除一部分后失败，保留真实结果并能继续重装', asyn
   assert.equal(Object.keys(await scenario.read(scenario.records)).length, 2);
 });
 
+test('CLI 安装中被取消：该项记为已停止，不记为安装失败', async testContext => {
+  const scenario = await createSkillsScenario(testContext);
+  const abort = new AbortController();
+  scenario.state.afterWrite = () => abort.abort();
+  const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'skill-set:mattpocock' }] });
+  assert.ok(
+    plan.items.every(item => item.problem === null),
+    JSON.stringify(plan),
+  );
+  const result = await scenario.ccw.apply(plan.id, abort.signal);
+  assert.equal(result.state, 'cancelled');
+  assert.equal(result.items[0].state, 'cancelled');
+  assert.deepEqual(result.items[0].effects, [{ state: 'skipped', code: 'cancelled' }]);
+});
+
 test('CLI 异常退出且没有输出：报告 CLI 安装失败，不改写为原因未知', async testContext => {
   const scenario = await createSkillsScenario(testContext);
   scenario.state.crash = true;

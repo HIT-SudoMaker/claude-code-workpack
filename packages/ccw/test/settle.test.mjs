@@ -83,10 +83,16 @@ for (const [title, overrides, state, effects] of [
     [failedEffectOf('npm-install-failed')],
   ],
   [
+    '未装 Claude 是前置依赖未满足：skipped，提示文案不变',
+    { problem: 'claude-not-installed' },
+    'skipped',
+    [skippedEffectOf('claude-not-installed')],
+  ],
+  [
     '计划带有问题的项不因取消改记',
     { problem: 'claude-not-installed', interrupted: true, cancelled: true },
-    'failed',
-    [failedEffectOf('claude-not-installed')],
+    'skipped',
+    [skippedEffectOf('claude-not-installed')],
   ],
   ['没有执行单元且没有问题：failed 且没有效果', { outcome: undefined }, 'failed', []],
   [

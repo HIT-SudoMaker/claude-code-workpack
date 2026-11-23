@@ -410,8 +410,9 @@ async function refresh(
               else delete current[target.directory];
             }
           });
-        } catch {
-          effects.push({ state: 'kept', code: 'source-metadata-unavailable' });
+        } catch (error) {
+          // 取消后登记被写入资格拒绝，不是元数据问题；已确认的效果照常返回
+          if (errorCode(error) !== 'cancelled') effects.push({ state: 'kept', code: 'source-metadata-unavailable' });
         }
       }
       return { receipt, effects };

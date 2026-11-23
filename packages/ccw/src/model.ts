@@ -247,18 +247,18 @@ export function object(value: unknown): Record<string, unknown> {
  * 将命令结果转换为回执，不据此确认最终效果
  *
  * @param result - 底层适配器返回的命令结果
- * @param failure - 命令失败或未确认返回时记录的问题码
+ * @param failure - 命令失败或未确认返回时记录的问题码；命令被取消终止时改记 cancelled
  * @returns 底层标记失败或退出码缺失时为未知回执，否则记录退出码是否为零
  */
 export function commandReceipt(result: CommandResult, failure: string): Receipt {
   return result.failed || result.code === null
-    ? { kind: 'unknown', failure }
+    ? { kind: 'unknown', failure: result.reason === 'cancelled' ? 'cancelled' : failure }
     : { kind: 'returned', failure: succeeded(result) ? null : failure };
 }
 
-/** 返回成功命令的 stdout；失败时抛出指定问题码 */
+/** 返回成功命令的 stdout；失败时抛出指定问题码，被取消终止时抛出 cancelled */
 export function success(result: CommandResult, code = 'command-failed') {
-  if (!succeeded(result)) throw new Error(code);
+  if (!succeeded(result)) throw new Error(result.reason === 'cancelled' ? 'cancelled' : code);
   return result.stdout;
 }
 

@@ -17,6 +17,9 @@ export interface ItemFacts {
   readonly cancelled: boolean;
 }
 
+/** 由原因码补入效果时记为跳过的闭集：因取消停止，或前置依赖未满足（含未装 Claude） */
+const SKIPPED_CAUSES: ReadonlySet<string> = new Set(['cancelled', 'dependency-not-ready', 'claude-not-installed']);
+
 /**
  * 按产品合同的状态表推导单项结果
  *
@@ -36,10 +39,7 @@ export function settleItem(facts: ItemFacts): ItemResult {
   if (!done && cancelled && interrupted && !problem) causes.add('cancelled');
   for (const code of causes)
     if (!effects.some(effect => effect.code === code))
-      effects.push({
-        state: code === 'cancelled' || code === 'dependency-not-ready' ? 'skipped' : 'failed',
-        code,
-      });
+      effects.push({ state: SKIPPED_CAUSES.has(code) ? 'skipped' : 'failed', code });
   const hasEffect = effects.some(effect => effect.state === 'done' || effect.state === 'kept');
   const failed = effects.some(effect => effect.state === 'failed');
   return {
@@ -53,7 +53,7 @@ export function settleItem(facts: ItemFacts): ItemResult {
           ? 'failed'
           : causes.has('cancelled')
             ? 'cancelled'
-            : causes.has('dependency-not-ready')
+            : [...causes].some(code => SKIPPED_CAUSES.has(code))
               ? 'skipped'
               : 'failed',
     effects,
