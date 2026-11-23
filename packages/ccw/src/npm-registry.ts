@@ -140,6 +140,7 @@ export function compareVersions(left: string, right: string): number {
   return comparePrerelease(leftVersion.prerelease, rightVersion.prerelease);
 }
 
+/** 解析三段数字版本；构建后缀丢弃，预发布中的数字标识转为数值 */
 function parseVersion(value: string): ParsedVersion | null {
   if (!isVersion(value)) return null;
   // 核心版本不含连字符和加号，首个出现的符号即后缀分隔符
