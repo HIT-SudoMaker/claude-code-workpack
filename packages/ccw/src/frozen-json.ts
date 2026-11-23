@@ -45,15 +45,16 @@ export function frozenJsonWork(
     const value: unknown = structuredClone(field.value);
     return { path: [...field.path], before: field.before, after: jsonFingerprint(value), value };
   });
+  const matchesTarget = (current: readonly string[]) => fields.every((field, index) => current[index] === field.after);
   return transition({
     changes,
     observe: async () => {
       const document = await json(ctx.machine, file);
       return fields.map(field => jsonFingerprint(jsonField(document, field.path)));
     },
-    satisfied: current => fields.every((field, index) => current[index] === field.after),
+    satisfied: matchesTarget,
     intact: current => fields.every((field, index) => current[index] === field.before),
-    done: current => fields.every((field, index) => current[index] === field.after),
+    done: matchesTarget,
     codes: { drift: 'target-changed', unconfirmed: 'target-changed' },
     effects: { done: effect, kept: effect },
     write: async () => {

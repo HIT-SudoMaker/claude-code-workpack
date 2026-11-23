@@ -171,11 +171,11 @@ export interface Domain {
 /**
  * 校验配置根并推导用户配置与 CCW 存储路径
  *
- * @param options - 用户目录、配置根、平台及注入的系统能力
+ * @param options - 用户目录、配置根与平台事实
  * @returns 路径与平台事实，不含读写能力；能力由执行核心按作用域装配，不创建目录或配置文件
  * @throws Error - home、claudeRoot 或 cclineRoot 不是绝对路径或指向文件系统根
  */
-export function context(options: CcwOptions): ContextBase {
+export function context(options: Omit<CcwOptions, 'machine'>): ContextBase {
   for (const directory of [options.home, options.claudeRoot, options.cclineRoot])
     if (!path.isAbsolute(directory) || path.resolve(directory) === path.parse(path.resolve(directory)).root)
       throw new Error('invalid-config-root');

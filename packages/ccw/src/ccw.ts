@@ -73,16 +73,16 @@ export interface Ccw {
  * @throws Error - 用户目录或配置根不是有效的绝对非根路径
  * @remarks 创建时不安装工具，读写由实例方法触发
  */
-export function createCcw(options: CcwOptions): Ccw {
+export function createCcw({ machine, ...options }: CcwOptions): Ccw {
   const base = context(options);
   let busy = false;
   let approved: ApprovedPlan | undefined;
   const readScope = new AsyncLocalStorage<ReadScope>();
-  const effectScope = createEffectScope(options.machine, () => readScope.getStore()?.denyWrites === true);
+  const effectScope = createEffectScope(machine, () => readScope.getStore()?.denyWrites === true);
   const preparationContext: Context = {
     ...base,
     effects: effectScope.machine,
-    machine: createReadMachine(options.machine, () => readScope.getStore()),
+    machine: createReadMachine(machine, () => readScope.getStore()),
   };
   const plan = createPlanner(preparationContext, readScope);
 
@@ -91,8 +91,8 @@ export function createCcw(options: CcwOptions): Ccw {
     const deadlineMs = performance.now() + INSPECTION_TIMEOUT_MS;
     const reading: Context = {
       ...base,
-      effects: createEffectMachine(options.machine, () => false),
-      machine: createReadMachine(options.machine, () => ({ deadlineMs, ...(signal ? { signal } : {}) }), {
+      effects: createEffectMachine(machine, () => false),
+      machine: createReadMachine(machine, () => ({ deadlineMs, ...(signal ? { signal } : {}) }), {
         shouldShareReads: true,
       }),
     };

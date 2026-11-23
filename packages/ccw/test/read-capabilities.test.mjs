@@ -407,7 +407,7 @@ test('核验作用域：apply 的核验读取带禁止写入标记，效果作�
   assert.match(verify, /denyWrites: true/);
   assert.match(
     source,
-    /createEffectScope\(\s*options\.machine,\s*\(\)\s*=>\s*readScope\.getStore\(\)\?\.denyWrites\s*===\s*true,?\s*\)/,
+    /createEffectScope\(\s*machine,\s*\(\)\s*=>\s*readScope\.getStore\(\)\?\.denyWrites\s*===\s*true,?\s*\)/,
   );
 });
 
