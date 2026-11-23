@@ -34,11 +34,17 @@ interface Execution {
   started(): void;
   report(effect: Effect): void;
 }
+/** 执行单元的核验结果；problems 为阻止完成的问题码 */
+export interface WorkResult {
+  readonly complete: boolean;
+  readonly effects: readonly Effect[];
+  readonly problems: readonly string[];
+}
 /** 持有一组变更说明及本次执行结果 */
 export interface Work {
   readonly changes: readonly Change[];
   /** 返回当前核验状态，不触发读取或写入 */
-  result(): { readonly complete: boolean; readonly effects: readonly Effect[]; readonly problems: readonly string[] };
+  result(): WorkResult;
   /**
    * 执行本项并通过调度器核验已发生效果
    *

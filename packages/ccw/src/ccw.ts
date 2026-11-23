@@ -17,6 +17,7 @@ import type {
 import { createReadMachine } from './read-machine.js';
 import type { ReadScope } from './read-machine.js';
 import { createEffectMachine, createEffectScope } from './effect-machine.js';
+import { settleItem, settleRun } from './settle.js';
 import { inspectClaudeData } from './cleanup.js';
 import { CONTENT_DOMAINS, createPlanner } from './planning.js';
 import type { ApprovedPlan } from './planning.js';
@@ -130,43 +131,16 @@ export function createCcw(options: CcwOptions): Ccw {
         },
         read,
       );
-    const resultFor = (item: PlanItem): ItemResult => {
-      const outcome = current.work.get(item.id)?.result();
-      const failure = problems.get(item.id);
-      const done = !!outcome?.complete && !item.problem && failure === undefined;
-      const effects = [...(outcome?.effects ?? [])];
-      const causes = new Set([
-        ...(item.problem ? [item.problem] : []),
-        ...(failure === undefined ? [] : [failure]),
-        ...(outcome?.problems ?? []),
-      ]);
-      if (!done && wasCancelled && !finished.has(item.id) && !item.problem) causes.add('cancelled');
-      for (const problem of causes)
-        if (!effects.some(effect => effect.code === problem))
-          effects.push({
-            state: problem === 'cancelled' || problem === 'dependency-not-ready' ? 'skipped' : 'failed',
-            code: problem,
-          });
-      const hasEffect = effects.some(effect => effect.state === 'done' || effect.state === 'kept');
-      const failed = effects.some(effect => effect.state === 'failed');
-      const result: ItemResult = {
+    const resultFor = (item: PlanItem): ItemResult =>
+      settleItem({
         id: item.id,
         title: item.title,
-        state: done
-          ? 'done'
-          : hasEffect
-            ? 'partial'
-            : failed
-              ? 'failed'
-              : causes.has('cancelled')
-                ? 'cancelled'
-                : causes.has('dependency-not-ready')
-                  ? 'skipped'
-                  : 'failed',
-        effects,
-      };
-      return result;
-    };
+        problem: item.problem,
+        outcome: current.work.get(item.id)?.result(),
+        failure: problems.get(item.id),
+        interrupted: !finished.has(item.id),
+        cancelled: wasCancelled,
+      });
     try {
       for (const item of current.plan.items) {
         const job = current.work.get(item.id);
@@ -205,16 +179,7 @@ export function createCcw(options: CcwOptions): Ccw {
         notify({ kind: 'finished', id: item.id, result });
         return result;
       });
-      const result: RunResult = {
-        state: results.every(item => item.state === 'done')
-          ? 'done'
-          : wasCancelled
-            ? 'cancelled'
-            : results.some(item => item.state === 'done' || item.state === 'partial')
-              ? 'partial'
-              : 'failed',
-        items: results,
-      };
+      const result: RunResult = { state: settleRun(results, wasCancelled), items: results };
       return result;
     } catch (error) {
       return failedRun(errorCode(error));
