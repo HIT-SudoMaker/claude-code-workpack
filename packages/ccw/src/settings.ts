@@ -1,5 +1,6 @@
 import type { Change } from './model.js';
 import { step, sequence } from './work.js';
+import { confirmation, transition } from './transition.js';
 import { knownTitle } from './management-catalog.js';
 import { isObject } from './machine.js';
 import { commandReceipt, json, object, success } from './model.js';
@@ -220,14 +221,7 @@ async function prepareSettings(
     { code: selection.action === 'detach' ? 'settings-disconnect' : 'settings-edit', detail: ctx.settingsFile },
   ]);
   return loginCommand
-    ? sequence([
-        step([], async () => {
-          await loginCommand.verify();
-          return { state: 'complete' };
-        }),
-        write,
-        loginWork(loginCommand),
-      ])
+    ? sequence([confirmation([], () => loginCommand.verify()), write, loginWork(loginCommand)])
     : write;
 }
 
@@ -366,22 +360,24 @@ function writeSettings(
 
 /** 准备交互登录，通过 Claude 认证状态核验结果 */
 function loginWork(claude: ClaudeCommand): Prepared {
-  const login = step(
-    [{ code: 'login-browser' }],
-    async fact => {
+  return transition({
+    changes: [{ code: 'login-browser' }],
+    observe: async ({ dispatched, clean }) => {
       await claude.verify();
-      if (!fact.dispatched || (fact.receipt?.kind === 'returned' && fact.receipt.failure)) return { state: 'ready' };
+      // 回执未干净返回时不再查询认证状态，问题码取回执
+      if (!dispatched || !clean) return false;
       const status: unknown = JSON.parse(success(await claude.execute(['auth', 'status', '--json'])));
-      return isObject(status) && status.loggedIn === true
-        ? { state: 'complete', effects: [{ state: 'done', code: 'logged-in' }] }
-        : { state: 'blocked', problem: 'login-unconfirmed' };
+      return isObject(status) && status.loggedIn === true;
     },
-    async () => {
+    intact: () => true,
+    done: loggedIn => loggedIn,
+    codes: { drift: 'operation-unconfirmed', unconfirmed: 'login-unconfirmed' },
+    effects: { done: { code: 'logged-in' } },
+    write: async () => {
       const result = await claude.execute(['auth', 'login'], true);
-      return { receipt: commandReceipt(result, 'login-failed') };
+      return commandReceipt(result, 'login-failed');
     },
-  );
-  return login;
+  });
 }
 
 /** 固定自动更新通道，跳过已有值和继承变量以补齐其余默认项 */

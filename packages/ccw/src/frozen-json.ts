@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { json, object } from './model.js';
-import type { Change, Context, Effect } from './model.js';
-import { step } from './work.js';
+import type { Change, Context } from './model.js';
+import { transition } from './transition.js';
+import type { EffectWord } from './transition.js';
 import type { Check, Attempt, Work } from './work.js';
 
 /** 以摘要固定字段修改前后的值，缺失也参与比较 */
@@ -24,10 +25,11 @@ export const jsonFingerprint = (value: unknown): string =>
 /**
  * 冻结字段并准备原子 JSON 编辑
  *
- * @param options - 文件、原值摘要、目标字段及可公开的变更说明和效果
+ * @param options - 文件、原值摘要、目标字段及可公开的变更说明和效果词汇
  * @returns 不公开字段值的延迟编辑步骤
  * @throws 无法克隆目标值或计算摘要时同步抛出
  * @remarks 路径和值均复制，undefined 表示删除；写入前及原子回调内都复核原值
+ * 效果的 done 或 kept 由转换 Module 按是否派发赋予
  */
 export function frozenJsonWork(
   ctx: Context,
@@ -35,25 +37,29 @@ export function frozenJsonWork(
     readonly file: string;
     readonly fields: readonly (Omit<FrozenJsonField, 'after'> & { readonly value: unknown })[];
     readonly changes: readonly Change[];
-    readonly effects: readonly Effect[];
+    readonly effect: EffectWord;
   },
 ): Work {
-  const { file, changes, effects } = options;
+  const { file, changes, effect } = options;
   const fields = options.fields.map(field => {
     const value: unknown = structuredClone(field.value);
     return { path: [...field.path], before: field.before, after: jsonFingerprint(value), value };
   });
-  return step(
+  return transition({
     changes,
-    async fact => {
-      const result = assessFrozenJson(await json(ctx.machine, file), fields, fact);
-      return result.state === 'complete' ? { ...result, effects } : result;
+    observe: async () => {
+      const document = await json(ctx.machine, file);
+      return fields.map(field => jsonFingerprint(jsonField(document, field.path)));
     },
-    async () => {
+    satisfied: current => fields.every((field, index) => current[index] === field.after),
+    intact: current => fields.every((field, index) => current[index] === field.before),
+    done: current => fields.every((field, index) => current[index] === field.after),
+    codes: { drift: 'target-changed', unconfirmed: 'target-changed' },
+    effects: { done: effect, kept: effect },
+    write: async () => {
       await ctx.effects.editJson(file, document => applyFrozenJson(document, fields));
-      return { receipt: { kind: 'returned', failure: null } };
     },
-  );
+  });
 }
 
 /**

@@ -16,7 +16,8 @@ import {
 import { freezeNpmScope } from './program-channels.js';
 import type { ClaudeProgram } from './claude-program.js';
 import { npmProgram } from './program-operations.js';
-import { step, sequence } from './work.js';
+import { sequence } from './work.js';
+import { confirmation } from './transition.js';
 import { kindOf } from './model.js';
 
 /**
@@ -111,7 +112,7 @@ async function prepareClaudeInstallation(
   const operation = release
     ? sequence([
         job,
-        step([], async () => {
+        confirmation([], async () => {
           const target = job.binary();
           const result = await ctx.machine.execute(
             target.endsWith('.js') ? process.execPath : target,
@@ -119,10 +120,7 @@ async function prepareClaudeInstallation(
           );
           if (result.failed || result.code !== 0 || result.stdout.trim().split(/\s/)[0] !== release.value)
             throw new Error('binary-version-mismatch');
-          return {
-            state: 'complete',
-            effects: [{ state: 'done', code: 'program-ready' }],
-          };
+          return [{ state: 'done', code: 'program-ready' }];
         }),
       ])
     : job;

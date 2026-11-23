@@ -1,5 +1,6 @@
 import { step, sequence } from './work.js';
 import type { Check } from './work.js';
+import { confirmation, transition } from './transition.js';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { treeFilesStamp, isObject } from './machine.js';
@@ -48,12 +49,9 @@ export function checkSkillSource(record: unknown, repository: string) {
  * @remarks 不写文件或查询更新，目录变化记为执行问题
  */
 export function currentSkill(ctx: Context, name: string, directory: string, before: string): Prepared {
-  const installed = step([{ code: 'skill-current', detail: name }], async () => {
+  const installed = confirmation([{ code: 'skill-current', detail: name }], async () => {
     unchanged(await ctx.machine.treeStamp(directory), before);
-    return {
-      state: 'complete',
-      effects: [{ state: 'kept', code: 'skill-current', detail: name }],
-    };
+    return [{ state: 'kept', code: 'skill-current', detail: name }];
   });
   return { ...installed, skillDirectories: [directory] };
 }
@@ -70,36 +68,34 @@ export function prepareSkillFiles(ctx: Context, target: SkillTarget, source: Ski
   const { name, directory, stamp: before } = target;
   const destination = before === null ? null : path.join(replacedDirectory(ctx), randomUUID() + '-' + name);
   const expectedStamp = source.stamp;
-  const installed = step(
-    [
+  const installed = transition({
+    changes: [
       { code: 'skill-install', detail: name + ' · ' + source.revision.slice(0, REVISION_DISPLAY_LENGTH) },
       ...(destination ? [{ code: 'preserved-at', detail: destination }] : []),
     ],
-    async fact => {
+    observe: async ({ dispatched }) => {
       const stamp = await ctx.machine.treeStamp(directory);
-      if (!fact.dispatched) await unchangedSource(ctx, directory, target.sourceRecord);
-      if (
-        stamp === expectedStamp &&
-        (before !== expectedStamp || (fact.receipt?.kind === 'returned' && !fact.receipt.failure))
-      ) {
-        if (destination !== null && (await ctx.machine.treeStamp(destination)) !== before)
-          return { state: 'blocked', problem: 'target-changed' };
-        return {
-          state: 'complete',
-          effects: [{ state: 'done', code: 'skill-installed', detail: name }],
-        };
-      }
-      if (fact.confirmed || stamp !== before) return { state: 'blocked', problem: 'target-changed' };
-      return { state: 'ready' };
+      const preserved = destination === null ? before : await ctx.machine.treeStamp(destination);
+      if (!dispatched) await unchangedSource(ctx, directory, target.sourceRecord);
+      return { stamp, preserved };
     },
-    async () => {
+    intact: ({ stamp }) => stamp === before,
+    satisfied: ({ stamp, preserved }) => stamp === expectedStamp && before !== expectedStamp && preserved === before,
+    done: ({ stamp, preserved }, clean) =>
+      stamp === expectedStamp && (before !== expectedStamp || clean) && preserved === before,
+    diagnose: ({ stamp, preserved }) =>
+      stamp !== before || (stamp === expectedStamp && preserved !== before)
+        ? 'target-changed'
+        : 'operation-unconfirmed',
+    codes: { drift: 'target-changed', unconfirmed: 'operation-unconfirmed' },
+    effects: { done: { code: 'skill-installed', detail: name } },
+    write: async () => {
       const files = source.files;
       unchanged(skillFilesStamp(files), expectedStamp);
       await unchangedSource(ctx, directory, target.sourceRecord);
       await ctx.effects.replaceTree(directory, files, before, destination === null ? undefined : destination);
-      return { receipt: { kind: 'returned', failure: null } };
     },
-  );
+  });
   const recorded = recordSource(ctx, target, source);
   return { ...sequence([installed, recorded]), skillDirectories: [directory] };
 }
@@ -122,31 +118,28 @@ export function repairSkillSource(ctx: Context, target: SkillTarget, source: Ski
  */
 export function disableSkillEntry(ctx: Context, directory: string, before: string, sourceRecord: unknown): Prepared {
   const destination = path.join(disabledDirectory(ctx), randomUUID() + '-' + path.basename(directory));
-  const disabled = step(
-    [
+  const disabled = transition({
+    changes: [
       { code: 'entry-disable', detail: directory },
       { code: 'preserved-at', detail: destination },
       { code: 'keep-link-target' },
     ],
-    async fact => {
+    observe: async ({ dispatched }) => {
       const stamp = await ctx.machine.treeStamp(directory);
       const preserved = await ctx.machine.treeStamp(destination);
-      if (!fact.dispatched) await unchangedSource(ctx, directory, sourceRecord);
-      if (stamp === null && preserved === before)
-        return {
-          state: 'complete',
-          effects: [{ state: 'done', code: 'entry-disabled', detail: destination }],
-        };
-      if (fact.confirmed || stamp !== before || preserved !== null)
-        return { state: 'blocked', problem: 'target-changed' };
-      return { state: 'ready' };
+      if (!dispatched) await unchangedSource(ctx, directory, sourceRecord);
+      return { stamp, preserved };
     },
-    async () => {
+    satisfied: ({ stamp, preserved }) => stamp === null && preserved === before,
+    intact: ({ stamp, preserved }) => stamp === before && preserved === null,
+    done: ({ stamp, preserved }) => stamp === null && preserved === before,
+    codes: { drift: 'target-changed', unconfirmed: 'operation-unconfirmed' },
+    effects: { done: { code: 'entry-disabled', detail: destination } },
+    write: async () => {
       await unchangedSource(ctx, directory, sourceRecord);
       await ctx.effects.removeTree(directory, before, destination);
-      return { receipt: { kind: 'returned', failure: null } };
     },
-  );
+  });
   const removed = recordSource(ctx, { name: path.basename(directory), directory, stamp: before, sourceRecord });
   return {
     ...sequence([disabled, removed]),

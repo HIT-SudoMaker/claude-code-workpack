@@ -4,7 +4,7 @@ import { isObject, errorCode } from './machine.js';
 import { json, object, restOf, commandReceipt, unchanged } from './model.js';
 import type { Change, Context, Domain, Prepared, Selection, ClaudeCommand } from './model.js';
 import { jsonFingerprint, frozenJsonWork } from './frozen-json.js';
-import { step } from './work.js';
+import { transition } from './transition.js';
 const names = Object.keys(PLUGIN_SPECS);
 /**
  * 管理已知 Claude 插件的用户级安装和启用状态
@@ -61,7 +61,7 @@ async function preparePlugin(
       file: ctx.settingsFile,
       fields: [{ path: ['enabledPlugins', name], before: jsonFingerprint(enabled), value: false }],
       changes: [{ code: 'plugin-disable', detail: name }, { code: 'keep-plugin-files' }],
-      effects: [{ state: 'done', code: 'plugin-disabled' }],
+      effect: { code: 'plugin-disabled' },
     });
   }
   const before = await observe(ctx, name);
@@ -69,26 +69,21 @@ async function preparePlugin(
   const hadMarket = await marketplace(ctx);
   const expected = jsonFingerprint(before);
   const verb = before.ready ? 'update' : 'install';
-  const install = step(
-    [{ code: before.ready ? 'plugin-update' : 'plugin-install', detail: name }, { code: 'new-session-required' }],
-    async fact => {
-      if (!fact.dispatched) await claude.verify();
-      await marketplace(ctx);
-      const current = await observe(ctx, name);
-      // 更新既有插件还需命令正常返回，避免未发生更新时把原有文件误判为本次成功
-      if (fact.dispatched)
-        return current.ready &&
-          current.enabled === true &&
-          (!before.ready || (fact.receipt?.kind === 'returned' && !fact.receipt.failure))
-          ? {
-              state: 'complete',
-              effects: [{ state: 'done', code: 'plugin-ready', detail: name }],
-            }
-          : { state: 'blocked', problem: fact.receipt?.failure ?? 'plugin-not-ready' };
-      unchanged(jsonFingerprint(current), expected);
-      return { state: 'ready' };
-    },
-    async () => {
+  const install = transition({
+    changes: [
+      { code: before.ready ? 'plugin-update' : 'plugin-install', detail: name },
+      { code: 'new-session-required' },
+    ],
+    // 绑定入口只在派发前核验；派发后按插件事实确认
+    require: () => claude.verify(),
+    observe: async () => ({ market: await marketplace(ctx), current: await observe(ctx, name) }),
+    intact: ({ current }) => jsonFingerprint(current) === expected,
+    // 更新既有插件还需命令正常返回，避免未发生更新时把原有文件误判为本次成功
+    done: ({ current }, clean) => current.ready && current.enabled === true && (!before.ready || clean),
+    diagnose: () => 'plugin-not-ready',
+    codes: { drift: 'target-changed', unconfirmed: 'plugin-not-ready' },
+    effects: { done: { code: 'plugin-ready', detail: name } },
+    write: async () => {
       unchanged(jsonFingerprint(await observe(ctx, name)), expected);
       if (!(await marketplace(ctx))) {
         if (hadMarket) throw new Error('marketplace-source-conflict');
@@ -101,17 +96,17 @@ async function preparePlugin(
           'user',
         ]);
         const receipt = commandReceipt(added, 'marketplace-add-failed');
-        if (receipt.failure) return { receipt };
+        if (receipt.failure) return receipt;
         if (!(await marketplace(ctx))) throw new Error('marketplace-source-conflict');
       }
       const result = await claude.execute(['plugin', verb, name, '--scope', 'user']);
       if (before.enabled !== true && verb === 'update' && result.code === 0 && !result.failed) {
         const enabled = await claude.execute(['plugin', 'enable', name, '--scope', 'user']);
-        return { receipt: commandReceipt(enabled, 'plugin-command-failed') };
+        return commandReceipt(enabled, 'plugin-command-failed');
       }
-      return { receipt: commandReceipt(result, 'plugin-command-failed') };
+      return commandReceipt(result, 'plugin-command-failed');
     },
-  );
+  });
   return { ...install, action: verb };
 }
 async function observe(ctx: Context, name: string) {

@@ -17,7 +17,8 @@ import type { Context, Domain, Prepared, Selection, Item } from './model.js';
 import { isExactVersion, compareVersions } from './npm-registry.js';
 import { samePath } from './program-channels.js';
 import { removeProgramFile, deployProgram, programPath } from './program-operations.js';
-import { step, sequence, work } from './work.js';
+import { sequence, work } from './work.js';
+import { confirmation } from './transition.js';
 
 const PROGRAM_ACTION_CHANGE = { install: 'program-install', update: 'program-update' } as const;
 const CHECKSUM_DOWNLOAD_TIMEOUT_MS = 10_000;
@@ -75,14 +76,10 @@ export function createOfficecli(ctx: Context): Domain {
       if (selection.action === 'uninstall') {
         const operation = await prepareOfficeRemoval(ctx, program);
         const detach = owned && before !== null ? disableSkillEntry(ctx, directory, before, record) : work([]);
-        const kept = step([], () =>
-          Promise.resolve({
-            state: 'complete',
-            effects:
-              before !== null && !owned
-                ? [{ state: 'kept', code: 'unmatched-integration-kept', detail: directory }]
-                : [],
-          }),
+        const kept = confirmation([], () =>
+          Promise.resolve(
+            before !== null && !owned ? [{ state: 'kept', code: 'unmatched-integration-kept', detail: directory }] : [],
+          ),
         );
         return work([sequence([detach, operation]), kept]);
       }
@@ -226,10 +223,10 @@ async function prepareOfficeNative(
       detail: 'OfficeCLI · native · ' + targetVersion + ' · ' + binary,
     },
   ]);
-  const ready = step([], async () => {
+  const ready = confirmation([], async () => {
     if ((await ctx.machine.fingerprint(binary)) !== digest || (await officeVersion(ctx, binary)) !== targetVersion)
       throw new Error('program-not-ready');
-    return { state: 'complete', effects: [{ state: 'done', code: 'program-ready' }] };
+    return [{ state: 'done', code: 'program-ready' }];
   });
   const userPath = programPath(ctx, path.dirname(binary), [
     { code: 'program-user-path', detail: path.dirname(binary) },

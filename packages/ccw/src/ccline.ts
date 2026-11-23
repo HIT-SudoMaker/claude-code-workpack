@@ -2,12 +2,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { knownTitle } from './management-catalog.js';
 import { errorCode, isObject, succeeded } from './machine.js';
-import { json, unchanged } from './model.js';
+import { json } from './model.js';
 import type { Context, Domain, Prepared, Selection } from './model.js';
 import { freezeNpmScope, npmVersion, samePath } from './program-channels.js';
 import { NPM_ENABLE_SCRIPTS, isExactVersion, resolveNpmView, compareVersions } from './npm-registry.js';
 import { npmProgram } from './program-operations.js';
-import { step, sequence } from './work.js';
+import { sequence } from './work.js';
+import { confirmation, transition } from './transition.js';
 import { frozenJsonWork, jsonFingerprint } from './frozen-json.js';
 const PACKAGE = '@cometix/ccline';
 const ASSET = fileURLToPath(new URL('../assets/ccline/config.toml', import.meta.url));
@@ -122,42 +123,31 @@ export function createCcline(ctx: Context): Domain {
       const changes = [{ code: uninstall ? 'ccline-detach' : 'ccline-connect', detail: ctx.settingsFile }];
       const connection =
         uninstall && !connected(original)
-          ? step(changes, () =>
-              Promise.resolve({ state: 'complete', effects: [{ state: 'kept', code: 'no-connection' }] }),
-            )
+          ? confirmation(changes, () => Promise.resolve([{ state: 'kept', code: 'no-connection' }]))
           : frozenJsonWork(ctx, {
               file: ctx.settingsFile,
               fields: [{ path: ['statusLine'], before: jsonFingerprint(original), value: target }],
               changes,
-              effects: [{ state: 'done', code: uninstall ? 'disconnected' : 'connected' }],
+              effect: { code: uninstall ? 'disconnected' : 'connected' },
             });
       if (uninstall) return { ...sequence([connection, program]), action: 'uninstall' };
       const existing = await ctx.machine.read(config);
       const text = existing ?? (await ctx.machine.read(ASSET));
       if (text === null) throw new Error('asset-missing');
-      const appearance = step(
-        [{ code: existing === null ? 'appearance-copy' : 'appearance-kept' }],
-        async () => {
-          const current = await ctx.machine.read(config);
-          if (current === text)
-            return {
-              state: 'complete',
-              effects: [
-                {
-                  state: existing === null ? 'done' : 'kept',
-                  code: existing === null ? 'appearance-copied' : 'appearance-kept',
-                },
-              ],
-            };
-          unchanged(current, existing);
-          return { state: 'ready' };
-        },
-        async () => {
+      const appearanceWord = { code: existing === null ? 'appearance-copied' : 'appearance-kept' };
+      const appearance = transition({
+        changes: [{ code: existing === null ? 'appearance-copy' : 'appearance-kept' }],
+        observe: () => ctx.machine.read(config),
+        satisfied: current => current === text,
+        intact: current => current === existing,
+        done: current => current === text,
+        codes: { drift: 'target-changed', unconfirmed: 'operation-unconfirmed', reverted: 'target-changed' },
+        effects: { done: appearanceWord, kept: appearanceWord },
+        write: async () => {
           if (!(await ctx.effects.initialize(config, text))) throw new Error('appearance-changed');
-          return { receipt: { kind: 'returned', failure: null } };
         },
-      );
-      const ready = step([], async () => {
+      });
+      const ready = confirmation([], async () => {
         const version = await ctx.machine.execute(binary, ['--version']);
         const [programName, programVersion] = version.stdout.trim().split(/\s+/);
         if (
@@ -166,7 +156,7 @@ export function createCcline(ctx: Context): Domain {
           programVersion !== release?.value
         )
           throw new Error('binary-version-mismatch');
-        return { state: 'complete', effects: [{ state: 'done', code: 'program-ready' }] };
+        return [{ state: 'done', code: 'program-ready' }];
       });
       return { ...sequence([program, ready, appearance, connection]), action: before.version ? 'update' : 'install' };
     },
