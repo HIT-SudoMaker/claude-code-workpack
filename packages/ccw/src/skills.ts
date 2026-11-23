@@ -15,6 +15,7 @@ import { json, object, kindOf, restOf, success, normalizePath, unchanged, comman
 import type { Context, Domain, Prepared, Selection, Item, Effect } from './model.js';
 import { sourcesFile, disableSkillEntry, ownsSkill, checkSkillSource } from './skill-files.js';
 import { step, work } from './work.js';
+import type { Receipt } from './work.js';
 import { jsonFingerprint } from './frozen-json.js';
 
 const ASSET_ROOT = fileURLToPath(new URL('../assets/', import.meta.url));
@@ -303,7 +304,7 @@ async function refresh(
     },
     async (signal, verify) => {
       const effects: Effect[] = [];
-      let receipt;
+      let receipt: Receipt | undefined;
       try {
         await verifyBefore();
         const existing = targets.filter(target => target.before !== null);
@@ -369,8 +370,9 @@ async function refresh(
           ],
           { env: cliEnvironment(ctx), ...(signal ? { signal } : {}) },
         );
-        receipt = commandReceipt(result, 'skill-command-failed');
-        const entries = cliEntries(result.stdout, receipt.failure === null);
+        const installReceipt = commandReceipt(result, 'skill-command-failed');
+        receipt = installReceipt;
+        const entries = cliEntries(result.stdout, installReceipt.failure === null);
         await verify(async () => {
           for (const entry of entries) {
             if (!isObject(entry) || entry.status !== 'installed') continue;
@@ -393,12 +395,26 @@ async function refresh(
             installed.set(target.name, stamp);
             effects.push({ state: 'done', code: 'skill-installed', detail: target.name });
           }
+          if (installReceipt.failure === 'cancelled') {
+            // 回执不完整时只确认目录确实出现，归属仍需有效回执
+            await verifyRoots();
+            const present = await ctx.machine.entries(root);
+            for (const target of targets)
+              if (
+                removed.has(target.name) &&
+                !installed.has(target.name) &&
+                present.some(entry => entry.name === target.name && entry.kind === 'directory')
+              )
+                effects.push({ state: 'kept', code: 'preserved-at', detail: target.directory });
+          }
         });
       } catch (error) {
-        receipt = { kind: 'unknown' as const, failure: errorCode(error) };
+        if (receipt?.failure !== 'cancelled') receipt = { kind: 'unknown' as const, failure: errorCode(error) };
       }
       // 部分失败仍登记已核实结果，仅修改本次来源的记录
-      if (removed.size) {
+      if (
+        targets.some(target => removed.has(target.name) && (installed.has(target.name) || target.record !== undefined))
+      ) {
         try {
           await ctx.effects.editJson(sourcesFile(ctx), current => {
             for (const target of targets) {
@@ -410,9 +426,8 @@ async function refresh(
               else delete current[target.directory];
             }
           });
-        } catch (error) {
-          // 取消后登记被写入资格拒绝，不是元数据问题；已确认的效果照常返回
-          if (errorCode(error) !== 'cancelled') effects.push({ state: 'kept', code: 'source-metadata-unavailable' });
+        } catch {
+          effects.push({ state: 'kept', code: 'source-metadata-unavailable' });
         }
       }
       return { receipt, effects };

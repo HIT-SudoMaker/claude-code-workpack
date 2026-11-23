@@ -186,20 +186,28 @@ test('CLI 移除一部分后失败，保留真实结果并能继续重装', asyn
   assert.equal(Object.keys(await scenario.read(scenario.records)).length, 2);
 });
 
-test('CLI 安装中被取消：该项记为已停止，不记为安装失败', async testContext => {
-  const scenario = await createSkillsScenario(testContext);
-  const abort = new AbortController();
-  scenario.state.afterWrite = () => abort.abort();
-  const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'skill-set:mattpocock' }] });
-  assert.ok(
-    plan.items.every(item => item.problem === null),
-    JSON.stringify(plan),
+for (const didWrite of [false, true])
+  test(
+    didWrite ? '写入技能后取消：保留已出现的目录，来源待确认' : '写入技能前取消：仅报告已停止',
+    async testContext => {
+      const scenario = await createSkillsScenario(testContext);
+      const abort = new AbortController();
+      scenario.state[didWrite ? 'afterWrite' : 'beforeWrite'] = () => abort.abort();
+      const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'skill-set:mattpocock' }] });
+      assert.equal(plan.items[0].problem, null);
+      const result = await scenario.ccw.apply(plan.id, abort.signal);
+      const directory = path.join(scenario.claudeRoot, 'skills/tdd');
+      assert.equal(await exists(path.join(directory, 'SKILL.md')), didWrite);
+      assert.equal(await exists(path.join(scenario.claudeRoot, 'skills/code-review')), false);
+      assert.equal(await exists(scenario.records), false);
+      assert.equal(result.state, 'cancelled');
+      assert.equal(result.items[0].state, didWrite ? 'partial' : 'cancelled');
+      assert.deepEqual(result.items[0].effects, [
+        ...(didWrite ? [{ state: 'kept', code: 'preserved-at', detail: directory }] : []),
+        { state: 'skipped', code: 'cancelled' },
+      ]);
+    },
   );
-  const result = await scenario.ccw.apply(plan.id, abort.signal);
-  assert.equal(result.state, 'cancelled');
-  assert.equal(result.items[0].state, 'cancelled');
-  assert.deepEqual(result.items[0].effects, [{ state: 'skipped', code: 'cancelled' }]);
-});
 
 test('CLI 异常退出且没有输出：报告 CLI 安装失败，不改写为原因未知', async testContext => {
   const scenario = await createSkillsScenario(testContext);

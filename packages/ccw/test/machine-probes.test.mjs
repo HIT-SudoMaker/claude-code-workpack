@@ -129,6 +129,31 @@ test('只读命令超时：结束子进程', { timeout: 3_000 }, async () => {
   assert.equal(result.reason, undefined);
 });
 
+test('超时已触发终止：后续取消不覆盖原因', { timeout: 3_000 }, async testContext => {
+  const controller = new AbortController();
+  const schedule = globalThis.setTimeout;
+  const timeoutMs = 123;
+  testContext.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) =>
+    schedule(
+      delay === timeoutMs
+        ? () => {
+            callback(...args);
+            controller.abort();
+          }
+        : callback,
+      delay,
+      ...args,
+    ),
+  );
+  const result = await createMachine().execute(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    timeoutMs,
+    signal: controller.signal,
+  });
+  assert.equal(controller.signal.aborted, true);
+  assert.equal(result.failed, true);
+  assert.equal(result.reason, undefined);
+});
+
 test('交互命令超时：强制终止拒绝退出', () => {
   const childSource = `
     import { EventEmitter } from 'node:events';

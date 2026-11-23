@@ -163,6 +163,7 @@ export function createCcw(options: CcwOptions): Ccw {
             report: effect => notify({ kind: 'effect', id: item.id, effect }),
           });
           finished.add(item.id);
+          wasCancelled = job.result().problems.includes('cancelled');
         } catch (error) {
           if (errorCode(error) === 'cancelled') {
             wasCancelled = true;
@@ -171,7 +172,6 @@ export function createCcw(options: CcwOptions): Ccw {
         notify({ kind: 'checked', id: item.id, result: resultFor(item) });
         if (wasCancelled) break;
       }
-      wasCancelled ||= signal?.aborted === true;
       for (const [id, job] of current.work) {
         try {
           await verify(() => job.verify());

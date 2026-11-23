@@ -11,7 +11,7 @@ export interface ItemFacts {
   readonly outcome: WorkResult | undefined;
   /** 执行单元抛出的问题码；正常结束为 undefined */
   readonly failure: string | undefined;
-  /** 执行单元未正常结束，即取消检查在其内部触发 */
+  /** 该项尚未正常返回，包括未开始、被取消或抛出异常 */
   readonly interrupted: boolean;
   /** 整批因取消停止 */
   readonly cancelled: boolean;

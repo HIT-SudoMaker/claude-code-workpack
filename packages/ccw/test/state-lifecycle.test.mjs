@@ -10,6 +10,20 @@ const seed = {
   settings: { enabledPlugins: { 'github@claude-plugins-official': true, 'serena@claude-plugins-official': true } },
 };
 
+test('最后一项失败后才取消：整批保留失败结果', async testContext => {
+  const workspace = await createTestEnvironment(testContext, { seed });
+  const ccw = workspace.ccw(workspace.machine());
+  workspace.faults.editJson.set(workspace.settingsFile, new Error('operation-failed'));
+  const plan = await ccw.plan({ task: 'uninstall', selected: [{ id: 'plugin:github@claude-plugins-official' }] });
+  assert.equal(plan.items[0].problem, null);
+  const abort = new AbortController();
+  const result = await ccw.apply(plan.id, abort.signal, event => {
+    if (event.kind === 'checked') abort.abort();
+  });
+  assert.equal(result.items[0].state, 'failed');
+  assert.equal(result.state, 'failed');
+});
+
 async function createLifecycleScenario(testContext) {
   const workspace = await createTestEnvironment(testContext, { seed });
   return {

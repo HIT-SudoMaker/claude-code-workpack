@@ -16,6 +16,7 @@ export function createSkillsCliFixture(workspace) {
     crash: false,
     removeAfter: Infinity,
     generation: 'first',
+    beforeWrite: undefined,
     afterWrite: undefined,
   };
   async function npm(args, options) {
@@ -61,7 +62,9 @@ export function createSkillsCliFixture(workspace) {
     const selection = args.slice(args.indexOf('--skill') + 1, args.indexOf('--agent'));
     if (!selection.includes('*')) names = names.filter(name => selection.includes(name));
     const results = [];
+    await state.beforeWrite?.();
     for (const [index, name] of names.entries()) {
+      if (options.signal?.aborted) break;
       if (index >= state.failAfter) {
         results.push({ name, status: 'failed', error: 'fixture failure' });
         continue;

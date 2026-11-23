@@ -998,7 +998,7 @@ async function run(
     );
     // 只有取消信号触发的终止记为 cancelled；超时与输出超限仍按失败处理
     const abort = () => {
-      isCancelled = true;
+      if (!hasFailed) isCancelled = true;
       stop();
     };
     options.signal?.addEventListener('abort', abort, { once: true });
