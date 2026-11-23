@@ -93,7 +93,7 @@ async function createInstallationScenario(
         if (executable === cclineBinary || executable === officeBinary) {
           assert.deepEqual(args, ['--version']);
           if (executable === officeBinary) state.onOfficeProbe?.(options);
-          return ok(executable === cclineBinary ? cclineOutput : 'OfficeCLI 1.0.123');
+          return ok(executable === cclineBinary ? cclineOutput : (state.officeOutput ?? 'OfficeCLI 1.0.123'));
         }
         if (executable === 'git') {
           assert.equal(args[0], 'ls-remote');
@@ -646,6 +646,17 @@ test('npm 最终预检发现目标被替换为请求版本时不确认本次安�
   assert.equal((await scenario.readJson(scenario.settings)).statusLine, undefined);
   assert.equal(await fs.readFile(binary, 'utf8'), 'external replacement');
 });
+
+for (const [version, expected] of [
+  ['1.0.123-rc.1', 'partial'],
+  ['v1.0.123+build.1', 'done'],
+])
+  test(`OfficeCLI 部署后按完整版本确认发行版：${version}`, async testContext => {
+    const scenario = await createInstallationScenario(testContext);
+    scenario.state.officeOutput = `OfficeCLI ${version}`;
+    const result = await scenario.apply({ task: 'install', selected: [{ id: 'officecli' }] });
+    assert.equal(result.state, expected, JSON.stringify(result));
+  });
 
 // 操作边界：拒绝无效目标和不支持的动作
 test('拒绝不支持的动作和整目录删除参数', async testContext => {

@@ -241,6 +241,9 @@ for (const [left, right, sign] of [
   ['2.1.1-alpha.beta', '2.1.1-beta', -1],
   ['2.1.1-rc.1', '2.1.1', -1],
   ['2.1.1+build.5', '2.1.1', 0],
+  ['2.1.1-rc.1+build.5', '2.1.1-rc.1+build.6', 0],
+  ['2.1.1-9007199254740993', '2.1.1-9007199254740992', 1],
+  ['2.9007199254740993.0', '2.9007199254740992.0', 1],
   ['2.1.1', '2.1.1', 0],
   ['10.0.0', '9.0.0', 1],
   ['2.0.1', '2.0.1-beta', 1],
@@ -250,12 +253,12 @@ for (const [left, right, sign] of [
   });
 
 test('比较版本：不是版本号时拒绝，不返回 NaN', () => {
-  for (const value of ['latest', '2.2', '2.1.1 beta', ''])
+  for (const value of ['latest', '2.2', '2.1.1 beta', '02.1.1', '2.1.1-beta..x', '2.1.1-01', '2.1.1+build_', ''])
     assert.throws(() => compareVersions(value, '2.1.0'), /invalid-npm-result/);
 });
 
 test('已安装较新的预发布版本：保留而不降级到 latest', async testContext => {
-  const scenario = await createNpmScenario(testContext, { installed: true, installedVersion: '2.0.2-beta' });
+  const scenario = await createNpmScenario(testContext, { installed: true, installedVersion: '2.0.2-beta+build.5' });
   const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'ccline' }] });
   assert.equal(plan.items[0]?.problem, 'newer-version-preserved', JSON.stringify(plan));
   assert.equal(npmOf(scenario, 'install').length, 0);

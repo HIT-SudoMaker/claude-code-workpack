@@ -27,13 +27,14 @@ const INSTALL_FETCH_TIMEOUT_MS = 30_000;
 const QUERY_FLAGS = ['--fetch-retries=0', `--fetch-timeout=${QUERY_FETCH_TIMEOUT_MS}`] as const;
 const INSTALL_FLAGS = ['--fetch-retries=1', `--fetch-timeout=${INSTALL_FETCH_TIMEOUT_MS}`] as const;
 
-/** 三段数字版本，可带预发布或构建后缀 */
-const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/;
+/** SemVer 核心、预发布与构建元数据 */
+const VERSION_PATTERN =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
 /** 三段数字核心与预发布标识；构建后缀不参与先后比较 */
 interface ParsedVersion {
-  readonly core: readonly [number, number, number];
-  readonly prerelease: readonly (number | string)[];
+  readonly core: readonly [bigint, bigint, bigint];
+  readonly prerelease: readonly (bigint | string)[];
 }
 
 /**
@@ -42,7 +43,7 @@ interface ParsedVersion {
  * @param value - 待校验的边界数据
  * @returns 是否为版本字符串
  */
-export const isVersion = (value: unknown): value is string => typeof value === 'string' && VERSION_PATTERN.test(value);
+export const isVersion = (value: unknown): value is string => typeof value === 'string' && matchVersion(value) !== null;
 
 /**
  * 判断输入是否为不含预发布或构建后缀的三段数字版本号
@@ -133,30 +134,30 @@ export function compareVersions(left: string, right: string): number {
   const leftVersion = parseVersion(left);
   const rightVersion = parseVersion(right);
   if (leftVersion === null || rightVersion === null) throw new Error('invalid-npm-result');
-  for (let index = 0; index < 3; index++) {
-    const difference = (leftVersion.core[index] ?? 0) - (rightVersion.core[index] ?? 0);
-    if (difference !== 0) return difference;
+  for (const [index, number] of leftVersion.core.entries()) {
+    const other = rightVersion.core[index] ?? 0n;
+    if (number !== other) return number < other ? -1 : 1;
   }
   return comparePrerelease(leftVersion.prerelease, rightVersion.prerelease);
 }
 
-/** 解析三段数字版本；构建后缀丢弃，预发布中的数字标识转为数值 */
+/** 匹配版本语法并拒绝带前导零的数字预发布标识 */
+function matchVersion(value: string): RegExpExecArray | null {
+  const match = VERSION_PATTERN.exec(value);
+  if (match?.[0] !== value || match[4]?.split('.').some(identifier => /^0\d+$/.test(identifier))) return null;
+  return match;
+}
+
+/** 解析版本；忽略构建元数据，数字标识保持精确 */
 function parseVersion(value: string): ParsedVersion | null {
-  if (!isVersion(value)) return null;
-  // 核心版本不含连字符和加号，首个出现的符号即后缀分隔符
-  const suffixAt = value.search(/[-+]/);
-  const core = (suffixAt === -1 ? value : value.slice(0, suffixAt)).split('.').map(Number);
-  const [major, minor, patch] = core;
+  const match = matchVersion(value);
+  if (match === null) return null;
+  const [, major, minor, patch, prerelease] = match;
   if (major === undefined || minor === undefined || patch === undefined) return null;
-  const suffix = suffixAt === -1 ? '' : value.slice(suffixAt);
   return {
-    core: [major, minor, patch],
-    prerelease: suffix.startsWith('-')
-      ? suffix
-          .slice(1)
-          .split('.')
-          .map(identifier => (/^\d+$/.test(identifier) ? Number(identifier) : identifier))
-      : [],
+    core: [BigInt(major), BigInt(minor), BigInt(patch)],
+    prerelease:
+      prerelease?.split('.').map(identifier => (/^\d+$/.test(identifier) ? BigInt(identifier) : identifier)) ?? [],
   };
 }
 
@@ -165,18 +166,16 @@ function parseVersion(value: string): ParsedVersion | null {
  *
  * @remarks 无预发布的正式版本最晚；前面的标识全部相同时，标识较多者靠后
  */
-function comparePrerelease(left: readonly (number | string)[], right: readonly (number | string)[]): number {
+function comparePrerelease(left: ParsedVersion['prerelease'], right: ParsedVersion['prerelease']): number {
   if (left.length === 0) return right.length === 0 ? 0 : 1;
   if (right.length === 0) return -1;
   for (const [index, identifier] of left.entries()) {
     const other = right[index];
     if (other === undefined) break;
     // 数字标识按数值比较，且早于字母标识
-    if (typeof identifier === 'number' && typeof other === 'number') {
-      if (identifier !== other) return identifier - other;
-    } else if (typeof identifier === 'number') return -1;
-    else if (typeof other === 'number') return 1;
-    else if (identifier !== other) return identifier < other ? -1 : 1;
+    if (typeof identifier === 'bigint' && typeof other === 'string') return -1;
+    if (typeof identifier === 'string' && typeof other === 'bigint') return 1;
+    if (identifier !== other) return identifier < other ? -1 : 1;
   }
   return left.length - right.length;
 }
