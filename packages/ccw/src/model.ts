@@ -3,7 +3,7 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
 import { isObject, succeeded } from './machine.js';
-import type { CommandResult, Machine, ReadMachine, EffectMachine } from './machine.js';
+import type { CommandResult, Machine, ReadMachine, ScopedReadMachine, EffectMachine } from './machine.js';
 
 /** 由计划确定的实际操作；用户选择安装、移除或清理任务 */
 export type Action = 'install' | 'update' | 'configure' | 'detach' | 'uninstall' | 'clean';
@@ -116,12 +116,14 @@ export interface CcwOptions {
 }
 /** 向工具域提供配置路径以及相互分离的读写能力 */
 export interface Context extends Omit<CcwOptions, 'machine'> {
-  readonly machine: ReadMachine;
+  readonly machine: ScopedReadMachine;
   readonly effects: EffectMachine;
   readonly settingsFile: string;
   readonly stateFile: string;
   readonly storage: string;
 }
+/** 上下文中与能力无关的部分：用户目录、配置根、平台事实及推导的文件路径 */
+export type ContextBase = Omit<Context, 'machine' | 'effects'>;
 /** 保留执行闭包、实际动作和依赖能力，不能作为公开预览序列化 */
 export interface Prepared extends Work {
   readonly action?: Action;
@@ -170,16 +172,15 @@ export interface Domain {
  * 校验配置根并推导用户配置与 CCW 存储路径
  *
  * @param options - 用户目录、配置根、平台及注入的系统能力
- * @returns 工具域上下文，不创建目录或配置文件
+ * @returns 路径与平台事实，不含读写能力；能力由执行核心按作用域装配，不创建目录或配置文件
  * @throws Error - home、claudeRoot 或 cclineRoot 不是绝对路径或指向文件系统根
  */
-export function context(options: CcwOptions): Context {
+export function context(options: CcwOptions): ContextBase {
   for (const directory of [options.home, options.claudeRoot, options.cclineRoot])
     if (!path.isAbsolute(directory) || path.resolve(directory) === path.parse(path.resolve(directory)).root)
       throw new Error('invalid-config-root');
   return {
     ...options,
-    effects: options.machine,
     settingsFile: path.join(options.claudeRoot, 'settings.json'),
     stateFile:
       options.claudeState ??

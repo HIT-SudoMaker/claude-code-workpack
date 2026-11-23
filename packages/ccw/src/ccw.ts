@@ -4,6 +4,7 @@ import { errorCode } from './machine.js';
 import { cancelled, context } from './model.js';
 import type {
   CcwOptions,
+  Context,
   Domain,
   Inspection,
   ItemResult,
@@ -73,22 +74,25 @@ export interface Ccw {
  * @remarks 创建时不安装工具，读写由实例方法触发
  */
 export function createCcw(options: CcwOptions): Ccw {
-  const ctx = context(options);
+  const base = context(options);
   let busy = false;
   let approved: ApprovedPlan | undefined;
   const readScope = new AsyncLocalStorage<ReadScope>();
   const effectScope = createEffectScope(options.machine, () => readScope.getStore()?.denyWrites === true);
-  const effects = effectScope.machine;
-  const preparationContext = { ...ctx, effects, machine: createReadMachine(ctx.machine, () => readScope.getStore()) };
+  const preparationContext: Context = {
+    ...base,
+    effects: effectScope.machine,
+    machine: createReadMachine(options.machine, () => readScope.getStore()),
+  };
   const plan = createPlanner(preparationContext, readScope);
 
   async function inspect(signal?: AbortSignal, scope: 'contents' | 'data' = 'contents'): Promise<Inspection> {
     cancelled(signal);
     const deadlineMs = performance.now() + INSPECTION_TIMEOUT_MS;
-    const reading = {
-      ...ctx,
+    const reading: Context = {
+      ...base,
       effects: createEffectMachine(options.machine, () => false),
-      machine: createReadMachine(ctx.machine, () => ({ deadlineMs, ...(signal ? { signal } : {}) }), {
+      machine: createReadMachine(options.machine, () => ({ deadlineMs, ...(signal ? { signal } : {}) }), {
         shouldShareReads: true,
       }),
     };

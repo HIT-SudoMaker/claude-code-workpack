@@ -294,6 +294,19 @@ export type ReadMachine = Pick<
   | 'processes'
 >;
 
+/** 在共享预算内执行多笔读取的能力；由读取包装提供，底层适配器没有 */
+export interface SharedReads {
+  /**
+   * 在一个命令预算内执行多笔读取
+   *
+   * @param read - 共用预算的读取；子作用域继承取消、进度与超时码，期限取当前剩余时间与一次命令时限的较小者
+   * @returns 读取结果；预算耗尽时以作用域的超时码拒绝
+   */
+  share<T>(read: () => Promise<T>): Promise<T>;
+}
+/** 经作用域约束的读取能力：受预算、取消与可信查询门限制，并可共享预算 */
+export type ScopedReadMachine = ReadMachine & SharedReads;
+
 /** 只读短命令的默认毫秒时限 */
 export const READ_COMMAND_TIMEOUT_MS = 5_000;
 /** Git 元数据查询的默认毫秒时限 */

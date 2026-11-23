@@ -10,7 +10,7 @@ import {
   ownsSkill,
   checkSkillSource,
 } from './skill-files.js';
-import { READ_COMMAND_TIMEOUT_MS, isGitRevision, isObject, errorCode, succeeded } from './machine.js';
+import { isGitRevision, isObject, errorCode, succeeded } from './machine.js';
 import { createHash } from 'node:crypto';
 import { json, userBinDirectory } from './model.js';
 import type { Context, Domain, Prepared, Selection, Item } from './model.js';
@@ -334,21 +334,20 @@ function officeBinary(ctx: Context) {
  * 禁用自更新后探测 OfficeCLI 身份和版本
  *
  * @returns 经确认的三段版本，无法确认时为 null；命令调用拒绝仍向外传播
- * @remarks 版本与帮助探测共用一次观察命令的时限；版本输出缺少程序名时再查帮助
+ * @remarks 版本与帮助探测共用当前读取作用域的一次命令预算，核验阶段因此继承三十秒；版本输出缺少程序名时再查帮助
  */
 async function officeVersion(ctx: Context, binary: string) {
-  const deadlineMs = performance.now() + READ_COMMAND_TIMEOUT_MS;
-  const probe = (argument: string) =>
-    ctx.machine.execute(binary, [argument], {
-      env: { ...OFFICE_INTEGRATION.suppressSelfUpdate },
-      cwd: ctx.home,
-      timeoutMs: Math.max(1, Math.ceil(deadlineMs - performance.now())),
-    });
-  const output = await probe('--version');
-  const version = /\b(\d+\.\d+\.\d+)\b/.exec(output.stdout)?.[1];
-  if (!succeeded(output) || version === undefined) return null;
-  if (/\bofficecli\b/i.test(output.stdout)) return version;
-  if (performance.now() >= deadlineMs) return null;
-  const help = await probe('--help');
-  return succeeded(help) && /\bofficecli\b/i.test(help.stdout) ? version : null;
+  return ctx.machine.share(async () => {
+    const probe = (argument: string) =>
+      ctx.machine.execute(binary, [argument], {
+        env: { ...OFFICE_INTEGRATION.suppressSelfUpdate },
+        cwd: ctx.home,
+      });
+    const output = await probe('--version');
+    const version = /\b(\d+\.\d+\.\d+)\b/.exec(output.stdout)?.[1];
+    if (!succeeded(output) || version === undefined) return null;
+    if (/\bofficecli\b/i.test(output.stdout)) return version;
+    const help = await probe('--help');
+    return succeeded(help) && /\bofficecli\b/i.test(help.stdout) ? version : null;
+  });
 }

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   FETCH_BYTES_TIMEOUT_MS,
   FETCH_TEXT_TIMEOUT_MS,
@@ -5,7 +6,7 @@ import {
   READ_COMMAND_TIMEOUT_MS,
   SOURCE_TIMEOUT_MS,
 } from './machine.js';
-import type { CommandOptions, ReadMachine } from './machine.js';
+import type { CommandOptions, ReadMachine, ScopedReadMachine } from './machine.js';
 import { cancelled } from './model.js';
 import { SKILLS_CLI } from './management-catalog.js';
 import type { PreparationStage } from './model.js';
@@ -29,15 +30,17 @@ export interface ReadScope {
  * @returns 读取包装；缓存值克隆返回，失败也缓存，每次检查须新建实例
  * @throws 取消为 cancelled，非观察命令为 read-command-not-allowed；底层及进度异常原样传播
  * @remarks 作用域预算仅限制命令和远端读取；耗尽使用 timeoutCode，默认 inspection-timeout
- * 所有读取前后均检查取消，缓存命中也不例外
+ * 所有读取前后均检查取消，缓存命中也不例外；share 打开的子作用域只在 share 的回调内生效
  */
 export function createReadMachine(
   machine: ReadMachine,
   current: () => ReadScope | undefined,
   options: { readonly shouldShareReads?: boolean } = {},
-): ReadMachine {
+): ScopedReadMachine {
+  const nested = new AsyncLocalStorage<ReadScope>();
+  const active = () => nested.getStore() ?? current();
   const read = async <T>(work: (signal?: AbortSignal) => Promise<T>, cancellation?: AbortSignal) => {
-    const scope = current();
+    const scope = active();
     const signal =
       cancellation && scope?.signal ? AbortSignal.any([cancellation, scope.signal]) : (cancellation ?? scope?.signal);
     cancelled(signal);
@@ -66,7 +69,7 @@ export function createReadMachine(
     options: CommandOptions | undefined,
     work: (options: CommandOptions) => Promise<T>,
   ) => {
-    const scope = current();
+    const scope = active();
     if (!scope) return work(options ?? {});
     if (stage === 'inspect') timeoutMs = scope.commandTimeoutMs ?? timeoutMs;
     return read(async signal => {
@@ -118,6 +121,13 @@ export function createReadMachine(
       command('download', FETCH_BYTES_TIMEOUT_MS, options, bounded => machine.fetchBytes(url, bounded)),
     source: (repository, revision, folder, options) =>
       command('source', SOURCE_TIMEOUT_MS, options, bounded => machine.source(repository, revision, folder, bounded)),
+    share: <T>(read: () => Promise<T>): Promise<T> => {
+      const scope = active();
+      const budgetMs = scope?.commandTimeoutMs ?? READ_COMMAND_TIMEOUT_MS;
+      const remainingMs = scope?.deadlineMs === undefined ? Infinity : scope.deadlineMs - performance.now();
+      const deadlineMs = performance.now() + Math.max(0, Math.min(budgetMs, remainingMs));
+      return nested.run({ ...(scope ?? {}), deadlineMs }, read);
+    },
   };
 }
 

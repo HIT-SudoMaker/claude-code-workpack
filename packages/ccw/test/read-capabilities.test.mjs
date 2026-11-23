@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs/promises';
 import { test } from 'node:test';
+import { ok } from './test-environment.mjs';
 
 import { createReadMachine } from '../dist/read-machine.js';
 import { createEffectMachine, createEffectScope } from '../dist/effect-machine.js';
@@ -407,6 +408,89 @@ test('核验作用域：apply 的核验读取带禁止写入标记，效果作�
   assert.match(
     source,
     /createEffectScope\(\s*options\.machine,\s*\(\)\s*=>\s*readScope\.getStore\(\)\?\.denyWrites\s*===\s*true,?\s*\)/,
+  );
+});
+
+// 共享预算：多笔读取共用当前作用域的一次命令预算
+function probeFixture(scope) {
+  const budgets = [];
+  const reading = createReadMachine(
+    {
+      execute: async (file, args, options) => {
+        budgets.push(options.timeoutMs);
+        return { ...ok(), stdout: args[0] === '--version' ? '1.2.3' : 'officecli' };
+      },
+    },
+    () => scope,
+  );
+  const pair = () =>
+    reading.share(async () => {
+      await reading.execute('officecli', ['--version']);
+      await reading.execute('officecli', ['--help']);
+    });
+  return { budgets, pair };
+}
+
+test('共享预算：没有作用域期限时共用一次观察命令的时限', async () => {
+  const { budgets, pair } = probeFixture(undefined);
+  await pair();
+  assert.equal(budgets.length, 2);
+  assert.ok(
+    budgets.every(budget => budget > 0 && budget <= 5_000),
+    JSON.stringify(budgets),
+  );
+  assert.ok(budgets[1] <= budgets[0], JSON.stringify(budgets));
+});
+
+test('共享预算：核验作用域内继承作用域的命令预算，而不是观察时限', async () => {
+  const { budgets, pair } = probeFixture({
+    deadlineMs: performance.now() + 30_000,
+    commandTimeoutMs: 30_000,
+    timeoutCode: 'verification-timeout',
+  });
+  await pair();
+  assert.equal(budgets.length, 2);
+  assert.ok(
+    budgets.every(budget => budget > 5_000 && budget <= 30_000),
+    JSON.stringify(budgets),
+  );
+  assert.ok(budgets[1] <= budgets[0], JSON.stringify(budgets));
+});
+
+test('共享预算：不超过父作用域的剩余期限', async () => {
+  const { budgets, pair } = probeFixture({ deadlineMs: performance.now() + 1_000 });
+  await pair();
+  assert.ok(
+    budgets.every(budget => budget > 0 && budget <= 1_000),
+    JSON.stringify(budgets),
+  );
+});
+
+test('共享预算：离开共享作用域后恢复父作用域的预算', async () => {
+  const budgets = [];
+  const reading = createReadMachine(
+    { execute: async (file, args, options) => (budgets.push(options.timeoutMs), ok()) },
+    () => ({ deadlineMs: performance.now() + 30_000, commandTimeoutMs: 30_000, timeoutCode: 'verification-timeout' }),
+  );
+  await reading.share(() => reading.execute('officecli', ['--version']));
+  await reading.execute('officecli', ['--version']);
+  assert.ok(budgets[0] <= 30_000 && budgets[1] > 5_000, JSON.stringify(budgets));
+});
+
+test('共享预算：预算耗尽后以作用域的超时码拒绝', async () => {
+  const reading = createReadMachine(
+    {
+      execute: async (file, args, options) =>
+        new Promise(resolve => setTimeout(() => resolve(ok()), Math.max(5, options.timeoutMs))),
+    },
+    () => ({ commandTimeoutMs: 1, timeoutCode: 'verification-timeout' }),
+  );
+  await assert.rejects(
+    reading.share(async () => {
+      await reading.execute('officecli', ['--version']);
+      await reading.execute('officecli', ['--help']);
+    }),
+    /verification-timeout/,
   );
 });
 
