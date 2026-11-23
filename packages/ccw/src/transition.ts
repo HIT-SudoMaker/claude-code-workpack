@@ -1,25 +1,15 @@
 import { errorCode } from './machine.js';
+import { cancelled } from './model.js';
 import type { Change, Effect } from './model.js';
 import { step } from './work.js';
 import type { Attempt, Check, Receipt, Work } from './work.js';
-
-/** 执行核心提供给步骤的写入资格、核验与通知能力 */
-type Executor = Parameters<Work['run']>[0];
 
 /** 观察时的执行相位 */
 export interface Phase {
   /** 是否已派发写入 */
   readonly dispatched: boolean;
-  /** 已派发的写入是否正常返回且未报告失败 */
-  readonly clean: boolean;
-}
-
-/** 写入可用的执行能力 */
-export interface WriteContext {
-  /** 取消信号；已取消时写入能力以 cancelled 拒绝 */
-  readonly signal: AbortSignal | undefined;
-  /** 在禁止写入的核验作用域内读取 */
-  verify<T>(read: () => Promise<T>): Promise<T>;
+  /** 派发后的回执，区分明确失败和没有收到回执 */
+  readonly receipt: Receipt | undefined;
 }
 
 /** 效果词汇；done 或 kept 由 Module 按是否派发赋予 */
@@ -39,9 +29,11 @@ export interface TransitionBase<O> {
   readonly satisfied?: (observation: O) => boolean;
   /** 冻结事实未变，可以派发 */
   readonly intact: (observation: O) => boolean;
+  /** 紧贴写入重新确认资格，拒绝时不派发也不捕获证明 */
+  readonly preflight?: () => Promise<void>;
   /** 唯一写入；抛错记为未知回执，仍按事实核验；返回 void 视为正常返回 */
-  readonly write: (context: WriteContext) => Promise<Receipt | void>;
-  /** 漂移、未确认与已确认后回退的问题码；回退未提供时沿用漂移 */
+  readonly write: () => Promise<Receipt | void>;
+  /** 漂移、未确认与免写确认后回退的问题码；回退未提供时沿用漂移 */
   readonly codes: { readonly drift: string; readonly unconfirmed: string; readonly reverted?: string };
   /** 派发后完成与未派发即满足时的效果词汇；未提供的词汇不产生效果 */
   readonly effects: { readonly done?: EffectWord; readonly kept?: EffectWord };
@@ -120,6 +112,7 @@ interface Judgement<O, P> {
   readonly clean: boolean;
 }
 
+/** 将两种证明声明归一为一个执行步骤 */
 function build<O, P>(
   spec: TransitionBase<O>,
   settle: () => Promise<P>,
@@ -129,12 +122,12 @@ function build<O, P>(
 ): Work {
   const doneEffect = effectOf('done', spec.effects.done);
   const keptEffect = effectOf('kept', spec.effects.kept);
+  let dispatched = false;
   let captured: { readonly proof: P } | undefined;
   const assess = async (attempt: Attempt): Promise<Check> => {
-    const phase: Phase = {
-      dispatched: attempt.dispatched === true,
-      clean: attempt.receipt?.kind === 'returned' && attempt.receipt.failure === null,
-    };
+    const phase: Phase = { dispatched, receipt: attempt.receipt };
+    if (attempt.dispatched && !dispatched)
+      return { state: 'blocked', problem: attempt.receipt?.failure ?? spec.codes.unconfirmed };
     if (!phase.dispatched) await spec.require?.();
     const observation = await spec.observe(phase);
     if (!phase.dispatched) {
@@ -144,7 +137,9 @@ function build<O, P>(
       return { state: 'ready' };
     }
     if (captured === undefined) return { state: 'blocked', problem: attempt.receipt?.failure ?? captureFailed };
-    const judgement = { observation, proof: captured.proof, clean: phase.clean };
+    if (captured === undefined) return { state: 'blocked', problem: attempt.receipt?.failure ?? captureFailed };
+    const clean = phase.receipt?.kind === 'returned' && phase.receipt.failure === null;
+    const judgement = { observation, proof: captured.proof, clean };
     if (done(judgement)) return complete(doneEffect);
     return {
       state: 'blocked',
@@ -153,10 +148,13 @@ function build<O, P>(
         (diagnose ? diagnose(judgement) : spec.intact(observation) ? spec.codes.unconfirmed : spec.codes.drift),
     };
   };
-  return step(spec.changes, assess, async (signal: AbortSignal | undefined, verify: Executor['verify']) => {
+  return step(spec.changes, assess, async (signal, verify) => {
+    if (spec.preflight) await spec.preflight();
+    cancelled(signal);
+    dispatched = true;
     let receipt: Receipt;
     try {
-      receipt = (await spec.write({ signal, verify })) ?? { kind: 'returned', failure: null };
+      receipt = (await spec.write()) ?? { kind: 'returned', failure: null };
     } catch (error) {
       receipt = { kind: 'unknown', failure: errorCode(error) };
     }

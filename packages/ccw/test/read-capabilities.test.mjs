@@ -466,6 +466,13 @@ test('共享预算：不超过父作用域的剩余期限', async () => {
   );
 });
 
+test('共享预算：创建子作用域期间耗时不延长父期限', async testContext => {
+  let samples = 0;
+  testContext.mock.method(performance, 'now', () => [0, 2, 11][Math.min(samples++, 2)]);
+  const { pair } = probeFixture({ deadlineMs: 10, timeoutCode: 'verification-timeout' });
+  await assert.rejects(pair, /verification-timeout/);
+});
+
 test('共享预算：离开共享作用域后恢复父作用域的预算', async () => {
   const budgets = [];
   const reading = createReadMachine(

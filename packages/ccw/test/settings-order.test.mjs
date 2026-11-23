@@ -28,6 +28,8 @@ async function createSettingsScenario(
     writes: 0,
     rejectAfterWrite: false,
     loginCalls: 0,
+    login: async () => ok(),
+    loggedIn: true,
   };
   const machine = workspace.machine({
     npm: async () => ok('{}'),
@@ -42,9 +44,9 @@ async function createSettingsScenario(
       if (file === binary && args[0] === 'auth') {
         if (args[1] === 'login') {
           state.loginCalls++;
-          return ok();
+          return state.login();
         }
-        if (args[1] === 'status') return ok('{"loggedIn":true}');
+        if (args[1] === 'status') return ok(JSON.stringify({ loggedIn: state.loggedIn }));
       }
       return fail();
     },
@@ -702,6 +704,23 @@ test('拒绝 helper 漂移：保护新增调用入口', async testContext => {
 });
 
 // 写入已生效时的失败恢复
+for (const loggedIn of [true, false])
+  test(`登录回执丢失：按实际认证结果结算 (${loggedIn})`, async testContext => {
+    const scenario = await createSettingsScenario(testContext, { hasProgram: true });
+    scenario.state.loggedIn = loggedIn;
+    scenario.state.login = async () => {
+      throw new Error('operation-failed');
+    };
+    const result = await scenario.apply({ mode: 'official', login: 'yes' });
+    assert.equal(result.state, loggedIn ? 'done' : 'partial', JSON.stringify(result));
+    assert.equal(
+      result.items[0].effects.some(effect => effect.code === 'operation-failed'),
+      !loggedIn,
+    );
+    assert.equal(scenario.state.loginCalls, 1);
+    assert.ok(scenario.calls.some(call => call.kind === 'execute' && call.args[1] === 'status'));
+  });
+
 test('适配器写后拒绝：立即核查已生效配置后继续登录', async testContext => {
   const scenario = await createSettingsScenario(testContext, {
     hasProgram: true,

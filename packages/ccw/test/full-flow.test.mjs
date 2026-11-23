@@ -49,7 +49,7 @@ async function createInstallationScenario(
       },
       processes: async () => [],
       npm: async (args, options) => {
-        state.onNpm?.(args, options);
+        await state.onNpm?.(args, options);
         const last = args.at(-1);
         if (state.fail === 'npm:' + args[0]) return fail();
         if (args[0] === 'exec') return skills.npm(args, options);
@@ -89,9 +89,10 @@ async function createInstallationScenario(
         }
         throw new Error('Unexpected npm command: ' + args[0]);
       },
-      execute: async (executable, args) => {
+      execute: async (executable, args, options) => {
         if (executable === cclineBinary || executable === officeBinary) {
           assert.deepEqual(args, ['--version']);
+          if (executable === officeBinary) state.onOfficeProbe?.(options);
           return ok(executable === cclineBinary ? cclineOutput : 'OfficeCLI 1.0.123');
         }
         if (executable === 'git') {
@@ -605,6 +606,45 @@ test('OfficeCLI 写入后回执丢失，由统一步骤核验实际结果', asyn
   assert.equal(result.state, 'done');
   assert.ok(!result.items[0].effects.some(effect => effect.state === 'failed'));
   assert.ok(await exists(path.join(scenario.claudeRoot, 'skills/officecli/SKILL.md')));
+});
+
+for (const elapsedMs of [6_000, 31_000])
+  test(`OfficeCLI 首次部署核验使用独立预算：${elapsedMs} 毫秒`, async testContext => {
+    const scenario = await createInstallationScenario(testContext);
+    let now = 0;
+    testContext.mock.method(performance, 'now', () => now);
+    scenario.state.onOfficeProbe = options => {
+      assert.equal(options.timeoutMs, 30_000);
+      now += elapsedMs;
+    };
+    const result = await scenario.apply({ task: 'install', selected: [{ id: 'officecli' }] });
+    const timedOut = elapsedMs > 30_000;
+    assert.equal(result.state, timedOut ? 'partial' : 'done', JSON.stringify(result));
+    assert.equal(
+      result.items[0].effects.some(effect => effect.code === 'verification-timeout'),
+      timedOut,
+    );
+    assert.equal(await exists(path.join(scenario.claudeRoot, 'skills/officecli/SKILL.md')), !timedOut);
+  });
+
+test('npm 最终预检发现目标被替换为请求版本时不确认本次安装', async testContext => {
+  const scenario = await createInstallationScenario(testContext);
+  const binary = path.join(scenario.home, '.claude/ccline', process.platform === 'win32' ? 'ccline.exe' : 'ccline');
+  const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'ccline' }] });
+  assert.equal(plan.items[0].problem, null);
+  const result = await scenario.ccw.apply(plan.id, undefined, event => {
+    if (event.kind !== 'started') return;
+    scenario.state.onNpm = async args => {
+      if (args[0] !== 'ls' || scenario.packages.has('@cometix/ccline')) return;
+      await scenario.write(binary, 'external replacement');
+      scenario.packages.set('@cometix/ccline', '2.0.1');
+    };
+  });
+  assert.equal(scenario.calls.filter(call => call.kind === 'npm' && call.target === 'install').length, 0);
+  assert.equal(result.state, 'failed');
+  assert.deepEqual(result.items[0].effects, [{ state: 'failed', code: 'program-changed' }]);
+  assert.equal((await scenario.readJson(scenario.settings)).statusLine, undefined);
+  assert.equal(await fs.readFile(binary, 'utf8'), 'external replacement');
 });
 
 // 操作边界：拒绝无效目标和不支持的动作

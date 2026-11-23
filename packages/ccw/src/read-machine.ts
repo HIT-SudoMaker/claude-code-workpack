@@ -124,8 +124,7 @@ export function createReadMachine(
     share: <T>(read: () => Promise<T>): Promise<T> => {
       const scope = active();
       const budgetMs = scope?.commandTimeoutMs ?? READ_COMMAND_TIMEOUT_MS;
-      const remainingMs = scope?.deadlineMs === undefined ? Infinity : scope.deadlineMs - performance.now();
-      const deadlineMs = performance.now() + Math.max(0, Math.min(budgetMs, remainingMs));
+      const deadlineMs = Math.min(scope?.deadlineMs ?? Infinity, performance.now() + budgetMs);
       return nested.run({ ...(scope ?? {}), deadlineMs }, read);
     },
   };

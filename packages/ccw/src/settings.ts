@@ -362,10 +362,10 @@ function writeSettings(
 function loginWork(claude: ClaudeCommand): Prepared {
   return transition({
     changes: [{ code: 'login-browser' }],
-    observe: async ({ dispatched, clean }) => {
+    observe: async ({ dispatched, receipt }) => {
       await claude.verify();
-      // 回执未干净返回时不再查询认证状态，问题码取回执
-      if (!dispatched || !clean) return false;
+      // 明确失败时保留回执；丢失回执时查询认证事实
+      if (!dispatched || (receipt?.kind === 'returned' && receipt.failure !== null)) return false;
       const status: unknown = JSON.parse(success(await claude.execute(['auth', 'status', '--json'])));
       return isObject(status) && status.loggedIn === true;
     },

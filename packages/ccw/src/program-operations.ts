@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { transition } from './transition.js';
 import type { Work } from './work.js';
 import type { Change, Context } from './model.js';
-import { cancelled, commandReceipt } from './model.js';
+import { commandReceipt } from './model.js';
 import { npmVersion, verifyNpmScope } from './program-channels.js';
 import type { FrozenNpmScope } from './program-channels.js';
 import { npmInstallArgs, npmUninstallArgs } from './npm-registry.js';
@@ -147,8 +147,7 @@ export function npmProgram(
       done: { code: target.version === null ? 'program-removed' : 'program-ready' },
       kept: { code: 'program-kept' },
     },
-    write: async ({ signal }) => {
-      cancelled(signal);
+    preflight: async () => {
       await verifyNpmScope(ctx, target.scope);
       await target.assertReady?.();
       if (
@@ -156,6 +155,8 @@ export function npmProgram(
         (await ctx.machine.fingerprint(target.binary)) !== target.beforeStamp
       )
         throw new Error('program-changed');
+    },
+    write: async () => {
       const result = await ctx.effects.npm(
         target.version === null
           ? npmUninstallArgs(['uninstall', '-g', ...target.scope.args, '--ignore-scripts', target.name])
