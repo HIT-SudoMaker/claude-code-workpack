@@ -29,7 +29,10 @@ async function createPreparationScenario(testContext, overrides = {}) {
   const cli = createSkillsCliFixture(workspace);
   const machine = workspace.machine({
     execute: overrides.execute ?? (async () => ok(revision)),
-    npm: overrides.npm ?? cli.npm,
+    npm: (args, options) => {
+      if (args[0] === 'exec' && overrides.npm) return overrides.npm(args, options);
+      return cli.npm(args, options);
+    },
   });
   const ccw = workspace.ccw(machine, { platform: process.platform });
   return { ...workspace, machine, ccw };
@@ -95,7 +98,7 @@ test('准备技能：报告获取步骤', async testContext => {
   assert.equal(plan.items[0].problem, null);
   assert.deepEqual(
     events.map(event => event.stage),
-    ['inspect', 'metadata', 'source'],
+    ['inspect', 'metadata', 'inspect', 'metadata', 'source'],
   );
   assert.ok(events.every(event => event.id === 'skill-set:ssre2'));
   assert.equal(await exists(path.join(home, '.claude')), false);
@@ -121,15 +124,10 @@ test('并行准备：限制两项并保留进度归属和结果顺序', { timeou
     },
     async npm(args) {
       await pause();
-      return ok(
-        '◇  Available Skills\n│    ' +
-          (args[6].endsWith('ssre2-design')
-            ? 'ssre2-design'
-            : args[6].includes('mattpocock')
-              ? 'matt-member'
-              : 'ssre-member') +
-          '\n└  Use --skill <name> to install specific skills',
-      );
+      const listing = args[6].includes('mattpocock')
+        ? 'Mattpocock Skills\n│    matt-member'
+        : '│    ssre2-design\n│    ssre-member';
+      return ok(`◇  Available Skills\n${listing}\n└  Use --skill <name> to install specific skills`);
     },
   });
   const ids = ['skill-set:ssre2', 'skill-set:mattpocock', 'skill:ssre2-design'];
@@ -145,12 +143,16 @@ test('并行准备：限制两项并保留进度归属和结果顺序', { timeou
     plan.items.map(item => item.id),
     ids,
   );
-  assert.ok(plan.items.every(item => item.problem === null));
+  assert.deepEqual(
+    plan.items.map(item => item.problem),
+    [null, null, 'overlapping-selection'],
+  );
+  assert.equal(events.filter(event => event.stage === 'metadata').length, ids.length + 1);
   for (const item of plan.items) {
     const own = events.filter(event => event.id === item.id);
     assert.deepEqual(
       own.map(event => event.stage),
-      ['inspect', 'metadata', 'source'],
+      own.length === 5 ? ['inspect', 'metadata', 'inspect', 'metadata', 'source'] : ['inspect', 'metadata', 'source'],
     );
     assert.ok(own.every(event => event.title === item.title));
   }

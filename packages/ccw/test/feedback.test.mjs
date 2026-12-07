@@ -450,7 +450,7 @@ test('简洁预览保留不可执行原因、技能替换和移除范围', () =>
   });
   assert.match(text, /不可执行 1/);
   assert.match(text, /GitHub +无法执行：/);
-  assert.match(text, /清理此来源的旧技能并重新安装/);
+  assert.match(text, /更新此来源的技能并移出旧成员/);
   assert.match(text, /保留会话记录和个人文件/);
 });
 

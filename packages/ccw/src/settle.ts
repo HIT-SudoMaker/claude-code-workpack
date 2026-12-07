@@ -2,7 +2,7 @@ import type { Effect, ItemResult, RunResult } from './model.js';
 import type { WorkResult } from './work.js';
 
 /** 推导单项结果所需的全部事实；不含可变状态 */
-export interface ItemFacts {
+interface ItemFacts {
   readonly id: string;
   readonly title: string;
   /** 计划阶段冻结的问题码；非 null 时该项不执行 */
@@ -17,7 +17,7 @@ export interface ItemFacts {
   readonly cancelled: boolean;
 }
 
-/** 由原因码补入效果时记为跳过的闭集：因取消停止，或前置依赖未满足（含未装 Claude） */
+/** 补入效果时记为跳过的原因码，未安装 Claude 属于前置依赖未满足 */
 const SKIPPED_CAUSES: ReadonlySet<string> = new Set(['cancelled', 'dependency-not-ready', 'claude-not-installed']);
 
 /**

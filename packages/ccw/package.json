@@ -1,6 +1,6 @@
 {
   "name": "@hit-sudomaker/ccw",
-  "version": "0.5.2",
+  "version": "0.5.4",
   "description": "Claude Code lifecycle management terminal",
   "license": "MIT",
   "type": "module",
@@ -36,6 +36,7 @@
   "dependencies": {
     "ink": "8.0.0",
     "react": "19.3.1",
+    "skills": "1.9.0",
     "string-width": "8.3.0",
     "wrap-ansi": "10.0.2"
   },

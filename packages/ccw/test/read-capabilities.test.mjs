@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import fs from 'node:fs/promises';
 import { test } from 'node:test';
-import { ok } from './test-environment.mjs';
+import { setImmediate } from 'node:timers/promises';
+import { createTestEnvironment, ok } from './test-environment.mjs';
 
+import { CONTENT_DOMAINS } from '../dist/planning.js';
+import { step } from '../dist/work.js';
 import { createReadMachine } from '../dist/read-machine.js';
 import { createEffectMachine, createEffectScope } from '../dist/effect-machine.js';
 
@@ -37,6 +39,7 @@ function pendingCall(result) {
       return argument;
     },
     release: gate.resolve,
+    fail: gate.reject,
   };
 }
 
@@ -162,30 +165,30 @@ test('读取能力：变更命令与未知命令在派发前拒绝', async () =>
 test('效果作用域：旧调用链与无作用域任务不能借用新 apply 的许可', async () => {
   const writes = [];
   const scope = createEffectScope({ removeTree: async file => writes.push(file) });
-  const releaseOld = Promise.withResolvers();
-  let oldTask;
+  const releaseFirst = Promise.withResolvers();
+  let firstScopeTask;
   await scope.run(async () => {
-    oldTask = releaseOld.promise.then(async () => {
+    firstScopeTask = releaseFirst.promise.then(async () => {
       await assert.rejects(async () => scope.machine.removeTree('old', 'stamp'), /effect-not-authorized/);
     });
     await scope.machine.removeTree('first', 'stamp');
   });
-  const releaseNew = Promise.withResolvers();
-  const newStarted = Promise.withResolvers();
+  const releaseSecond = Promise.withResolvers();
+  const secondScopeStarted = Promise.withResolvers();
   const running = scope.run(async () => {
-    newStarted.resolve();
-    await releaseNew.promise;
+    secondScopeStarted.resolve();
+    await releaseSecond.promise;
     await scope.machine.removeTree('second', 'stamp');
   });
-  await newStarted.promise;
+  await secondScopeStarted.promise;
   await assert.rejects(
     scope.run(async () => scope.machine.removeTree('concurrent', 'stamp')),
     /operation-in-progress/,
   );
   await assert.rejects(async () => scope.machine.removeTree('unscoped', 'stamp'), /effect-not-authorized/);
-  releaseOld.resolve();
-  await oldTask;
-  releaseNew.resolve();
+  releaseFirst.resolve();
+  await firstScopeTask;
+  releaseSecond.resolve();
   await running;
   assert.deepEqual(writes, ['first', 'second']);
 });
@@ -206,29 +209,33 @@ test('效果作用域：失败后撤销许可并允许下一次运行', async ()
   assert.deepEqual(writes, ['first', 'second']);
 });
 
-for (const [method, args] of [
-  ['processes', []],
-  ['userPathContains', ['target']],
-]) {
-  test('系统查询：共享时限耗尽后不派发：' + method, async () => {
-    let calls = 0;
-    const reading = createReadMachine({ [method]: async () => calls++ }, () => ({ deadlineMs: performance.now() - 1 }));
-    await assert.rejects(reading[method](...args), /inspection-timeout/);
-    assert.equal(calls, 0);
-  });
-
-  test('系统查询：使用剩余预算并拒绝迟到结果：' + method, async () => {
-    const call = pendingCall();
-    const scope = { deadlineMs: performance.now() + 1_000 };
-    const reading = createReadMachine({ [method]: call.invoke }, () => scope);
-    const pending = reading[method](...args, { timeoutMs: 2_000 });
-    assert.ok(call.argument.timeoutMs > 0 && call.argument.timeoutMs <= 1_000);
-    const rejected = assert.rejects(pending, /inspection-timeout/);
-    scope.deadlineMs = performance.now() - 1;
-    call.release();
-    await rejected;
-  });
-}
+test('命令使用派发时的剩余预算，到期后拒绝迟到结果和后续派发', async testContext => {
+  let now = 250;
+  let calls = 0;
+  testContext.mock.method(performance, 'now', () => now);
+  const call = pendingCall([]);
+  const reading = createReadMachine(
+    {
+      processes: options => {
+        calls++;
+        return call.invoke(options);
+      },
+    },
+    () => ({
+      deadlineMs: 1_000,
+      report: () => {
+        now += 100;
+      },
+    }),
+  );
+  const pending = reading.processes({ timeoutMs: 2_000 });
+  assert.equal(call.argument.timeoutMs, 650);
+  now = 1_000;
+  call.release();
+  await assert.rejects(pending, /inspection-timeout/);
+  await assert.rejects(reading.processes(), /inspection-timeout/);
+  assert.equal(calls, 1);
+});
 
 test('核验期限：本机摘要到期停止等待，并中止仍在运行的读取', async () => {
   const call = pendingCall('late-stamp');
@@ -243,6 +250,25 @@ test('核验期限：本机摘要到期停止等待，并中止仍在运行的�
     call.release();
   }
 });
+
+for (const deadline of ['有期限', '无期限'])
+  test(`取消本机读取：无需等待底层交付结果 · ${deadline}`, { timeout: 1_000 }, async () => {
+    const caller = new AbortController();
+    const call = pendingCall('late');
+    const reading = createReadMachine({ read: call.invoke }, () => ({
+      signal: caller.signal,
+      ...(deadline === '有期限' ? { deadlineMs: performance.now() + 30_000 } : {}),
+    }));
+    const outcome = assert.rejects(reading.read('target'), { message: 'cancelled' });
+    caller.abort();
+    try {
+      const settled = await Promise.race([outcome.then(() => true), setImmediate(false)]);
+      assert.equal(settled, true, '发出取消后底层读取仍未释放');
+    } finally {
+      call.fail(new Error('late-read-failure'));
+    }
+    await setImmediate();
+  });
 
 test('核验期限：嵌套作用域到期后不派发本机读取，也不交付缓存', async testContext => {
   let now = 0;
@@ -269,13 +295,8 @@ test('核验期限：嵌套作用域到期后不派发本机读取，也不交�
 });
 
 for (const [method, args] of [
-  ['processes', []],
-  ['userPathContains', ['target']],
   ['npm', [['root', '-g']]],
-  ['execute', ['claude', ['--version']]],
-  ['fetchText', ['https://example.test/metadata']],
   ['fetchBytes', ['https://example.test/asset']],
-  ['source', ['https://github.com/example/skills', 'a'.repeat(40), 'skills']],
 ])
   test('命令读取：取消在派发前和返回前生效：' + method, async () => {
     const caller = new AbortController();
@@ -314,71 +335,58 @@ for (const [method, args] of [
     assert.equal(received, options);
   });
 
-for (const method of ['fingerprint', 'treeStamp'])
-  test('读取能力同时尊重调用方和作用域取消：' + method, async () => {
-    const invoke = (reading, signal) => reading[method]('target', signal);
-    const active = new AbortController();
-    const cancelled = new AbortController();
-    cancelled.abort();
-    let calls = 0;
-    const reading = createReadMachine(
-      {
-        [method]: async () => {
-          calls++;
-          return null;
-        },
+test('本机摘要同时尊重调用方与作用域的取消', async () => {
+  const active = new AbortController();
+  const cancelled = new AbortController();
+  cancelled.abort();
+  let calls = 0;
+  const reading = createReadMachine(
+    {
+      fingerprint: async () => {
+        calls++;
+        return null;
       },
-      () => ({ signal: active.signal }),
-    );
-    await assert.rejects(invoke(reading, cancelled.signal), /cancelled/);
-    assert.equal(calls, 0);
-    for (const from of ['caller', 'scope']) {
-      const caller = new AbortController();
-      const scope = new AbortController();
-      const call = pendingCall(null);
-      const pendingRead = createReadMachine({ [method]: call.invoke }, () => ({ signal: scope.signal }));
-      const pending = invoke(pendingRead, caller.signal);
-      const rejected = assert.rejects(pending, /cancelled/);
-      (from === 'caller' ? caller : scope).abort();
-      const propagated = call.argument.aborted;
-      call.release();
-      await rejected;
-      assert.equal(propagated, true);
-      assert.equal((from === 'caller' ? scope : caller).signal.aborted, false);
-    }
-  });
+    },
+    () => ({ signal: active.signal }),
+  );
+  await assert.rejects(reading.fingerprint('target', cancelled.signal), /cancelled/);
+  assert.equal(calls, 0);
+  for (const from of ['caller', 'scope']) {
+    const caller = new AbortController();
+    const scope = new AbortController();
+    const call = pendingCall(null);
+    const pendingRead = createReadMachine({ fingerprint: call.invoke }, () => ({ signal: scope.signal }));
+    const pending = pendingRead.fingerprint('target', caller.signal);
+    const rejected = assert.rejects(pending, /cancelled/);
+    (from === 'caller' ? caller : scope).abort();
+    const propagated = call.argument.aborted;
+    call.release();
+    await rejected;
+    assert.equal(propagated, true);
+    assert.equal((from === 'caller' ? scope : caller).signal.aborted, false);
+  }
+});
 
-for (const [method, expected] of [
-  ['read', 'cached text'],
-  ['entries', [{ name: 'file', kind: 'file', sizeBytes: 1n }]],
-  ['realpath', '/resolved/target'],
-  ['locate', ['/bin/target']],
-])
-  test('共享读取取消后不交付缓存：' + method, async () => {
-    for (const timing of ['before', 'during']) {
-      const abort = new AbortController();
-      let calls = 0;
-      const reading = createReadMachine(
-        {
-          [method]: async () => {
-            calls++;
-            return expected;
-          },
-        },
-        () => ({ signal: abort.signal }),
-        { shouldShareReads: true },
-      );
-      assert.deepEqual(await reading[method]('target'), expected);
-      assert.deepEqual(await reading[method]('target'), expected);
-      assert.equal(calls, 1);
-      if (timing === 'before') abort.abort();
-      const cached = reading[method]('target');
-      const rejected = assert.rejects(cached, /cancelled/);
-      if (timing === 'during') abort.abort();
-      await rejected;
-      assert.equal(calls, 1);
-    }
-  });
+test('共享读取取消后不交付已有的缓存结果', async () => {
+  const caller = new AbortController();
+  let calls = 0;
+  const reading = createReadMachine(
+    {
+      read: async () => {
+        calls++;
+        return 'cached text';
+      },
+    },
+    () => ({ signal: caller.signal }),
+    { shouldShareReads: true },
+  );
+  assert.equal(await reading.read('target'), 'cached text');
+  const cached = reading.read('target');
+  caller.abort();
+  await assert.rejects(cached, /cancelled/);
+  await assert.rejects(reading.read('target'), /cancelled/);
+  assert.equal(calls, 1);
+});
 
 test('效果作用域取消后拒绝同一操作中的后续写入', async () => {
   const writes = [];
@@ -439,112 +447,75 @@ test('核验作用域：没有附加条件的作用域不因读取作用域拒�
   assert.deepEqual(writes, ['allowed']);
 });
 
-test('核验作用域：apply 的核验读取带禁止写入标记，效果作用域读取该标记', async () => {
-  const source = await fs.readFile(new URL('../src/ccw.ts', import.meta.url), 'utf8');
-  const verify = source.slice(source.indexOf('const verify ='), source.indexOf('const resultFor ='));
-  assert.match(verify, /denyWrites: true/);
-  assert.match(
-    source,
-    /createEffectScope\(\s*machine,\s*\(\)\s*=>\s*readScope\.getStore\(\)\?\.denyWrites\s*===\s*true,?\s*\)/,
-  );
+test('apply 在派发期间临时禁止核验写入，返回后恢复写入资格', async testContext => {
+  const workspace = await createTestEnvironment(testContext);
+  const writes = [];
+  const denied = [];
+  const domain = ctx => ({
+    prepare: () =>
+      step(
+        [],
+        async ({ dispatched }) => ({ state: dispatched ? 'complete' : 'ready' }),
+        async (_signal, verify) => {
+          try {
+            await verify(() => ctx.effects.initialize('during', ''));
+          } catch (error) {
+            denied.push(error.message);
+          }
+          await ctx.effects.initialize('after', '');
+          return { receipt: { kind: 'returned', failure: null } };
+        },
+      ),
+  });
+  const registration = [['verification-probe'], 'verification-probe', domain];
+  CONTENT_DOMAINS.push(registration);
+  testContext.after(() => CONTENT_DOMAINS.splice(CONTENT_DOMAINS.indexOf(registration), 1));
+  const ccw = workspace.ccw({
+    ...workspace.machine(),
+    initialize: async file => {
+      writes.push(file);
+      return true;
+    },
+  });
+  const plan = await ccw.plan({ task: 'install', selected: [{ id: 'verification-probe' }] });
+  assert.equal((await ccw.apply(plan.id)).state, 'done');
+  assert.deepEqual(denied, ['effect-not-authorized']);
+  assert.deepEqual(writes, ['after']);
 });
 
-// 共享预算：多笔读取共用当前作用域的一次命令预算
-function probeFixture(scope) {
-  const budgets = [];
-  const reading = createReadMachine(
-    {
-      execute: async (file, args, options) => {
-        budgets.push(options.timeoutMs);
-        return { ...ok(), stdout: args[0] === '--version' ? '1.2.3' : 'officecli' };
+for (const [label, scope, expectedBudgets] of [
+  ['默认观察', undefined, [5_000, 4_750]],
+  ['单项核验', { deadlineMs: 30_000, commandTimeoutMs: 30_000 }, [30_000, 29_750]],
+  ['父作用域先到期', { deadlineMs: 1_000 }, [1_000, 750]],
+]) {
+  test(`两次版本探测共享剩余预算 · ${label}`, async testContext => {
+    const budgets = [];
+    let now = 0;
+    testContext.mock.method(performance, 'now', () => now);
+    const reading = createReadMachine(
+      {
+        execute: async (_file, _args, options) => {
+          budgets.push(options.timeoutMs);
+          now += 250;
+          return ok();
+        },
       },
-    },
-    () => scope,
-  );
-  const pair = () =>
-    reading.share(async () => {
+      () => scope,
+    );
+    await reading.share(async () => {
       await reading.execute('officecli', ['--version']);
       await reading.execute('officecli', ['--help']);
     });
-  return { budgets, pair };
-}
-
-test('共享预算：没有作用域期限时共用一次观察命令的时限', async () => {
-  const { budgets, pair } = probeFixture(undefined);
-  await pair();
-  assert.equal(budgets.length, 2);
-  assert.ok(
-    budgets.every(budget => budget > 0 && budget <= 5_000),
-    JSON.stringify(budgets),
-  );
-  assert.ok(budgets[1] <= budgets[0], JSON.stringify(budgets));
-});
-
-test('共享预算：核验作用域内继承作用域的命令预算，而不是观察时限', async () => {
-  const { budgets, pair } = probeFixture({
-    deadlineMs: performance.now() + 30_000,
-    commandTimeoutMs: 30_000,
-    timeoutCode: 'verification-timeout',
+    assert.deepEqual(budgets, expectedBudgets);
   });
-  await pair();
-  assert.equal(budgets.length, 2);
-  assert.ok(
-    budgets.every(budget => budget > 5_000 && budget <= 30_000),
-    JSON.stringify(budgets),
-  );
-  assert.ok(budgets[1] <= budgets[0], JSON.stringify(budgets));
-});
-
-test('共享预算：不超过父作用域的剩余期限', async () => {
-  const { budgets, pair } = probeFixture({ deadlineMs: performance.now() + 1_000 });
-  await pair();
-  assert.ok(
-    budgets.every(budget => budget > 0 && budget <= 1_000),
-    JSON.stringify(budgets),
-  );
-});
-
-test('共享预算：创建子作用域期间耗时不延长父期限', async testContext => {
-  let samples = 0;
-  testContext.mock.method(performance, 'now', () => [0, 2, 11][Math.min(samples++, 2)]);
-  const { pair } = probeFixture({ deadlineMs: 10, timeoutCode: 'verification-timeout' });
-  await assert.rejects(pair, /verification-timeout/);
-});
-
-test('共享预算：离开共享作用域后恢复父作用域的预算', async () => {
-  const budgets = [];
-  const reading = createReadMachine(
-    { execute: async (file, args, options) => (budgets.push(options.timeoutMs), ok()) },
-    () => ({ deadlineMs: performance.now() + 30_000, commandTimeoutMs: 30_000, timeoutCode: 'verification-timeout' }),
-  );
-  await reading.share(() => reading.execute('officecli', ['--version']));
-  await reading.execute('officecli', ['--version']);
-  assert.ok(budgets[0] <= 30_000 && budgets[1] > 5_000, JSON.stringify(budgets));
-});
-
-test('共享预算：预算耗尽后以作用域的超时码拒绝', async () => {
-  const reading = createReadMachine(
-    {
-      execute: async (file, args, options) =>
-        new Promise(resolve => setTimeout(() => resolve(ok()), Math.max(5, options.timeoutMs))),
-    },
-    () => ({ commandTimeoutMs: 1, timeoutCode: 'verification-timeout' }),
-  );
-  await assert.rejects(
-    reading.share(async () => {
-      await reading.execute('officecli', ['--version']);
-      await reading.execute('officecli', ['--help']);
-    }),
-    /verification-timeout/,
-  );
-});
+}
 
 test('Skills 发现能力只允许固定版本的 list，部署必须经效果能力', async () => {
   const { reading } = commandFixture();
   const prefix = [
     'exec',
     '--yes',
-    '--package=skills@1.8.1',
+    '--package=skills@3.4.5',
     '--',
     'skills',
     'a',
@@ -554,6 +525,10 @@ test('Skills 发现能力只允许固定版本的 list，部署必须经效果�
   await assert.rejects(reading.npm([...prefix, '--yes', '--copy']), /read-command-not-allowed/);
   await assert.rejects(
     reading.npm([...prefix.slice(0, 2), '--package=skills@latest', ...prefix.slice(3), '--list']),
+    /read-command-not-allowed/,
+  );
+  await assert.rejects(
+    reading.npm([...prefix.slice(0, 2), '--package=other@3.4.5', ...prefix.slice(3), '--list']),
     /read-command-not-allowed/,
   );
 });

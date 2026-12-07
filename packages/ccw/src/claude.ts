@@ -2,7 +2,7 @@ import { prepareDefaultSettings } from './settings.js';
 import { knownTitle } from './management-catalog.js';
 import type { Context, Domain, Inspection, Prepared, Selection } from './model.js';
 import path from 'node:path';
-import { READ_COMMAND_TIMEOUT_MS, isObject } from './machine.js';
+import { READ_COMMAND_TIMEOUT_MS, errorCode, isObject } from './machine.js';
 import { claudeRunning } from './claude-program.js';
 import { isExactVersion, NPM_OFFICIAL, resolveNpmView } from './npm-registry.js';
 import type { NpmResolution } from './npm-registry.js';
@@ -124,19 +124,23 @@ async function prepareClaudeInstallation(
         }),
       ])
     : job;
+  let bindingLost = false;
   return {
     ...operation,
     action: action === 'uninstall' ? 'uninstall' : beforeVersion ? 'update' : 'install',
     ...(release
       ? {
-          claude: bindClaudeCommand(
-            ctx,
-            () => job.binary(),
-            async () => {
-              await operation.verify();
-              if (!operation.result().complete) throw new Error('dependency-not-ready');
-            },
-          ),
+          claude: bindClaudeCommand(ctx, async () => {
+            if (bindingLost || !operation.result().complete) throw new Error('dependency-not-ready');
+            try {
+              await job.verifyBinary();
+              return job.binary();
+            } catch (error) {
+              if (errorCode(error) === 'cancelled') throw error;
+              bindingLost = true;
+              throw new Error('dependency-not-ready', { cause: error });
+            }
+          }),
         }
       : {}),
   };

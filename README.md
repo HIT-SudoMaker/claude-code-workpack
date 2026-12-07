@@ -1,6 +1,8 @@
-# CCW 0.5.2
+# CCW
 
-CCW 是一个管理 Claude Code 及其常用扩展的终端工具。安装、更新和移除前，CCW 会先展示变更预览，确认后再执行。
+**先预览，再执行；集中管理 Claude Code 及其常用接入。**
+
+CCW 在安装、更新、解除接入或清理数据前展示确切变更，确认后执行，并根据实际目标核验完成状态。
 
 ## 安装与启动
 
@@ -11,7 +13,16 @@ npm install -g @hit-sudomaker/ccw
 ccw
 ```
 
-上面的命令安装 npm 上已发布的版本。如需使用当前源码，请参考[本地构建与更新](#本地构建与更新)。
+上面的命令安装 npm 已发布版本。运行 `ccw --version` 可以查看当前版本；使用源码见[开发与文档](#开发与文档)。
+
+## 工作方式
+
+```text
+检查当前状态 → 准备变更 → 用户确认 → 执行一次 → 根据实际状态核验
+                               Ctrl+C 只停止后续写入，不回滚已发生效果
+```
+
+检查和计划准备不会写入受管目标。命令退出码不能单独证明完成；目标在预览后发生变化时，CCW 会停止对应步骤，不自动重发或换源重装。
 
 ## 使用菜单
 
@@ -25,13 +36,13 @@ ccw
 
 在“安装配置”中勾选已安装的项目，即可更新。已有的有效模型连接、语言和输出风格会直接复用；需要修改时，可以在列表中进入对应的设置项。检查状态是只读操作，会显示默认模型、Fable、Opus、Sonnet 和 Haiku，未设置的字段标为“未配置”。
 
-方向键移动，空格勾选，`A` 全选或取消全选，`Enter` 确认，`Esc` 返回。长页面可用 `PgUp` 和 `PgDn` 翻页。执行过程中按 `Ctrl+C` 会停止后续操作，已经发生的变更不会回滚。
+方向键移动，空格勾选，`A` 全选或取消全选，`Enter` 确认，`Esc` 返回。长页面可用 `PgUp` 和 `PgDn` 翻页。
 
 ## 管理内容
 
 - **Claude Code**：通过 npm 安装当次 `stable` 版本，并配置模型连接、语言和输出风格。
 - **Plugins**：管理 Code Simplifier、Frontend Design、GitHub、Context7、MCP Server Dev、Skill Creator 和 Serena。
-- **Skills**：管理 Matt Pocock/Skills、HIT-SudoMaker/SSRE2 和随包提供的 AMIRC Research Skill。
+- **Skills**：Windows 先核验临时候选，再更新实际目录。Matt Pocock 套件只安装上游的 `Mattpocock Skills` 主组。另可安装 HIT-SudoMaker/SSRE2 和随包提供的 AMIRC Research Skill。
 - **额外工具**：管理 OfficeCLI 及其配套 Skill，以及 CCometixLine 和主状态栏。
 
 GitHub、Context7 和 Serena 使用 Claude 的插件安装流程，CCW 不要求填写插件访问令牌。Context7 和 Serena 的 MCP 配置由插件提供；Serena 通过插件声明的 `uvx` 启动。插件显示已安装只表示插件就绪，服务是否连接仍需在 Claude 中检查。
@@ -40,7 +51,15 @@ GitHub、Context7 和 Serena 使用 Claude 的插件安装流程，CCW 不要求
 
 ## 移除与数据清理
 
-“移除程序”只处理所选的受管程序或接入。停用插件会保留插件文件；移除受管 Skill 会将入口移至 `~/.ccw/disabled`。解除模型连接时，相关的 API 凭据和凭据助手也会被移除。
+“移除程序”可逐项解除当前用户的 Claude 接入，包括手写或通过其他工具安装的内容。
+
+| 选中的接入 | 确认后的变化 |
+| --- | --- |
+| Skill 或自定义命令 | 将所选入口原样移至预览中的保留位置。默认在 `~/.ccw/disabled`，跨盘时使用配置所在磁盘的 `.ccw-disabled`，链接只移动链接本身 |
+| 用户级 MCP | 删除用户配置中该名称的 `mcpServers` 注册，保留项目级配置和服务程序 |
+| 用户级插件 | 在 `enabledPlugins` 中停用所选插件，保留安装文件和市场记录 |
+
+解除模型连接时，相关的 API 凭据和凭据助手也会被移除。
 
 更新 Skill 来源时，CCW 会先核对归属和内容，再替换该来源的旧入口。手写 Skills、其他来源和本地修改会保留。
 
@@ -57,30 +76,24 @@ ccw --version           # 查看 CCW 版本
 ccw --help              # 查看帮助
 ```
 
-## 本地构建与更新
+## 信任边界
 
-在仓库根目录运行：
+- 被取消或失败的操作不会自动回滚已经发生的效果，结果会保留已核验的完成部分
+- 插件显示已安装只表示文件与启用声明就绪，不证明对应服务已经连接
+- Skills 更新会核对来源和本地内容；来源冲突或本地修改会阻止自动替换
+- Windows 终端交互经过 ConPTY 原生测试；macOS 和 Linux 目前主要通过平台模拟覆盖
+
+## 开发与文档
+
+在仓库根目录执行完整检查：
 
 ```bash
 npm ci
-npm run build
-npm start
+npm run check
 ```
 
-本机如果使用 pnpm 安装了 CCW，可以用 PowerShell 将当前源码重新打包并安装：
-
-```powershell
-New-Item -ItemType Directory -Force .scratch | Out-Null
-npm pack ./packages/ccw --pack-destination .scratch
-pnpm add --global --force ./.scratch/hit-sudomaker-ccw-0.5.2.tgz
-```
-
-重新打包后再安装，关闭旧的 CCW 窗口并运行 `ccw`，即可使用新版本。如果原来使用 npm 全局安装，可将最后一行换成 `npm install -g`，并指定同一个安装包。打包和本地安装不会发布版本。
-
-开发检查使用 `npm run check`；独立运行包可用 `npm run package:runtime` 构建，并用 `npm run test:runtime` 验证。Windows 终端交互使用 ConPTY 测试；macOS 和 Linux 目前主要通过平台模拟覆盖。
-
-开发资料：[接入说明](https://github.com/HIT-SudoMaker/ccw/blob/main/docs/integrations.md) · [产品与执行合同](https://github.com/HIT-SudoMaker/ccw/blob/main/docs/specs/operation-state-machine.md) · [CSU 编码规范](https://github.com/HIT-SudoMaker/ccw/blob/main/docs/standards/typescript-csu.md)
+从[文档索引](docs/README.md)按任务进入详细资料。本地运行、打包和发布候选检查见[开发与验证](docs/development.md)；接入来源见[接入说明](docs/integrations.md)；产品行为见[产品与执行合同](docs/specs/operation-state-machine.md)；源码写法见 [CSU 编码规范](docs/standards/typescript-csu.md)。
 
 交互设计参考了 [ZCF](https://github.com/UfoMiao/zcf)。本项目集成的工具与扩展归各自作者所有。
 
-[MIT](https://github.com/HIT-SudoMaker/ccw/blob/main/LICENSE) © HIT-SudoMaker
+[MIT](LICENSE) © HIT-SudoMaker

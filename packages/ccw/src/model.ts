@@ -8,10 +8,10 @@ import type { CommandResult, Machine, ReadMachine, ScopedReadMachine, EffectMach
 /** 由计划确定的实际操作；用户选择安装、移除或清理任务 */
 export type Action = 'install' | 'update' | 'configure' | 'detach' | 'uninstall' | 'clean';
 /** 检查结果所属的工具类别，技能套件也归入 skill */
-export type Kind = 'claude' | 'settings' | 'plugin' | 'skill' | 'officecli' | 'ccline' | 'data';
+export type Kind = 'claude' | 'settings' | 'plugin' | 'mcp' | 'skill' | 'command' | 'officecli' | 'ccline' | 'data';
 /** 交付可展示的检查事实与菜单资格，不携带凭据内容 */
 export interface Item {
-  /** 稳定定位标识（kind 前缀 + 实际键/路径） */
+  /** 稳定定位标识，由 kind 前缀与实际键或路径组成 */
   readonly id: string;
   /** 显示标题不代替程序或来源身份验证 */
   readonly title: string;
@@ -123,27 +123,43 @@ export interface Context extends Omit<CcwOptions, 'machine'> {
   readonly storage: string;
 }
 /** 上下文中与能力无关的部分：用户目录、配置根、平台事实及推导的文件路径 */
-export type ContextBase = Omit<Context, 'machine' | 'effects'>;
+type ContextBase = Omit<Context, 'machine' | 'effects'>;
 /** 保留执行闭包、实际动作和依赖能力，不能作为公开预览序列化 */
 export interface Prepared extends Work {
   readonly action?: Action;
   readonly claude?: ClaudeCommand;
+  /** 本项声明的技能目录，供 Planner 折叠套件成员或拦截独立条目冲突 */
   readonly skillDirectories?: readonly string[];
 }
 
-/** 绑定已选择的 Claude 入口，每次调用前重新核验其身份 */
+/** 绑定已选择的 Claude 入口，分开只读查询与可产生效果的命令 */
 export interface ClaudeCommand {
-  /** 核验绑定入口；依赖未就绪或文件变化时拒绝 */
+  /**
+   * 核验绑定入口
+   *
+   * @throws Error - 依赖未就绪、入口路径或内容变化以及读取失败时拒绝
+   */
   verify(): Promise<void>;
   /**
-   * 通过已绑定入口执行 Claude 命令
+   * 通过绑定入口执行只读查询
    *
-   * @param args - 传给 Claude 的命令参数
-   * @param interactive - 是否向命令交接交互终端
-   * @returns 原始命令结果，非零退出码不是成功证明
-   * @throws Error - 入口核验、派发资格或底层执行失败时拒绝
+   * @returns 命令退出状态与标准输出；非零退出通过结果表达
+   * @throws Error - 入口变化、命令不在读取白名单、取消、超时或底层查询拒绝时 Promise 拒绝
    */
-  execute(args: readonly string[], interactive?: boolean): Promise<CommandResult>;
+  read(args: readonly string[]): Promise<CommandResult>;
+  /**
+   * 核对入口与最后的目标守卫后提交写命令
+   *
+   * @param failure - 命令明确失败或无法确认退出状态时使用的问题码
+   * @param options - 可选写前守卫与交互模式
+   * @returns 写前拒绝为 not-sent，命令返回为 returned，提交后拒绝为 unknown；取消和失败写入 failure
+   * @remarks 提交后可能已经产生效果，调用者须根据事实核验，不以回执单独确认完成
+   */
+  write(
+    args: readonly string[],
+    failure: string,
+    options?: { readonly guard?: () => Promise<void>; readonly interactive?: boolean },
+  ): Promise<Receipt>;
 }
 
 /** 可表示的 JSON 值；字段删除另用 undefined 表达 */

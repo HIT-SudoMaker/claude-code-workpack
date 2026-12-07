@@ -6,12 +6,14 @@ import { createCcline } from './ccline.js';
 import { createClaudeDomain } from './claude.js';
 import { prepareDataCleanup } from './cleanup.js';
 import { createPluginsDomain } from './plugins.js';
+import { createCommandsDomain } from './local-entries.js';
+import { createMcpDomain } from './mcp.js';
 import { createSettingsDomain } from './settings.js';
-import { createSkillsDomain, overlappingSkillSelections } from './skills.js';
+import { createSkillsDomain } from './skills.js';
 import { createOfficecli } from './officecli.js';
 import { errorCode } from './machine.js';
 import type { ReadScope } from './read-machine.js';
-import { cancelled, kindOf, restOf } from './model.js';
+import { cancelled, kindOf, normalizePath, restOf } from './model.js';
 import type {
   ClaudeCommand,
   Context,
@@ -39,7 +41,9 @@ export const CONTENT_DOMAINS: ReadonlyArray<
   [['claude'], 'claude', createClaudeDomain],
   [['settings'], 'settings', createSettingsDomain],
   [['plugin'], 'plugins', createPluginsDomain],
+  [['mcp'], 'mcp', createMcpDomain],
   [['skill', 'skill-set'], 'skills', createSkillsDomain],
+  [['command'], 'commands', createCommandsDomain],
   [['officecli'], 'officecli', createOfficecli],
   [['ccline'], 'ccline', createCcline],
 ];
@@ -53,13 +57,6 @@ export const CONTENT_DOMAINS: ReadonlyArray<
  * 调用方负责隔离进度回调异常和消费计划
  */
 export function createPlanner(ctx: Context, readScope: AsyncLocalStorage<ReadScope>) {
-  // 复用准备域，检查时另行装配以使用当次读取预算
-  const prepareDomains = new Map<string, Domain>();
-  for (const [keys, , factory] of CONTENT_DOMAINS) {
-    const domain = factory(ctx);
-    for (const key of keys) prepareDomains.set(key, domain);
-  }
-
   return async (
     input: Request,
     signal: AbortSignal | undefined,
@@ -89,6 +86,12 @@ export function createPlanner(ctx: Context, readScope: AsyncLocalStorage<ReadSco
       ...(pick.fields ? { fields: pick.fields } : {}),
     }));
     const work = new Map<string, Prepared>();
+    // 同一计划内共用域，下一次准备重新解析动态来源
+    const prepareDomains = new Map<string, Domain>();
+    for (const [keys, , factory] of CONTENT_DOMAINS) {
+      const domain = factory(ctx);
+      for (const key of keys) prepareDomains.set(key, domain);
+    }
     const claudeSelections = request.filter(selection => kindOf(selection.id) === 'claude');
     const otherSelections = request.filter(selection => kindOf(selection.id) !== 'claude');
     let existingCommand: Promise<ClaudeCommand> | undefined;
@@ -151,11 +154,33 @@ export function createPlanner(ctx: Context, readScope: AsyncLocalStorage<ReadSco
     const claudeItems = await prepareGroup(claudeSelections);
     const otherItems = await prepareGroup(otherSelections);
     const ordered = snapshot.task === 'uninstall' ? [...otherItems, ...claudeItems] : [...claudeItems, ...otherItems];
-    const overlaps = overlappingSkillSelections(ctx, request, work);
-    const items = ordered.map(item =>
-      overlaps.has(item.id) ? { ...item, changes: [], problem: 'overlapping-selection' } : item,
+    const directoryClaims = new Map<string, Set<string>>();
+    for (const [id, operation] of work) {
+      if (kindOf(id) === 'skill') continue;
+      for (const directory of operation.skillDirectories ?? []) {
+        const key = normalizePath(ctx.platform, directory);
+        const owners = directoryClaims.get(key) ?? new Set<string>();
+        owners.add(id);
+        directoryClaims.set(key, owners);
+      }
+    }
+    const conflicts = new Set(
+      [...directoryClaims.values()].filter(owners => owners.size > 1).flatMap(owners => [...owners]),
     );
-    for (const id of overlaps) work.delete(id);
+    const items = ordered.flatMap(item => {
+      const member = kindOf(item.id) === 'skill';
+      const coveringItems = member
+        ? (work.get(item.id)?.skillDirectories ?? []).flatMap(directory => [
+            ...(directoryClaims.get(normalizePath(ctx.platform, directory)) ?? []),
+          ])
+        : [];
+      if (!conflicts.has(item.id) && !coveringItems.length) return [item];
+      work.delete(item.id);
+      const coveredByFinalItem = coveringItems.some(owner => !conflicts.has(owner));
+      return snapshot.task === 'uninstall' && coveredByFinalItem
+        ? []
+        : [{ ...item, changes: [], problem: 'overlapping-selection' }];
+    });
     const plan: Plan = { id: randomUUID(), items, problem: items.length === 0 ? 'empty-selection' : null };
     cancelled(signal);
     return { plan, work };
@@ -166,7 +191,7 @@ export function createPlanner(ctx: Context, readScope: AsyncLocalStorage<ReadSco
 function planDisplayTitle(id: string): string {
   const kind = kindOf(id);
   const key = restOf(id) ?? '';
-  if (kind === 'plugin' || kind === 'skill') return knownTitle(id, key || id);
+  if (kind === 'plugin' || kind === 'skill' || kind === 'mcp' || kind === 'command') return knownTitle(id, key || id);
   if (kind === 'claude' || kind === 'officecli') return knownTitle(kind);
   return knownTitle(id);
 }

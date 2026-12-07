@@ -3,13 +3,13 @@ import { json, object } from './model.js';
 import type { Change, Context } from './model.js';
 import { transition } from './transition.js';
 import type { EffectWord } from './transition.js';
-import type { Check, Attempt, Work } from './work.js';
+import type { Work } from './work.js';
 
-/** 以摘要固定字段修改前后的值，缺失也参与比较 */
+/** 字段路径、原值摘要和待写入值，undefined 表示删除 */
 interface FrozenJsonField {
   readonly path: readonly string[];
   readonly before: string;
-  readonly after: string;
+  readonly value: unknown;
 }
 
 /**
@@ -25,22 +25,24 @@ export const jsonFingerprint = (value: unknown): string =>
 /**
  * 冻结字段并准备原子 JSON 编辑
  *
- * @param options - 文件、原值摘要、目标字段及可公开的变更说明和效果词汇
+ * @param options - 文件、冻结字段、预览、效果和可选写前守卫
  * @returns 不公开字段值的延迟编辑步骤
  * @throws 无法克隆目标值或计算摘要时同步抛出
- * @remarks 路径和值均复制，undefined 表示删除；写入前及原子回调内都复核原值
- * 效果的 done 或 kept 由转换 Module 按是否派发赋予
+ * @remarks 复制字段路径和值，undefined 表示删除
+ * 需要写入时才执行 beforeWrite，守卫拒绝时停止派发
+ * 原子编辑回调内再次核对原值
  */
 export function frozenJsonWork(
   ctx: Context,
   options: {
     readonly file: string;
-    readonly fields: readonly (Omit<FrozenJsonField, 'after'> & { readonly value: unknown })[];
+    readonly fields: readonly FrozenJsonField[];
     readonly changes: readonly Change[];
     readonly effect: EffectWord;
+    readonly beforeWrite?: () => Promise<void>;
   },
 ): Work {
-  const { file, changes, effect } = options;
+  const { file, changes, effect, beforeWrite } = options;
   const fields = options.fields.map(field => {
     const value: unknown = structuredClone(field.value);
     return { path: [...field.path], before: field.before, after: jsonFingerprint(value), value };
@@ -57,38 +59,9 @@ export function frozenJsonWork(
     done: matchesTarget,
     codes: { drift: 'target-changed', unconfirmed: 'target-changed' },
     effects: { done: effect, kept: effect },
-    write: async () => {
-      await ctx.effects.editJson(file, document => applyFrozenJson(document, fields));
-    },
+    ...(beforeWrite ? { preflight: beforeWrite } : {}),
+    write: () => ctx.effects.editJson(file, document => applyFrozenJson(document, fields)),
   });
-}
-
-/**
- * 比较字段与冻结值，判断完成、可写或漂移
- *
- * @param document - 当前配置快照
- * @param fields - 每个字段的路径和修改前后摘要
- * @param fact - 已派发与已确认的执行历史
- * @param problem - 目标不符时使用的问题码
- * @returns 只读核验结果
- * @throws Error - 路径经过非对象时为 invalid-settings；读取或摘要异常原样传播
- * @remarks 已确认的写入不能因目标回退而重新派发
- */
-export function assessFrozenJson(
-  document: Readonly<Record<string, unknown>>,
-  fields: readonly FrozenJsonField[],
-  fact: Attempt,
-  problem = 'target-changed',
-): Check {
-  const current = fields.map(field => jsonFingerprint(jsonField(document, field.path)));
-  if (fields.every((field, index) => current[index] === field.after)) return { state: 'complete' };
-  if (
-    !fact.confirmed &&
-    !(fact.receipt?.kind === 'returned' && fact.receipt.failure === null) &&
-    fields.every((field, index) => current[index] === field.before)
-  )
-    return { state: 'ready' };
-  return { state: 'blocked', problem };
 }
 
 /**
@@ -96,13 +69,13 @@ export function assessFrozenJson(
  *
  * @param document - 原子编辑回调内的可变配置对象
  * @param fields - 字段路径、原值摘要及目标值；undefined 表示删除
- * @param problem - 当前值与冻结摘要不符时抛出的问题码
+ * @param problem - 原值漂移时抛出的问题码
  * @throws Error - 原值漂移、路径经过非对象值或字段路径为空；属性访问或摘要计算异常原样传播
  * @remarks 所有摘要先核对再赋值；文件持久化及原子性由调用方负责
  */
 export function applyFrozenJson(
   document: Record<string, unknown>,
-  fields: readonly (Omit<FrozenJsonField, 'after'> & { readonly value: unknown })[],
+  fields: readonly FrozenJsonField[],
   problem = 'target-changed',
 ) {
   for (const field of fields)

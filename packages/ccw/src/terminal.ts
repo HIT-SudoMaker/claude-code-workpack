@@ -5,17 +5,14 @@ import {
   HOME_TITLE,
   BACK_TO_HOME,
   contentRow,
-  contentOrder,
   describeInspection,
   describeChange,
   describePreparation,
   describeRun,
   describePlan,
-  DEFAULT_PREFERENCES,
+  PREFERENCE_EDITORS,
   effectiveConnection,
   SETTINGS_EDITORS,
-  SETTINGS_LANGUAGES,
-  SETTINGS_STYLES,
   settingsRow,
   reason,
   createRunPresentation,
@@ -185,12 +182,12 @@ export async function runTerminal(ccw: Ccw, terminal: Terminal, signal?: AbortSi
     }
     const task: Request['task'] = action;
     const text = TASK_TEXT[task];
-    const items = contentOrder(inspection.items).filter(item =>
+    const items = inspection.items.filter(item =>
       task === 'install'
         ? item.canInstall === true
         : task === 'clean'
           ? item.canClean === true
-          : !item.skillSet && item.canUninstall === true,
+          : item.canUninstall === true,
     );
     const unavailable = {
       items: inspection.items.filter(item => item.problem && !items.includes(item)),
@@ -211,6 +208,16 @@ export async function runTerminal(ccw: Ccw, terminal: Terminal, signal?: AbortSi
     );
     const selected = new Map<string, Pick>();
     const drafts = new Map<string, Pick>();
+    const suiteByMember = new Map(
+      entries.flatMap(({ key, item }) =>
+        task === 'uninstall' && item.skillSet ? [[key, 'skill-set:' + item.skillSet] as const] : [],
+      ),
+    );
+    const selectedPicks = () =>
+      [...selected].flatMap(([key, pick]) => {
+        const suite = suiteByMember.get(key);
+        return suite && selected.has(suite) ? [] : [pick];
+      });
     const remember = (key: string, pick: Pick) => {
       drafts.set(key, pick);
       selected.set(key, pick);
@@ -220,7 +227,7 @@ export async function runTerminal(ccw: Ccw, terminal: Terminal, signal?: AbortSi
     while (!finished && !signal?.aborted) {
       const page = (): SelectionPage => ({
         title: text.title + inspectionNotice,
-        submitLabel: '查看变更 · ' + selected.size + ' 项',
+        submitLabel: '查看变更 · ' + selectedPicks().length + ' 项',
         focus,
         rows: entries.map(entry => {
           const draft = drafts.get(entry.key);
@@ -236,9 +243,18 @@ export async function runTerminal(ccw: Ccw, terminal: Terminal, signal?: AbortSi
         const targets = (event.kind === 'all' ? entries : [entries[event.index]]).filter(entry => entry !== undefined);
         const selectAll = event.kind === 'all' && targets.some(entry => !selected.has(entry.key));
         for (const entry of targets) {
-          if (event.kind === 'all' ? selectAll : !selected.has(entry.key))
-            selected.set(entry.key, drafts.get(entry.key) ?? { id: entry.item.id });
-          else selected.delete(entry.key);
+          const checked = event.kind === 'all' ? selectAll : !selected.has(entry.key);
+          const mark = (row: SelectionEntry) => {
+            if (checked) selected.set(row.key, drafts.get(row.key) ?? { id: row.item.id });
+            else selected.delete(row.key);
+          };
+          mark(entry);
+          if (task === 'uninstall' && event.kind === 'toggle') {
+            const suite = suiteByMember.get(entry.key);
+            if (suite && !checked) selected.delete(suite);
+            if (entry.key.startsWith('skill-set:'))
+              for (const member of entries) if (suiteByMember.get(member.key) === entry.key) mark(member);
+          }
         }
         return page();
       });
@@ -269,12 +285,11 @@ export async function runTerminal(ccw: Ccw, terminal: Terminal, signal?: AbortSi
         if (cancelled) continue;
       }
       try {
+        const picks = mergeSelections(selectedPicks());
         const plan = await terminal.wait(
           '准备变更',
           (reading, update) =>
-            ccw.plan({ task, selected: mergeSelections(selected.values()) }, reading, event =>
-              update?.(describePreparation(event)),
-            ),
+            ccw.plan({ task, selected: picks }, reading, event => update?.(describePreparation(event))),
           signal,
         );
         if (!plan) continue;
@@ -298,11 +313,12 @@ export async function runTerminal(ccw: Ccw, terminal: Terminal, signal?: AbortSi
   }
 }
 
+/** 复用有效连接、已有偏好或默认偏好生成选择，需要用户编辑时返回 undefined */
 function savedSelection(item: Item, editor: SettingsEditor): Pick | undefined {
   const values = item.values ?? {};
   if (item.problem) return;
   if (editor !== 'connection')
-    return { id: item.id, fields: { [editor]: values[editor] ?? DEFAULT_PREFERENCES[editor] } };
+    return { id: item.id, fields: { [editor]: values[editor] ?? PREFERENCE_EDITORS[editor].defaultValue } };
   if (
     values.mode === 'official' ||
     (effectiveConnection(values, item.facts) === 'api' &&
@@ -311,13 +327,14 @@ function savedSelection(item: Item, editor: SettingsEditor): Pick | undefined {
     return { id: item.id, fields: {} };
 }
 
+/** 用已有设置和草稿初始化编辑器，返回用户选择的配置，取消时返回 null */
 async function configure(item: Item, editor: SettingsEditor, terminal: Terminal, prior?: Pick): Promise<Pick | null> {
   const values = { ...item.values, ...prior?.fields };
   if (editor !== 'connection') {
-    const choices = editor === 'language' ? SETTINGS_LANGUAGES : SETTINGS_STYLES;
-    const current = values[editor] ?? DEFAULT_PREFERENCES[editor];
+    const { label, choices, defaultValue } = PREFERENCE_EDITORS[editor];
+    const current = values[editor] ?? defaultValue;
     const index = await terminal.choose(
-      editor === 'language' ? '默认语言' : '输出风格',
+      label,
       [...choices.map(choice => choice.label), '返回'],
       Math.max(
         0,

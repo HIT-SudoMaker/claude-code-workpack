@@ -92,25 +92,33 @@ const ACTION_NAMES: Readonly<Record<Action, string>> = {
   clean: '清理',
 };
 
-/** 配置表单在缺少已有值时采用的偏好 */
-export const DEFAULT_PREFERENCES = { language: 'Simplified Chinese', outputStyle: 'Explanatory' } as const;
-
-/** 模型连接、语言和输出风格的独立编辑项 */
+/** 设置列表中独立编辑器的显示顺序 */
 export const SETTINGS_EDITORS = ['connection', 'language', 'outputStyle'] as const;
+/** 可独立打开的设置编辑器标识 */
 export type SettingsEditor = (typeof SETTINGS_EDITORS)[number];
 
-/** 语言和风格选择的显示标签与实际配置值 */
-export const SETTINGS_LANGUAGES = [
-  { value: 'Simplified Chinese', label: '中文' },
-  { value: 'English', label: '英文' },
-] as const;
-export const SETTINGS_STYLES = [
-  { value: 'Default', label: '默认型 · Default' },
-  { value: 'Proactive', label: '主动型 · Proactive' },
-  { value: 'Concise', label: '简洁型 · Concise' },
-  { value: 'Explanatory', label: '解释型 · Explanatory' },
-  { value: 'Learning', label: '学习型 · Learning' },
-] as const;
+/** 选择菜单、表单与检查页共用的偏好名称、缺省值及选项 */
+export const PREFERENCE_EDITORS = {
+  language: {
+    label: '默认语言',
+    defaultValue: 'Simplified Chinese',
+    choices: [
+      { value: 'Simplified Chinese', label: '中文' },
+      { value: 'English', label: '英文' },
+    ],
+  },
+  outputStyle: {
+    label: '输出风格',
+    defaultValue: 'Explanatory',
+    choices: [
+      { value: 'Default', label: '默认型 · Default' },
+      { value: 'Proactive', label: '主动型 · Proactive' },
+      { value: 'Concise', label: '简洁型 · Concise' },
+      { value: 'Explanatory', label: '解释型 · Explanatory' },
+      { value: 'Learning', label: '学习型 · Learning' },
+    ],
+  },
+} as const;
 
 const INDICATORS: Readonly<Record<RunState, Pick<RunRow, 'symbol' | 'status'>>> = {
   waiting: { symbol: '·', status: '等待' },
@@ -126,17 +134,13 @@ const GROUPS: Readonly<Record<Kind, string>> = {
   claude: '基础配置',
   settings: '基础配置',
   plugin: 'Plugins',
+  mcp: 'MCP',
   skill: 'Skills',
+  command: 'Commands',
   officecli: '附加工具',
   ccline: '附加工具',
   data: '清理数据',
 };
-
-/** 按终端菜单的类别顺序排列条目，返回新数组 */
-export function contentOrder(items: readonly Item[]) {
-  const order: Kind[] = ['claude', 'settings', 'plugin', 'skill', 'officecli', 'ccline', 'data'];
-  return [...items].sort((left, right) => order.indexOf(left.kind) - order.indexOf(right.kind));
-}
 
 /** 生成包含名称与简短状态的菜单行 */
 export function contentRow(item: Item): MenuRow {
@@ -156,10 +160,10 @@ export function settingsRow(item: Item, editor: SettingsEditor, fields?: Readonl
           ? '第三方 API'
           : '官方登录',
     };
-  const choices = editor === 'language' ? SETTINGS_LANGUAGES : SETTINGS_STYLES;
-  const value = values[editor] ?? DEFAULT_PREFERENCES[editor];
+  const { label, defaultValue, choices } = PREFERENCE_EDITORS[editor];
+  const value = values[editor] ?? defaultValue;
   return {
-    label: editor === 'language' ? '默认语言' : '输出风格',
+    label,
     group: GROUPS.settings,
     detail: item.problem
       ? reason(item.problem)
@@ -176,7 +180,7 @@ export function settingsRow(item: Item, editor: SettingsEditor, fields?: Readonl
 export function describeInspection(view: Inspection, details = false) {
   const lines: string[] = [];
   const groups = new Map<string, Item[]>();
-  for (const item of contentOrder(view.items)) {
+  for (const item of view.items) {
     if (
       !details &&
       item.id.startsWith('skill-set:') &&
@@ -266,7 +270,23 @@ export function describePlan(plan: Plan, details = false) {
       } else if (!item.problem) {
         for (const change of item.changes) {
           if (change.code === 'settings-edit' && change.detail) settingsPaths.add(change.detail);
-          if (change.code === 'skills-refresh') lines.push('    清理此来源的旧技能并重新安装');
+          if (change.code === 'skills-refresh') lines.push('    ' + reason(change.code));
+          if (change.code === 'skills-group-refresh') lines.push('    ' + reason(change.code));
+          if (
+            [
+              'skill-preview-install',
+              'skill-preview-confirm',
+              'skill-preview-replace',
+              'skill-preview-remove',
+              'skill-recovery-location',
+            ].includes(change.code)
+          )
+            lines.push('    ' + describeChange(change));
+          if (
+            item.action === 'detach' &&
+            ['preserved-at', 'mcp-remove-registration', 'keep-plugin-files'].includes(change.code)
+          )
+            lines.push('    ' + describeChange(change));
           if (change.code === 'login-browser') lines.push('    打开浏览器完成登录');
           if (change.code === 'data-delete') lines.push('    ' + describeChange(change));
           if (change.code === 'data-links-kept') lines.push('    ' + describeChange(change));
@@ -356,6 +376,7 @@ export function startupFailure(code: string, details: boolean) {
   return 'CCW 启动失败：' + describeChange({ code }, details);
 }
 
+/** 生成单项检查结果，省略组内已展示的路径，详细模式下附上诊断事实 */
 function describeItem(item: Item, nameWidth: number, details: boolean, commonPath?: string) {
   const facts = item.facts;
   const values = item.values ?? {};
@@ -364,8 +385,10 @@ function describeItem(item: Item, nameWidth: number, details: boolean, commonPat
     information.push(['状态栏', facts.some(fact => fact.code === 'connected') ? '已配置' : '未配置']);
   if (item.kind === 'settings' && !item.problem) {
     for (const { key, label } of MODEL_FIELDS) information.push([label, values[key]?.trim() || '未配置']);
-    if (values.language) information.push(['默认语言', values.language]);
-    if (values.outputStyle) information.push(['输出风格', values.outputStyle]);
+    for (const [key, preference] of Object.entries(PREFERENCE_EDITORS)) {
+      const value = values[key];
+      if (value) information.push([preference.label, value]);
+    }
   }
   if (item.location && item.location !== commonPath) information.push(['路径', item.location]);
   const labelWidth = Math.max(0, ...information.map(([label]) => stringWidth(label)));
@@ -389,8 +412,14 @@ function shortStatus(item: Item) {
   if (item.kind === 'data') return item.facts.find(fact => fact.code === 'data-size')?.detail ?? '暂无数据';
   if (has('program-missing')) return '程序入口缺失';
   if (item.kind === 'settings') return has('api-configured') ? '第三方 API' : '官方连接';
-  if (item.kind === 'plugin')
-    return has('plugin-installed') ? (has('declared-disabled') ? '已停用' : '已安装') : '未安装';
+  if (has('mcp-registered')) return '已注册';
+  if (has('entry-link')) return '链接入口';
+  if (item.kind === 'plugin') {
+    if (has('plugin-installed')) return has('declared-disabled') ? '已停用' : '已安装';
+    if (item.canInstall === false && has('declared-disabled')) return '已停用';
+    if (has('plugin-user-record')) return '已登记安装';
+    return has('declared-enabled') ? '已声明启用' : '未安装';
+  }
   const version = item.kind === 'claude' ? item.facts.find(fact => fact.code === 'program-version')?.detail : undefined;
   if (has('entry-exists') || has('program-exists'))
     return '已安装' + (version ? ' ' + version : '') + (has('external-program-preserved') ? ' · 仅查看' : '');
@@ -435,15 +464,19 @@ function executionRows(items: readonly ExecutionItem[], details: boolean): RunRo
         item.effects.find(effect => effect.state === 'skipped'))
       : undefined;
     const status = state === 'failed' ? failureLabel(item.action) : indicator.status;
-    const notice = item.effects.find(
-      effect => effect.state === 'kept' && effect.code === 'source-metadata-unavailable',
+    const notices = item.effects.filter(
+      effect =>
+        (effect.state === 'kept' && effect.code === 'source-metadata-unavailable') ||
+        (state === 'partial' &&
+          effect.state === 'done' &&
+          ['marketplace-added', 'plugin-installed', 'plugin-updated'].includes(effect.code)),
     );
     return {
       title: contentName(item),
       titleWidth,
       ...indicator,
       status: problem ? `${status}：${describeChange({ code: problem.code }, details)}` : status,
-      ...(notice ? { notice: describeChange({ code: notice.code }, details) } : {}),
+      ...(notices.length ? { notice: notices.map(({ code }) => describeChange({ code }, details)).join('，') } : {}),
     };
   });
 }

@@ -5,10 +5,10 @@ import { fileURLToPath } from 'node:url';
 
 const source = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 
-export function packageRuntime() {
-  const scratch = path.join(source, '.scratch');
-  fs.mkdirSync(scratch, { recursive: true });
-  const destination = fs.mkdtempSync(path.join(scratch, 'runtime-'));
+/** 构建独立运行包并返回目录；调用方可指定输出位置并负责清理 */
+export function packageRuntime(outputDirectory = path.join(source, '.scratch')) {
+  fs.mkdirSync(outputDirectory, { recursive: true });
+  const destination = fs.mkdtempSync(path.join(outputDirectory, 'runtime-'));
   for (const file of ['package.json', 'package-lock.json', 'LICENSE'])
     fs.copyFileSync(path.join(source, file), path.join(destination, file));
   const workspace = path.join(destination, 'packages/ccw');

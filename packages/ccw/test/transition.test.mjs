@@ -8,7 +8,7 @@ const UNCONFIRMED = 'operation-unconfirmed';
 const CAPTURE_FAILED = 'program-installation-unconfirmed';
 
 function harness() {
-  const log = { started: 0, reported: [], writes: 0, settles: 0, requires: 0, observes: [], phases: [] };
+  const log = { started: 0, reported: [], writes: 0, captures: 0, phases: [] };
   const execution = signal => ({
     ...(signal ? { signal } : {}),
     perform: action => action(),
@@ -22,29 +22,29 @@ function harness() {
 }
 
 /** 按调用顺序给出观察结果；用尽后重复最后一项 */
-function world({ observations, write, settle, require: dependency, codes, effects, satisfied, keptOnly }) {
+function world({ observations, write, captureProof, codes, effects, satisfied, omitKeptEffect }) {
   const { log, execution } = harness();
   let index = 0;
   const observe = async phase => {
     log.phases.push(phase);
-    const observation = observations[Math.min(index++, observations.length - 1)];
-    log.observes.push(observation);
-    return observation;
+    return observations[Math.min(index++, observations.length - 1)];
   };
   const spec = {
     changes: [{ code: 'specimen' }],
     observe,
-    ...(dependency ? { require: async () => (log.requires++, dependency()) } : {}),
     ...(satisfied ? { satisfied: observation => observation === 'target' } : {}),
     intact: observation => observation === 'before',
-    // 有捕获时 done 收到证明；没有捕获时只有 (observation, clean)
-    done: settle
-      ? (observation, proof, clean) => observation === 'target' && proof !== 'spoiled' && clean !== 'veto'
-      : (observation, clean) => observation === 'target' && clean !== 'veto',
-    ...(settle ? { settle: async () => (log.settles++, settle()) } : {}),
-    ...(settle ? { captureFailed: CAPTURE_FAILED } : {}),
+    done: captureProof
+      ? (observation, proof) => observation === 'target' && proof !== 'spoiled'
+      : observation => observation === 'target',
+    ...(captureProof ? { captureProof: async () => (log.captures++, captureProof()) } : {}),
+    ...(captureProof ? { captureFailed: CAPTURE_FAILED } : {}),
     codes: { drift: DRIFT, unconfirmed: UNCONFIRMED, ...(codes ?? {}) },
-    effects: { done: { code: 'installed' }, ...(keptOnly ? {} : { kept: { code: 'already' } }), ...(effects ?? {}) },
+    effects: {
+      done: { code: 'installed' },
+      ...(omitKeptEffect ? {} : { kept: { code: 'already' } }),
+      ...(effects ?? {}),
+    },
     write: async () => {
       log.writes++;
       return write ? write() : { kind: 'returned', failure: null };
@@ -77,7 +77,7 @@ test('已满足：不派发，以 kept 效果完成', async () => {
 });
 
 test('已满足且没有 kept 词汇：不产生效果', async () => {
-  const scenario = world({ observations: ['target'], satisfied: true, keptOnly: true });
+  const scenario = world({ observations: ['target'], satisfied: true, omitKeptEffect: true });
   const { complete, effects, problems } = await run(scenario);
   assert.deepEqual({ complete, effects, problems }, { complete: true, effects: [], problems: [] });
 });
@@ -135,29 +135,29 @@ test('回执报告失败：问题码取回执，即使事实已变', async () =>
   assert.deepEqual(problems, ['npm-install-failed']);
 });
 
-test('回执干净与否只能否决完成，不能单独产生完成', async () => {
-  // 以登录的规则声明 done：回执失败即否决，即使事实已达标
-  const spec = {
-    changes: [],
-    observe: async () => 'target',
-    intact: () => true,
-    done: (observation, clean) => clean,
-    codes: { drift: DRIFT, unconfirmed: 'login-unconfirmed' },
-    effects: { done: { code: 'logged-in' } },
-    write: async () => ({ kind: 'returned', failure: 'login-failed' }),
-  };
-  const result = await runWork(transition(spec), harness().execution());
-  assert.deepEqual(
-    { complete: result.complete, problems: result.problems },
-    { complete: false, problems: ['login-failed'] },
-  );
-  const clean = { ...spec, write: async () => ({ kind: 'returned', failure: null }) };
-  assert.deepEqual(await runWork(transition(clean), harness().execution()), {
-    complete: true,
-    effects: [{ state: 'done', code: 'logged-in' }],
-    problems: [],
+for (const [observed, receiptFailure, expectedProblem] of [
+  ['target', null, null],
+  ['target', 'login-failed', 'login-failed'],
+  ['before', null, 'login-unconfirmed'],
+]) {
+  test(`登录需要目标事实与成功回执 · ${observed} · ${receiptFailure ?? '成功'}`, async () => {
+    const work = transition({
+      changes: [],
+      observe: async phase => (phase.dispatched ? observed : 'before'),
+      intact: observation => observation === 'before',
+      done: (observation, clean) => observation === 'target' && clean,
+      codes: { drift: DRIFT, unconfirmed: 'login-unconfirmed' },
+      effects: { done: { code: 'logged-in' } },
+      write: async () => ({ kind: 'returned', failure: receiptFailure }),
+    });
+    assert.deepEqual(
+      await runWork(work, harness().execution()),
+      expectedProblem === null
+        ? { complete: true, effects: [{ state: 'done', code: 'logged-in' }], problems: [] }
+        : { complete: false, effects: [], problems: [expectedProblem] },
+    );
   });
-});
+}
 
 test('写入抛错记为未知回执，仍按事实确认完成', async () => {
   const scenario = world({
@@ -181,74 +181,53 @@ test('写入抛错且事实未达标：问题码取抛出的码', async () => {
 });
 
 // 捕获证明
-test('捕获在写入之后执行，证明可供完成判定使用', async () => {
-  const scenario = world({ observations: ['before', 'target'], settle: () => 'stamp' });
+test('写入后的捕获正常返回 undefined，仍可确认目标事实', async () => {
+  const scenario = world({ observations: ['before', 'target'], captureProof: () => undefined });
   const { complete, log } = await run(scenario);
   assert.equal(complete, true);
-  assert.equal(log.settles, 1);
+  assert.equal(log.captures, 1);
 });
 
 test('写入抛错后仍捕获；证明损坏时不能完成', async () => {
   const scenario = world({
     observations: ['before', 'target'],
     write: () => Promise.reject(new Error('lost-receipt')),
-    settle: () => 'spoiled',
+    captureProof: () => 'spoiled',
   });
   const { complete, problems, log } = await run(scenario);
   assert.deepEqual({ complete, problems }, { complete: false, problems: ['lost-receipt'] });
-  assert.equal(log.settles, 1);
+  assert.equal(log.captures, 1);
 });
 
 test('写入抛错后仍捕获；证明与事实一致则完成，丢失的回执不阻止确认', async () => {
   const scenario = world({
     observations: ['before', 'target'],
     write: () => Promise.reject(new Error('lost-receipt')),
-    settle: () => 'stamp',
+    captureProof: () => 'stamp',
   });
   const { complete } = await run(scenario);
   assert.equal(complete, true);
 });
 
-test('捕获失败：即使回执干净也不确认，记为捕获失败码', async () => {
-  const scenario = world({
-    observations: ['before', 'target'],
-    settle: () => Promise.reject(new Error('fingerprint-unavailable')),
+for (const [captureProblem, receiptFailure, expectedProblem] of [
+  ['fingerprint-unavailable', null, CAPTURE_FAILED],
+  ['verification-timeout', null, 'verification-timeout'],
+  ['verification-timeout', 'npm-install-failed', 'npm-install-failed'],
+]) {
+  test(`捕获失败的问题码 · ${captureProblem} · ${receiptFailure ?? '成功'}`, async () => {
+    const scenario = world({
+      observations: ['before', 'target'],
+      write: () => ({ kind: 'returned', failure: receiptFailure }),
+      captureProof: () => Promise.reject(new Error(captureProblem)),
+    });
+    const { complete, effects, problems, log } = await run(scenario);
+    assert.deepEqual({ complete, effects, problems }, { complete: false, effects: [], problems: [expectedProblem] });
+    assert.equal(log.writes, 1);
+    assert.equal(log.captures, 1);
   });
-  const { complete, problems } = await run(scenario);
-  assert.deepEqual({ complete, problems }, { complete: false, problems: [CAPTURE_FAILED] });
-});
+}
 
-test('捕获失败且回执报告失败：问题码取回执', async () => {
-  const scenario = world({
-    observations: ['before', 'before'],
-    write: () => ({ kind: 'unknown', failure: 'npm-install-failed' }),
-    settle: () => Promise.reject(new Error('fingerprint-unavailable')),
-  });
-  const { problems } = await run(scenario);
-  assert.deepEqual(problems, ['npm-install-failed']);
-});
-
-// 前置依赖、回退与复核
-test('前置依赖只在派发前评估一次；拒绝时不派发', async () => {
-  const scenario = world({
-    observations: ['before'],
-    require: () => Promise.reject(new Error('dependency-not-ready')),
-  });
-  const { problems, log } = await run(scenario);
-  assert.deepEqual(problems, ['dependency-not-ready']);
-  assert.equal(log.writes, 0);
-  assert.equal(log.requires, 1);
-});
-
-test('前置依赖通过：派发、派发后核验与最终复核都不再评估', async () => {
-  const scenario = world({ observations: ['before', 'target'], require: () => Promise.resolve() });
-  const { complete, log } = await run(scenario);
-  assert.equal(complete, true);
-  assert.equal(log.requires, 1);
-  await scenario.work.verify();
-  assert.equal(scenario.log.requires, 1);
-});
-
+// 回退与复核
 test('已确认后目标回退：复核记为漂移码，不重新派发', async () => {
   const scenario = world({
     observations: ['target', 'before'],

@@ -1,6 +1,8 @@
 // 目录只定义对象、来源与名称；各业务域负责安装、配置和依赖
-/** Skills 官方 CLI 的固定调用前缀，安装和只读白名单共用 */
-export const SKILLS_CLI = ['exec', '--yes', '--package=skills@1.8.1', '--', 'skills'] as const;
+/** 用本次计划解析的 CLI 版本构造命令，安装和只读白名单共用 */
+export function skillsCliArgs(version: string) {
+  return ['exec', '--yes', '--package=skills@' + version, '--', 'skills'] as const;
+}
 
 /** 受管插件市场及允许识别为同一来源的仓库 */
 export const PLUGIN_MARKETPLACE = {
@@ -37,25 +39,33 @@ export const PLUGIN_SPECS = {
 /** 技能入口文件名：载荷校验、套件成员发现与随包技能读取共用 */
 export const SKILL_ENTRY = 'SKILL.md';
 
-/** 技能套件的固定仓库和源目录；仓库匹配用于分组，修改资格还须核对目录摘要 */
-export const SKILL_SUITES = {
+/** 技能套件的来源范围和可提前列出的成员，分组与上游发现结果匹配 */
+export interface SkillSuite {
+  readonly title: string;
+  readonly repository: string;
+  readonly folder: string;
+  readonly group?: string;
+  readonly members?: Readonly<Record<string, string>>;
+}
+
+/** 远程套件目录，已安装的其他成员通过来源记录识别 */
+export const SKILL_SUITES: Readonly<Record<string, SkillSuite>> = {
   mattpocock: {
     title: 'Matt Pocock/Skills',
     repository: 'https://github.com/mattpocock/skills',
-    folder: 'skills',
+    folder: '',
+    group: 'Mattpocock Skills',
   },
   ssre2: {
     title: 'HIT-SudoMaker/SSRE2',
     repository: 'https://github.com/HIT-SudoMaker/ssre2-skills',
     folder: '.agents/skills',
+    members: {
+      'ssre2-design': 'ssre2-design',
+      'ssre2-review': 'ssre2-review',
+    },
   },
-} as const;
-
-/** 预先登记的套件成员及其所属套件 */
-export const SKILL_MEMBERS = {
-  'ssre2-design': { title: 'ssre2-design', suite: 'ssre2' },
-  'ssre2-review': { title: 'ssre2-review', suite: 'ssre2' },
-} as const satisfies Readonly<Record<string, { title: string; suite: keyof typeof SKILL_SUITES }>>;
+};
 
 /** 随包技能的资源位置、来源标识和版本 */
 export const BUNDLED_SKILLS = {
@@ -66,6 +76,36 @@ export const BUNDLED_SKILLS = {
     revision: 'bundled',
   },
 } as const;
+
+const suites = Object.entries(SKILL_SUITES).map(([id, suite]) => ({ ...suite, id }));
+const suiteMembers = Object.fromEntries(
+  suites.flatMap(suite =>
+    Object.entries(suite.members ?? {}).map(([name, title]) => [name, { title, suite }] as const),
+  ),
+);
+
+/** 检查时可提前列出的技能目录名，包括随包技能和已声明成员 */
+export const CATALOG_SKILL_NAMES = [...Object.keys(suiteMembers), ...Object.keys(BUNDLED_SKILLS)];
+
+/**
+ * 解析成员的预期来源，供安装、检查和移除共用
+ *
+ * @remarks 优先使用随包声明或成员声明，其余成员通过已登记的仓库识别
+ * 解析出的来源用于定位，覆盖和移除仍须核验来源记录与文件内容
+ */
+export function skillSourceFor(name: string, recordedRepository: unknown) {
+  const bundled = catalogEntry(BUNDLED_SKILLS, name);
+  if (bundled)
+    return {
+      kind: 'bundled',
+      asset: bundled.asset,
+      repository: bundled.repository,
+      revision: bundled.revision,
+    } as const;
+  const suite =
+    catalogEntry(suiteMembers, name)?.suite ?? suites.find(entry => entry.repository === recordedRepository);
+  return suite && ({ kind: 'suite', id: suite.id, repository: suite.repository, folder: suite.folder } as const);
+}
 
 /** OfficeCLI 上游仓库标识：目录登记、发布/标签 API 与下载 URL 派生共用 */
 export const OFFICECLI_REPO_SLUG = 'iOfficeAI/OfficeCLI';
@@ -98,7 +138,7 @@ const KNOWN_TITLES: Readonly<Record<string, string>> = {
   'data:runtime': '运行数据',
   ...prefixedTitles('plugin', PLUGIN_SPECS),
   ...prefixedTitles('skill-set', SKILL_SUITES),
-  ...prefixedTitles('skill', { ...SKILL_MEMBERS, ...BUNDLED_SKILLS }),
+  ...prefixedTitles('skill', { ...suiteMembers, ...BUNDLED_SKILLS }),
 };
 
 /**

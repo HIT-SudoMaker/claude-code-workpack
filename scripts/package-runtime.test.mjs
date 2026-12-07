@@ -14,9 +14,9 @@ const RUNTIME_SCENARIO_TIMEOUT_MS = 30_000;
 const { version } = JSON.parse(fs.readFileSync(new URL('../packages/ccw/package.json', import.meta.url), 'utf8'));
 
 test('验证独立运行包', async testContext => {
-  const runtime = packageRuntime();
   const sandbox = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ccw-runtime-sandbox-')));
   testContext.after(() => fs.rmSync(sandbox, { recursive: true, force: true }));
+  const runtime = packageRuntime(sandbox);
   await testContext.test('包含生产依赖与许可证', () => {
     for (const name of ['typescript', 'eslint', 'prettier', '@types/react']) {
       assert.equal(fs.existsSync(path.join(runtime, 'node_modules', name)), false, name);
@@ -56,7 +56,6 @@ test('验证独立运行包', async testContext => {
   }
   await testContext.test('显示真实终端', { skip: process.platform !== 'win32' }, () => {
     const terminalFixture = path.join(runtime, 'terminal-fixture.mjs');
-    testContext.after(() => fs.rmSync(terminalFixture, { force: true }));
     const compiledRoot = pathToFileURL(path.join(runtime, 'packages/ccw/dist') + path.sep).href;
     const source = fs.readFileSync(new URL('../packages/ccw/test/terminal-fixture.mjs', import.meta.url), 'utf8');
     fs.writeFileSync(terminalFixture, source.replaceAll('../dist/', compiledRoot));

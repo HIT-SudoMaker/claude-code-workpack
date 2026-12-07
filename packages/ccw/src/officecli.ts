@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { knownTitle, OFFICECLI_REPO_SLUG, OFFICE_INTEGRATION } from './management-catalog.js';
 import {
-  sourcesFile,
+  readSkillSources,
   currentSkill,
   prepareSkillFiles,
   skillFilesStamp,
@@ -12,7 +12,7 @@ import {
 } from './skill-files.js';
 import { isGitRevision, isObject, errorCode, succeeded } from './machine.js';
 import { createHash } from 'node:crypto';
-import { json, userBinDirectory } from './model.js';
+import { userBinDirectory } from './model.js';
 import type { Context, Domain, Prepared, Selection, Item } from './model.js';
 import { isExactVersion, isVersion, compareVersions } from './npm-registry.js';
 import { samePath } from './program-channels.js';
@@ -62,12 +62,7 @@ export function createOfficecli(ctx: Context): Domain {
       const found = await officePrograms(ctx);
       const program = found.values.get('officecli');
       if (!program && found.values.size) throw new Error('channel-not-supported');
-      let metadata: Record<string, unknown>;
-      try {
-        metadata = await json(ctx.machine, sourcesFile(ctx));
-      } catch {
-        throw new Error('source-metadata-unavailable');
-      }
+      const metadata = await readSkillSources(ctx);
       const before = await ctx.machine.treeStamp(directory);
       const record = metadata[directory];
       const owned = ownsSkill(record, OFFICE_INTEGRATION.skill.repository, before);
@@ -75,13 +70,13 @@ export function createOfficecli(ctx: Context): Domain {
         checkSkillSource(record, OFFICE_INTEGRATION.skill.repository);
       if (selection.action === 'uninstall') {
         const operation = await prepareOfficeRemoval(ctx, program);
-        const detach = owned && before !== null ? disableSkillEntry(ctx, directory, before, record) : work([]);
+        const detach = owned && before !== null ? await disableSkillEntry(ctx, directory, before, record) : work([]);
         const kept = confirmation([], () =>
           Promise.resolve(
             before !== null && !owned ? [{ state: 'kept', code: 'unmatched-integration-kept', detail: directory }] : [],
           ),
         );
-        return work([sequence([detach, operation]), kept]);
+        return { ...work([sequence([detach, operation]), kept]), skillDirectories: owned ? [directory] : [] };
       }
       const operation = await prepareOfficeNative(ctx, program);
       const revision = await officeRevision(ctx, operation.targetVersion);

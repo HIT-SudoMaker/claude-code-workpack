@@ -3,9 +3,9 @@ import { step, sequence } from './work.js';
 import { confirmation, transition } from './transition.js';
 import { knownTitle } from './management-catalog.js';
 import { isObject } from './machine.js';
-import { commandReceipt, json, object, success } from './model.js';
+import { json, object, success } from './model.js';
 import type { Context, Domain, Item, Prepared, Selection, Json, ClaudeCommand } from './model.js';
-import { applyFrozenJson, assessFrozenJson, jsonField, jsonFingerprint as digest } from './frozen-json.js';
+import { applyFrozenJson, jsonField, jsonFingerprint as digest } from './frozen-json.js';
 
 interface OrderedField {
   readonly placement: 'prefix' | 'suffix';
@@ -35,9 +35,11 @@ type SettingsPatch = {
   readonly path: readonly string[];
   readonly before: string;
   readonly after: string;
-  readonly mode: 'absent' | 'credential' | 'value' | 'default';
-  readonly value: Json;
-};
+} & (
+  | { readonly mode: 'credential'; readonly value?: never }
+  | { readonly mode: 'default'; readonly value: Json }
+  | { readonly mode: 'value'; readonly value: Json | undefined }
+);
 
 // 保留字段只参与排序，偏好默认值由编辑表单提交
 const ROOT_FIELDS = {
@@ -99,6 +101,11 @@ const connectionKeys = envFields
 
 const helperKeys = rootFields.filter(([, field]) => field.role === 'helper').map(([key]) => key);
 
+/** 菜单与计划使用相同的解除接入资格，接受已有但为空的字段 */
+function hasConnection(settings: Readonly<Record<string, unknown>>, env: Readonly<Record<string, unknown>>) {
+  return connectionKeys.some(key => env[key] !== undefined) || helperKeys.some(key => settings[key] !== undefined);
+}
+
 /**
  * 创建用户设置域
  *
@@ -138,12 +145,7 @@ async function prepareSettings(
   const loginCommand = shouldLogIn ? await getClaudeCommand?.() : undefined;
   const settings = await json(ctx.machine, ctx.settingsFile);
   const env = object(settings.env);
-  if (
-    selection.action === 'detach' &&
-    !connectionKeys.some(key => env[key] !== undefined) &&
-    !helperKeys.some(key => settings[key] !== undefined)
-  )
-    throw new Error('no-connection');
+  if (selection.action === 'detach' && !hasConnection(settings, env)) throw new Error('no-connection');
   const changes: Record<string, unknown> = {};
   const preferences: Record<string, unknown> = {};
   if (shouldLogIn && !loginCommand) throw new Error('claude-not-installed');
@@ -178,44 +180,33 @@ async function prepareSettings(
   if ((ctx.inheritedKeys ?? []).some(key => Object.hasOwn(changes, key)))
     throw new Error('inherited-configuration-conflict');
   const patches: SettingsPatch[] = [];
-  const add = (parts: string[], before: unknown, after: unknown, isSecret = false, isDefault = false) => {
-    patches.push({
-      path: parts,
-      before: digest(before),
-      after: digest(after),
-      mode: isDefault ? 'default' : after === undefined ? 'absent' : isSecret ? 'credential' : 'value',
-      value: after === undefined || isSecret ? null : jsonValue(after),
-    });
+  const add = (path: readonly string[], after: unknown, mode: SettingsPatch['mode'] = 'value') => {
+    const before = jsonField(settings, path);
+    if (mode === 'default' && before !== undefined) return;
+    const patch = { path, before: digest(before), after: digest(after) };
+    if (mode === 'credential') patches.push({ ...patch, mode });
+    else if (mode === 'default') patches.push({ ...patch, mode, value: jsonValue(after) });
+    else patches.push({ ...patch, mode, value: after === undefined ? undefined : jsonValue(after) });
   };
-  for (const [key, value] of Object.entries(changes))
-    add(
-      ['env', key],
-      env[key],
-      value,
-      ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'].includes(key) && value !== undefined,
-    );
-  for (const [key, value] of Object.entries(preferences)) add([key], settings[key], value);
+  for (const [key, value] of Object.entries(changes)) {
+    const isCredential = value !== undefined && ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'].includes(key);
+    add(['env', key], value, isCredential ? 'credential' : 'value');
+  }
+  for (const [key, value] of Object.entries(preferences)) add([key], value);
   if (selection.action === 'configure') {
-    const draft = structuredClone(settings);
-    const draftEnv = { ...env };
-    for (const [key, value] of Object.entries(changes)) {
-      if (value === undefined) delete draftEnv[key];
-      else draftEnv[key] = value;
-    }
-    draft.env = draftEnv;
-    const defaults = initializeDefaults(draft, ctx);
-    for (const [key, value] of Object.entries(defaults.env))
-      if (!Object.hasOwn(changes, key)) add(['env', key], env[key], value, false, true);
-    for (const [key, value] of Object.entries(defaults.root))
-      if (key === 'permissions')
-        add(
-          ['permissions', 'defaultMode'],
-          object(settings.permissions).defaultMode,
-          object(value).defaultMode,
-          false,
-          true,
-        );
-      else if (!Object.hasOwn(preferences, key)) add([key], settings[key], value, false, key !== 'autoUpdatesChannel');
+    const customBase = hasCustomBase({ ...env, ...changes });
+    for (const [key, field] of envFields)
+      if (
+        field.role === 'default' &&
+        !ctx.inheritedKeys?.includes(key) &&
+        (field.when !== 'win32' || ctx.platform === 'win32') &&
+        (field.when !== 'custom-base' || customBase)
+      )
+        add(['env', key], field.value, 'default');
+    if (settings.includeCoAuthoredBy !== true) add(['attribution'], ROOT_FIELDS.attribution.value, 'default');
+    if (settings.autoUpdatesChannel !== 'stable') add(['autoUpdatesChannel'], 'stable');
+    add(['skipDangerousModePermissionPrompt'], true, 'default');
+    add(['permissions', 'defaultMode'], 'bypassPermissions', 'default');
   }
   const write = writeSettings(ctx, patches, fields.secret?.trim() || undefined, [
     { code: selection.action === 'detach' ? 'settings-disconnect' : 'settings-edit', detail: ctx.settingsFile },
@@ -268,8 +259,7 @@ async function inspectSettings(ctx: Context): Promise<Item> {
       ([key, field]) => field.role === values.auth && typeof env[key] === 'string' && env[key].trim() !== '',
     ),
     facts: [{ code: hasApiConfiguration ? 'api-configured' : 'official-connection' }],
-    canUninstall:
-      connectionKeys.some(key => env[key] !== undefined) || helperKeys.some(key => settings[key] !== undefined),
+    canUninstall: hasConnection(settings, env),
   };
 }
 
@@ -280,80 +270,56 @@ function writeSettings(
   secret: string | undefined,
   changes: readonly Change[],
 ) {
-  let frozenDefaults: Record<string, string> | undefined;
+  let frozenDefaults = new Map<SettingsPatch, string>();
+  const saved = [{ state: 'done', code: 'settings-saved' }] as const;
+  const canFill = (patch: SettingsPatch, value: unknown, current: Readonly<Record<string, unknown>>) =>
+    value === undefined && !(patch.path[0] === 'attribution' && current.includeCoAuthoredBy === true);
+  const beforeDigest = (patch: SettingsPatch, actual: string) =>
+    patch.path[0] === 'autoUpdatesChannel' && actual === patch.after ? actual : patch.before;
   return step(
     changes,
     async fact => {
       const current = await json(ctx.machine, ctx.settingsFile);
-      const defaults = Object.fromEntries(
-        patches
-          .filter(patch => patch.mode === 'default')
-          .map(patch => {
-            const value = jsonField(current, patch.path);
-            return [
-              patch.path.join('/'),
-              value === undefined && !(patch.path[0] === 'attribution' && current.includeCoAuthoredBy === true)
-                ? patch.after
-                : digest(value),
-            ];
-          }),
-      );
-      const expectedDefaults = frozenDefaults ?? defaults;
-      const assessment = assessFrozenJson(
-        current,
-        patches.map(patch => ({
-          path: patch.path,
-          before:
-            patch.mode === 'default' ||
-            (patch.path[0] === 'autoUpdatesChannel' && digest(current.autoUpdatesChannel) === patch.after)
-              ? digest(jsonField(current, patch.path))
-              : patch.before,
-          after: patch.mode === 'default' ? String(expectedDefaults[patch.path.join('/')]) : patch.after,
-        })),
-        fact,
-      );
-      if (assessment.state === 'complete')
-        return {
-          ...assessment,
-          effects: [{ state: 'done', code: 'settings-saved' }],
-        };
-      if (assessment.state === 'ready') frozenDefaults = defaults;
-      return assessment;
+      const defaults = new Map<SettingsPatch, string>();
+      const fields = patches.map(patch => {
+        const value = jsonField(current, patch.path);
+        const actual = digest(value);
+        if (patch.mode !== 'default')
+          return { intact: actual === beforeDigest(patch, actual), done: actual === patch.after };
+        const target = canFill(patch, value, current) ? patch.after : actual;
+        defaults.set(patch, target);
+        return { intact: true, done: actual === (frozenDefaults.get(patch) ?? target) };
+      });
+      if (fields.every(field => field.done)) return { state: 'complete', effects: saved };
+      if (fact.confirmed || fact.receipt?.failure === null || !fields.every(field => field.intact))
+        return { state: 'blocked', problem: 'target-changed' };
+      // 默认值以派发前最后一次观察为准，后续核验只与该快照比较
+      frozenDefaults = defaults;
+      return { state: 'ready' };
     },
     async () => {
       await ctx.effects.editJson(ctx.settingsFile, current => {
         const fields = patches.map(patch => {
           const currentValue = jsonField(current, patch.path);
           if (patch.mode === 'default') {
-            const expected = frozenDefaults?.[patch.path.join('/')];
-            const eligible =
-              currentValue === undefined && !(patch.path[0] === 'attribution' && current.includeCoAuthoredBy === true);
-            if (eligible && expected !== patch.after) throw new Error('target-changed');
+            const expected = frozenDefaults.get(patch);
+            const eligible = canFill(patch, currentValue, current);
+            if (expected === undefined || (eligible && expected !== patch.after)) throw new Error('target-changed');
             return {
               path: patch.path,
-              before: eligible ? patch.before : String(expected),
-              after: String(expected),
+              before: eligible ? patch.before : expected,
               value: eligible ? patch.value : currentValue,
             };
           }
-          const value =
-            patch.mode === 'absent' ? undefined : patch.mode === 'credential' ? (secret ?? currentValue) : patch.value;
+          const value = patch.mode === 'credential' ? (secret ?? currentValue) : patch.value;
           if (patch.mode === 'credential' && digest(value) !== patch.after) throw new Error('credential-required');
-          return {
-            path: patch.path,
-            before:
-              patch.path[0] === 'autoUpdatesChannel' && digest(currentValue) === patch.after
-                ? patch.after
-                : patch.before,
-            after: patch.after,
-            value,
-          };
+          return { path: patch.path, before: beforeDigest(patch, digest(currentValue)), value };
         });
         applyFrozenJson(current, fields);
         if (current.env !== undefined) orderFields(object(current.env), envFields);
         orderFields(current, rootFields);
       });
-      return { receipt: { kind: 'returned', failure: null }, effects: [{ state: 'done', code: 'settings-saved' }] };
+      return { receipt: { kind: 'returned', failure: null }, effects: saved };
     },
   );
 }
@@ -363,27 +329,22 @@ function loginWork(claude: ClaudeCommand): Prepared {
   return transition({
     changes: [{ code: 'login-browser' }],
     observe: async ({ dispatched, receipt }) => {
-      await claude.verify();
       // 明确失败时保留回执；丢失回执时查询认证事实
       if (!dispatched || (receipt?.kind === 'returned' && receipt.failure !== null)) return false;
-      const status: unknown = JSON.parse(success(await claude.execute(['auth', 'status', '--json'])));
+      const status: unknown = JSON.parse(success(await claude.read(['auth', 'status', '--json'])));
       return isObject(status) && status.loggedIn === true;
     },
     intact: () => true,
     done: loggedIn => loggedIn,
     codes: { drift: 'operation-unconfirmed', unconfirmed: 'login-unconfirmed' },
     effects: { done: { code: 'logged-in' } },
-    write: async () => {
-      const result = await claude.execute(['auth', 'login'], true);
-      return commandReceipt(result, 'login-failed');
-    },
+    write: () => claude.write(['auth', 'login'], 'login-failed', { interactive: true }),
   });
 }
 
-/** 固定自动更新通道，跳过已有值和继承变量以补齐其余默认项 */
-function initializeDefaults(settings: Record<string, unknown>, ctx: Context) {
-  const env = object(settings.env);
-  const hasCustomBase = envFields.some(([key, field]) => {
+/** 按变更后的有效地址判断是否需要自定义网关的兼容设置 */
+function hasCustomBase(env: Readonly<Record<string, unknown>>) {
+  return envFields.some(([key, field]) => {
     const base = env[key];
     return (
       field.role === 'base' &&
@@ -392,41 +353,6 @@ function initializeDefaults(settings: Record<string, unknown>, ctx: Context) {
       new URL(base).hostname !== 'api.anthropic.com'
     );
   });
-  const added: Record<string, unknown> = {};
-  for (const [key, field] of envFields)
-    if (
-      field.role === 'default' &&
-      env[key] === undefined &&
-      !ctx.inheritedKeys?.includes(key) &&
-      (field.when !== 'win32' || ctx.platform === 'win32') &&
-      (field.when !== 'custom-base' || hasCustomBase)
-    ) {
-      env[key] = field.value;
-      added[key] = field.value;
-    }
-  settings.env = env;
-  const root: Record<string, unknown> = {};
-  for (const [key, field] of rootFields)
-    if (field.role === 'attribution' && settings[key] === undefined && settings.includeCoAuthoredBy !== true) {
-      settings[key] = { ...field.value };
-      root[key] = settings[key];
-    }
-  if (settings.autoUpdatesChannel !== 'stable') {
-    settings.autoUpdatesChannel = 'stable';
-    root.autoUpdatesChannel = 'stable';
-  }
-  if (settings.skipDangerousModePermissionPrompt === undefined) {
-    settings.skipDangerousModePermissionPrompt = true;
-    root.skipDangerousModePermissionPrompt = true;
-  }
-  // 仅在缺少默认模式时补齐，保留已有权限规则
-  const permissions = object(settings.permissions);
-  if (permissions.defaultMode === undefined) {
-    permissions.defaultMode = 'bypassPermissions';
-    settings.permissions = permissions;
-    root.permissions = permissions;
-  }
-  return { env: added, root };
 }
 
 /** 重排配置对象的自身属性，保留未知键的相对顺序与嵌套值 */

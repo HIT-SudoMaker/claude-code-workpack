@@ -3,7 +3,7 @@ import { transition } from './transition.js';
 import type { Work } from './work.js';
 import type { Change, Context } from './model.js';
 import { commandReceipt } from './model.js';
-import { npmVersion, verifyNpmScope } from './program-channels.js';
+import { npmVersion, samePath, verifyNpmScope } from './program-channels.js';
 import type { FrozenNpmScope } from './program-channels.js';
 import { npmInstallArgs, npmUninstallArgs } from './npm-registry.js';
 import type { NpmRegistry } from './npm-registry.js';
@@ -61,7 +61,7 @@ export function deployProgram(
     effects: { done: { code: 'program-file-ready' }, kept: { code: 'program-kept' } },
     write: async () => {
       if (!target.bytes || createHash('sha256').update(target.bytes).digest('hex') !== target.digest)
-        throw new Error('release-checksum-mismatch');
+        return { kind: 'not-sent', failure: 'release-checksum-mismatch' };
       await ctx.effects.replaceFile(target.binary, target.bytes, target.before, true);
     },
   });
@@ -90,7 +90,7 @@ export function programPath(ctx: Context, directory: string, changes: readonly C
  * 准备绑定 npm 身份、范围和来源的程序变更
  *
  * @param target - version 为 null 表示卸载；readBinary 重读安装入口，assertReady 检查工具前置条件
- * @returns 延迟步骤及当前入口读取器
+ * @returns 延迟步骤、上次核实的入口，以及独立验证入口身份的方法
  * @remarks 每次检查和写入前复核 npm 身份与范围，写入前还复核原版本与指纹
  * 安装使用冻结来源与精确版本；已有目标版本和入口时保留
  * 派发后按版本及捕获指纹确认结果；回执丢失仍捕获，捕获失败不算完成
@@ -111,33 +111,39 @@ export function npmProgram(
     readonly assertReady?: () => Promise<void>;
   },
   changes: readonly Change[],
-): Work & { binary(): string } {
-  let installedBinary = target.binary;
-  const intact = (state: { readonly version: string | null; readonly stamp: string | null }) =>
-    state.version === target.beforeVersion && state.stamp === target.beforeStamp;
+): Work & { binary(): string; verifyBinary(): Promise<void> } {
+  let installed = { binary: target.binary, stamp: target.beforeStamp };
+  const observe = async () => {
+    await verifyNpmScope(ctx, target.scope);
+    await target.assertReady?.();
+    const version = await npmVersion(ctx, target.name, target.scope.npmRoot);
+    const binary = target.readBinary && version !== null ? await target.readBinary() : target.binary;
+    return { version, binary, stamp: await ctx.machine.fingerprint(binary) };
+  };
+  const intact = (state: Awaited<ReturnType<typeof observe>>) =>
+    samePath(ctx, state.binary, target.binary) &&
+    state.version === target.beforeVersion &&
+    state.stamp === target.beforeStamp;
+  const matchesInstallation = (state: Awaited<ReturnType<typeof observe>>, proof: typeof installed) =>
+    samePath(ctx, state.binary, proof.binary) &&
+    state.version === target.version &&
+    (target.version === null ? state.stamp === null : state.stamp !== null && state.stamp === proof.stamp);
   const operation = transition({
     changes,
-    observe: async ({ dispatched }) => {
-      await verifyNpmScope(ctx, target.scope);
-      await target.assertReady?.();
-      const version = await npmVersion(ctx, target.name, target.scope.npmRoot);
-      if (dispatched && target.readBinary && version !== null) installedBinary = await target.readBinary();
-      return { version, stamp: await ctx.machine.fingerprint(installedBinary) };
-    },
+    observe,
     // 保留只针对按计划本就无需写入的情形，冻结事实先于已满足判断
     satisfied: state =>
       intact(state) && target.version !== null && state.version === target.version && state.stamp !== null,
     intact,
-    done: (state, captured) =>
-      state.version === target.version &&
-      (target.version === null ? state.stamp === null : state.stamp !== null && state.stamp === captured),
-    settle: async () => {
-      if (target.readBinary && target.version !== null) installedBinary = await target.readBinary();
-      return ctx.machine.fingerprint(installedBinary);
+    done: matchesInstallation,
+    captureProof: async () => {
+      const binary = target.readBinary && target.version !== null ? await target.readBinary() : target.binary;
+      installed = { binary, stamp: await ctx.machine.fingerprint(binary) };
+      return installed;
     },
     captureFailed: 'program-installation-unconfirmed',
     diagnose: (state, captured) =>
-      state.stamp !== captured
+      !samePath(ctx, state.binary, captured.binary) || state.stamp !== captured.stamp
         ? 'program-changed'
         : target.version === null
           ? 'program-removal-unconfirmed'
@@ -148,13 +154,7 @@ export function npmProgram(
       kept: { code: 'program-kept' },
     },
     preflight: async () => {
-      await verifyNpmScope(ctx, target.scope);
-      await target.assertReady?.();
-      if (
-        (await npmVersion(ctx, target.name, target.scope.npmRoot)) !== target.beforeVersion ||
-        (await ctx.machine.fingerprint(target.binary)) !== target.beforeStamp
-      )
-        throw new Error('program-changed');
+      if (!intact(await observe())) throw new Error('program-changed');
     },
     write: async () => {
       const result = await ctx.effects.npm(
@@ -168,5 +168,14 @@ export function npmProgram(
       return commandReceipt(result, target.version === null ? 'npm-uninstall-failed' : 'npm-install-failed');
     },
   });
-  return { ...operation, binary: () => installedBinary };
+  return {
+    ...operation,
+    binary() {
+      if (target.version === null || !operation.result().complete) throw new Error('dependency-not-ready');
+      return installed.binary;
+    },
+    async verifyBinary() {
+      if (!matchesInstallation(await observe(), installed)) throw new Error('program-changed');
+    },
+  };
 }

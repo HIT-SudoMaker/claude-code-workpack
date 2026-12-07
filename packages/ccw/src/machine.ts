@@ -6,6 +6,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { pipeline } from 'node:stream/promises';
 import { StringDecoder } from 'node:string_decoder';
+import { fileURLToPath } from 'node:url';
 
 /** 子进程退出状态与捕获的标准输出；非零退出码也可能对应 failed 为 false */
 export interface CommandResult {
@@ -16,7 +17,7 @@ export interface CommandResult {
   readonly reason?: 'npm-not-found' | 'cancelled';
 }
 /** 目录直属条目的类型与字节大小 */
-interface FileEntry {
+export interface FileEntry {
   readonly name: string;
   readonly kind: 'file' | 'directory' | 'link';
   readonly sizeBytes: bigint;
@@ -30,6 +31,23 @@ interface ProcessEntry {
 export interface TreeFile {
   readonly path: string;
   readonly data: Uint8Array;
+}
+/** 来源查询参数，selected 使用上游成员名并启用候选暂存 */
+export interface SkillSourceRequest {
+  readonly address: string;
+  readonly revision?: string;
+  readonly folder?: string;
+  readonly selected?: readonly string[];
+}
+/** 来源成员与候选文件，payloads 以实际暂存目录名为键 */
+export interface SkillSourceSnapshot {
+  readonly members: readonly {
+    readonly name: string;
+    readonly path: string;
+    readonly group?: string;
+    readonly hasDuplicates: boolean;
+  }[];
+  readonly payloads: ReadonlyMap<string, readonly TreeFile[]>;
 }
 /** 子进程选项；省略环境或工作目录时沿用实例配置 */
 export interface CommandOptions {
@@ -118,6 +136,8 @@ export interface Machine {
    * @throws Error - 目录本身为链接、存在特殊文件或读取失败时 Promise 拒绝
    */
   entries(directory: string): Promise<readonly FileEntry[]>;
+  /** 读取目录所在文件系统的设备号，目录尚未创建时以最近现有祖先为准，其他读取错误原样传播 */
+  volumeId(directory: string): Promise<bigint>;
   /**
    * 计算文件、目录树或链接目标文本的 SHA-256 摘要，不跟随链接
    *
@@ -161,7 +181,9 @@ export interface Machine {
    * @param expected - 要求匹配的 treeStamp 摘要；null 表示目标应不存在
    * @param preserveAt - expected 非 null 时已有目标的可选保留位置，必须尚不存在
    * @throws Error - 路径无效、摘要变化、保留失败或文件操作失败时 Promise 拒绝
-   * @remarks 不保留空目录或原文件权限；先移除或保留已有目标，再移入暂存目录，失败时不恢复原目标
+   * @remarks 不保留空目录或原文件权限
+   * 移出已有目标后复核父目录与目标缺失状态，再发布暂存树
+   * 发布失败时由调用方核验目标与保留副本
    */
   replaceTree(
     directory: string,
@@ -251,6 +273,17 @@ export interface Machine {
     options?: ReadOptions,
   ): Promise<readonly TreeFile[]>;
   /**
+   * 查询固定 Skills 来源，按需返回在私有目录生成的候选文件
+   *
+   * @param request - 随包路径或固定提交来源，selected 省略时只查询成员
+   * @param options - 可覆盖默认 120 秒总时限并提供取消信号
+   * @returns 成员清单及总计不超过 256 MiB 的候选文件
+   * @throws Error - 来源漂移、子进程失败、输出无效、超限、超时、取消或清理失败时拒绝
+   * @remarks 本机 Adapter 目前在 Windows 提供此能力
+   * 超时或取消会停止子进程，结束后清理独占临时目录
+   */
+  skillSource?(request: SkillSourceRequest, options?: ReadOptions): Promise<SkillSourceSnapshot>;
+  /**
    * 枚举进程名称与可读取的命令行，不作产品归属判定
    *
    * @param options - 枚举命令的可选毫秒时限与取消信号
@@ -284,6 +317,7 @@ export type ReadMachine = Pick<
   | 'fingerprint'
   | 'npm'
   | 'entries'
+  | 'volumeId'
   | 'treeStamp'
   | 'execute'
   | 'locate'
@@ -291,6 +325,7 @@ export type ReadMachine = Pick<
   | 'fetchText'
   | 'fetchBytes'
   | 'source'
+  | 'skillSource'
   | 'processes'
 >;
 
@@ -368,6 +403,7 @@ export function createMachine(
     fingerprint,
     editJson,
     entries,
+    volumeId,
     treeStamp,
     removeFile,
     removeEmptyDirectory,
@@ -434,7 +470,7 @@ export function createMachine(
         const found: ProcessEntry[] = [];
         for (const entry of list) {
           if (!isObject(entry) || typeof entry.Name !== 'string') return null;
-          // 命令行不可读（如提权进程）按空串保留条目：名称可判定的进程不得因命令行缺失而漏报
+          // 命令行不可读时填空串，保留可按名称识别的进程
           found.push({ name: entry.Name, command: typeof entry.CommandLine === 'string' ? entry.CommandLine : '' });
         }
         return found;
@@ -512,6 +548,8 @@ export function createMachine(
         }
         if ((await treeStamp(directory)) !== expected) throw new Error('target-changed');
         if (expected !== null) await removeTree(directory, expected, preserveAt);
+        await checkParentLinks(directory);
+        if ((await treeStamp(directory)) !== null) throw new Error('target-changed');
         await fs.rename(staged, directory);
       } finally {
         await fs.rm(staged, { recursive: true, force: true });
@@ -549,34 +587,18 @@ export function createMachine(
             revision,
           ]);
           await git(['checkout', '--quiet', '--detach', 'FETCH_HEAD']);
-          const files: TreeFile[] = [];
-          let sizeBytes = 0;
-          const collect = async (directory: string): Promise<void> => {
-            reading.check();
-            for (const entry of await entries(directory)) {
-              reading.check();
-              if (directory === temporary && entry.name === '.git') continue;
-              const file = path.join(directory, entry.name);
-              if (entry.kind === 'link') throw new Error('source-link-unsupported');
-              if (entry.kind === 'directory') await collect(file);
-              else {
-                sizeBytes += Number(entry.sizeBytes);
-                if (sizeBytes > SOURCE_LIMIT_BYTES) throw new Error('source-too-large');
-                files.push({
-                  path: path.relative(root, file).split(path.sep).join('/'),
-                  data: await fs.readFile(file, { signal: reading.signal }),
-                });
-              }
-            }
-          };
-          await collect(root);
-          if (files.length === 0) throw new Error('source-empty');
-          return files;
+          return await readSourceTree(root, reading, { remainingBytes: SOURCE_LIMIT_BYTES }, root === temporary);
         } finally {
           await fs.rm(temporary, { recursive: true, force: true });
         }
       });
     },
+    ...(process.platform === 'win32'
+      ? {
+          skillSource: (request: SkillSourceRequest, options: ReadOptions = {}) =>
+            querySkills(environment, request, options),
+        }
+      : {}),
     async initialize(file, text) {
       await prepareParent(file);
       try {
@@ -738,6 +760,17 @@ async function entries(directory: string): Promise<readonly FileEntry[]> {
   }
 }
 
+/** 沿尚未创建的目录逐级查找挂载设备，不创建路径 */
+async function volumeId(directory: string): Promise<bigint> {
+  try {
+    return (await fs.stat(directory, { bigint: true })).dev;
+  } catch (error) {
+    const parent = path.dirname(directory);
+    if (errorCode(error) !== 'ENOENT' || parent === directory) throw error;
+    return volumeId(parent);
+  }
+}
+
 async function treeStamp(file: string, signal?: AbortSignal): Promise<string | null> {
   return unlessCancelled(signal, async () => {
     try {
@@ -835,6 +868,121 @@ async function remoteRead<T>(
     clearTimeout(timer);
     check();
   }
+}
+
+/** 读取临时树的普通文件，按一次来源请求共用字节预算 */
+async function readSourceTree(
+  root: string,
+  reading: RemoteRead,
+  budget: { remainingBytes: number },
+  shouldSkipGitMetadata = false,
+) {
+  const files: TreeFile[] = [];
+  const collect = async (directory: string): Promise<void> => {
+    reading.check();
+    for (const entry of await entries(directory)) {
+      reading.check();
+      if (shouldSkipGitMetadata && directory === root && entry.name === '.git') continue;
+      const file = path.join(directory, entry.name);
+      if (entry.kind === 'link') throw new Error('source-link-unsupported');
+      if (entry.kind === 'directory') await collect(file);
+      else {
+        budget.remainingBytes -= Number(entry.sizeBytes);
+        if (budget.remainingBytes < 0) throw new Error('source-too-large');
+        files.push({
+          path: path.relative(root, file).split(path.sep).join('/'),
+          data: await fs.readFile(file, { signal: reading.signal }),
+        });
+      }
+    }
+  };
+  await collect(root);
+  if (!files.length) throw new Error('source-empty');
+  return files;
+}
+
+/** 用私有工作目录执行来源查询或暂存，退出后独立读取候选文件 */
+async function querySkills(
+  environment: NodeJS.ProcessEnv,
+  request: SkillSourceRequest,
+  options: ReadOptions,
+): Promise<SkillSourceSnapshot> {
+  return remoteRead(options, SOURCE_TIMEOUT_MS, async reading => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ccw-skill-source-'));
+    try {
+      const command = await run(
+        process.execPath,
+        [
+          fileURLToPath(new URL('./skill-source-worker.js', import.meta.url)),
+          request.selected ? 'stage' : 'inspect',
+          request.address,
+          request.revision ?? '',
+          request.folder ?? '',
+          ...(request.selected ?? []),
+        ],
+        {
+          ...environment,
+          HOME: root,
+          USERPROFILE: root,
+          CLAUDE_CONFIG_DIR: root,
+          XDG_STATE_HOME: root,
+          XDG_CONFIG_HOME: root,
+          TEMP: root,
+          TMP: root,
+          TMPDIR: root,
+          DO_NOT_TRACK: '1',
+          DISABLE_TELEMETRY: '1',
+          GIT_TERMINAL_PROMPT: '0',
+          NODE_OPTIONS: undefined,
+        },
+        root,
+        { signal: reading.signal },
+      );
+      reading.check();
+      let response: unknown;
+      try {
+        response = JSON.parse(command.stdout);
+      } catch {
+        throw new Error(succeeded(command) ? 'skill-cli-output-invalid' : 'skill-source-unavailable');
+      }
+      if (!succeeded(command)) {
+        const problem = isObject(response) ? response.problem : undefined;
+        throw new Error(
+          problem === 'target-changed' || problem === 'skill-command-failed' ? problem : 'skill-source-unavailable',
+        );
+      }
+      if (!isObject(response) || !Array.isArray(response.members)) throw new Error('skill-cli-output-invalid');
+      const members = (response.members as readonly unknown[]).map(member => {
+        if (
+          !isObject(member) ||
+          typeof member.name !== 'string' ||
+          typeof member.path !== 'string' ||
+          typeof member.hasDuplicates !== 'boolean' ||
+          (member.group !== undefined && typeof member.group !== 'string')
+        )
+          throw new Error('skill-cli-output-invalid');
+        return {
+          name: member.name,
+          path: member.path,
+          hasDuplicates: member.hasDuplicates,
+          ...(member.group !== undefined ? { group: member.group } : {}),
+        };
+      });
+      const payloads = new Map<string, readonly TreeFile[]>();
+      if (request.selected) {
+        const staged = path.join(root, '.agents', 'skills');
+        await checkParentLinks(staged);
+        const limit = { remainingBytes: SOURCE_LIMIT_BYTES };
+        for (const entry of await entries(staged)) {
+          if (entry.kind !== 'directory') throw new Error('skill-payload-missing');
+          payloads.set(entry.name, await readSourceTree(path.join(staged, entry.name), reading, limit));
+        }
+      }
+      return { members, payloads };
+    } finally {
+      await fs.rm(root, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
 }
 
 async function download(

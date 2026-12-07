@@ -60,6 +60,7 @@ export async function createTestEnvironment(testContext, { layout = 'home', seed
     const base = createMachine({}, root);
     return {
       ...base,
+      skillSource: overrides.skillSource,
       // 模拟 npm 身份，避免测试依赖宿主的安装位置
       npmIdentity: async () => ({ entry: 'test-npm', binary: 'test-npm', stamp: 'test-npm' }),
       locate: overrides.locate ?? (async () => []),

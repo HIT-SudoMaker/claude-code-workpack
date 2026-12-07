@@ -35,11 +35,16 @@ const officeRelease = releaseContract({
   digest: officeDigest,
   revision: '0123456789abcdef0123456789abcdef01234567',
 });
-const SKILLS_CLI_PREFIX = ['exec', '--yes', '--package=skills@1.8.1', '--', 'skills'];
+const skillsVersion = '1.9.2';
+const SKILLS_CLI_PREFIX = ['exec', '--yes', '--package=skills@' + skillsVersion, '--', 'skills'];
 const originalMachine = createMachine();
 const machine = {
   ...originalMachine,
   async npm(args, options) {
+    if (args[0] === 'view' && args[1] === 'skills@latest') {
+      assert.deepEqual(args.slice(2, 4), ['version', '--json']);
+      return { code: 0, failed: false, stdout: JSON.stringify(skillsVersion) };
+    }
     if (args[0] === 'exec') {
       assert.deepEqual(args.slice(0, SKILLS_CLI_PREFIX.length), SKILLS_CLI_PREFIX);
       const [operation, sourceArgument, ...flags] = args.slice(SKILLS_CLI_PREFIX.length);

@@ -4,6 +4,7 @@ import type { Change, Effect } from './model.js';
 
 /** 记录外部调用是否返回；回执本身不证明目标已经就绪 */
 export type Receipt =
+  | { readonly kind: 'not-sent'; readonly failure: string }
   | { readonly kind: 'returned'; readonly failure: string | null }
   | { readonly kind: 'unknown'; readonly failure: string };
 
@@ -66,7 +67,8 @@ export interface Work {
  * @param check - 只读核验函数；接收执行历史并返回当前事实
  * @param apply - 可选写入函数；接收取消信号及独立核验能力，返回回执
  * @returns 延迟执行并保存核验结果的步骤
- * @remarks 冻结目标的单次写入用 transition，只核验用 confirmation；本函数留给多阶段写入或带相位状态的站点，也是二者的执行引擎
+ * @remarks 冻结目标的单次写入用 transition，只核验用 confirmation
+ * 本函数也是二者的执行引擎，业务模块仅在一项操作产生渐进效果或需要运行期相位状态时直接调用
  * 无写入函数时首次检查也进入独立的核验作用域
  * 写入异常先记为未知回执，仍可通过事实核验确认完成；成功退出码也不单独证明完成
  * 目标漂移后不自动重发

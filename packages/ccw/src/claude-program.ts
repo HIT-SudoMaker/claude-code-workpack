@@ -1,10 +1,10 @@
 import path from 'node:path';
 import { knownTitle } from './management-catalog.js';
 import { errorCode, isObject } from './machine.js';
-import { json, userBinary } from './model.js';
+import { commandReceipt, json, userBinary } from './model.js';
 import type { Context, Item, ClaudeCommand } from './model.js';
 import { npmGlobalRoot, npmVersion, samePath } from './program-channels.js';
-import type { ReadMachine } from './machine.js';
+import type { CommandResult, ReadMachine } from './machine.js';
 import { NPM_ENABLE_SCRIPTS } from './npm-registry.js';
 
 /** CCW 管理的 Claude npm 包身份 */
@@ -105,34 +105,59 @@ export async function freezeClaudeCommand(ctx: Context): Promise<ClaudeCommand> 
   const binary = program.binary;
   const stamp = await ctx.machine.fingerprint(binary);
   if (stamp === null) throw new Error('program-not-ready');
-  return bindClaudeCommand(
-    ctx,
-    () => binary,
-    async () => {
-      if ((await ctx.machine.fingerprint(binary)) !== stamp) throw new Error('program-changed');
-    },
-  );
+  let changed = false;
+  return bindClaudeCommand(ctx, async () => {
+    changed ||= (await ctx.machine.fingerprint(binary)) !== stamp;
+    if (changed) throw new Error('program-changed');
+    return binary;
+  });
 }
 /**
  * 将 Claude 命令绑定到可核验的入口
  *
- * @param binary - 核验后读取入口，可随安装结果更新
- * @param verify - 每次执行前的身份或依赖检查，拒绝时停止执行
- * @returns 保留原始命令结果的句柄，不据此确认操作成功
- * @remarks --help 和 auth status 使用只读能力，其余使用写能力；JS 入口由当前 Node 执行
+ * @param ctx - 提供受限读取、效果能力和固定运行环境
+ * @param entry - 每次核对计划绑定的身份并返回入口路径
+ * @returns 只读查询返回命令结果，写入返回派发回执；JS 入口由当前 Node 执行
+ * @remarks verify 和 read 在入口或查询失败时拒绝；write 将入口、守卫、取消和命令失败收敛为回执
+ * write 提交后可能已产生进程效果，调用方仍须独立核验
  */
-export function bindClaudeCommand(ctx: Context, binary: () => string, verify: () => Promise<void>): ClaudeCommand {
+export function bindClaudeCommand(ctx: Context, entry: () => Promise<string>): ClaudeCommand {
+  const execute = (
+    machine: Pick<ReadMachine, 'execute'>,
+    target: string,
+    args: readonly string[],
+    isInteractive = false,
+  ) =>
+    machine.execute(
+      target.endsWith('.js') ? process.execPath : target,
+      target.endsWith('.js') ? [target, ...args] : args,
+      {
+        env: claudeEnvironment(ctx),
+        cwd: ctx.home,
+        isInteractive,
+      },
+    );
   return {
-    verify,
-    async execute(args, isInteractive = false) {
-      await verify();
-      const target = binary();
-      const observe = args.includes('--help') || (args[0] === 'auth' && args[1] === 'status');
-      return (observe ? ctx.machine : ctx.effects).execute(
-        target.endsWith('.js') ? process.execPath : target,
-        target.endsWith('.js') ? [target, ...args] : args,
-        { env: claudeEnvironment(ctx), cwd: ctx.home, isInteractive },
-      );
+    async verify() {
+      await entry();
+    },
+    async read(args) {
+      return execute(ctx.machine, await entry(), args);
+    },
+    async write(args, failure, options) {
+      let submitted: Promise<CommandResult>;
+      try {
+        const target = await entry();
+        if (options?.guard) await options.guard();
+        submitted = execute(ctx.effects, target, args, options?.interactive);
+      } catch (error) {
+        return { kind: 'not-sent', failure: errorCode(error) };
+      }
+      try {
+        return commandReceipt(await submitted, failure);
+      } catch (error) {
+        return { kind: 'unknown', failure: errorCode(error) };
+      }
     },
   };
 }

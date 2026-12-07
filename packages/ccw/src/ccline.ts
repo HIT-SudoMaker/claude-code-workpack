@@ -134,7 +134,6 @@ export function createCcline(ctx: Context): Domain {
       const existing = await ctx.machine.read(config);
       const text = existing ?? (await ctx.machine.read(ASSET));
       if (text === null) throw new Error('asset-missing');
-      const appearanceWord = { code: existing === null ? 'appearance-copied' : 'appearance-kept' };
       const appearance = transition({
         changes: [{ code: existing === null ? 'appearance-copy' : 'appearance-kept' }],
         observe: () => ctx.machine.read(config),
@@ -142,9 +141,9 @@ export function createCcline(ctx: Context): Domain {
         intact: current => current === existing,
         done: current => current === text,
         codes: { drift: 'target-changed', unconfirmed: 'operation-unconfirmed', reverted: 'target-changed' },
-        effects: { done: appearanceWord, kept: appearanceWord },
+        effects: { done: { code: 'appearance-copied' }, kept: { code: 'appearance-kept' } },
         write: async () => {
-          if (!(await ctx.effects.initialize(config, text))) throw new Error('appearance-changed');
+          if (!(await ctx.effects.initialize(config, text))) return { kind: 'not-sent', failure: 'appearance-changed' };
         },
       });
       const ready = confirmation([], async () => {

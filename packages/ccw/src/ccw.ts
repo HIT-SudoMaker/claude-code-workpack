@@ -96,7 +96,7 @@ export function createCcw({ machine, ...options }: CcwOptions): Ccw {
         shouldShareReads: true,
       }),
     };
-    /** 吸收单域检查失败：收敛为该域问题项，不打断其余域 */
+    // 单域检查失败收敛为问题项，不打断其余域
     const guard = async (name: string, domain: Domain): Promise<Inspection> => {
       try {
         return await domain.inspect();
@@ -155,11 +155,15 @@ export function createCcw({ machine, ...options }: CcwOptions): Ccw {
         }
         try {
           cancelled(signal);
+          let started = false;
           await job.run({
             ...(signal ? { signal } : {}),
             perform: action => effectScope.run(action, signal),
             verify,
-            started: () => notify({ kind: 'started', id: item.id }),
+            started: () => {
+              if (!started) notify({ kind: 'started', id: item.id });
+              started = true;
+            },
             report: effect => notify({ kind: 'effect', id: item.id, effect }),
           });
           finished.add(item.id);

@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { addAbortListener } from 'node:events';
 import {
   FETCH_BYTES_TIMEOUT_MS,
   FETCH_TEXT_TIMEOUT_MS,
@@ -8,7 +9,8 @@ import {
 } from './machine.js';
 import type { CommandOptions, ReadMachine, ScopedReadMachine } from './machine.js';
 import { cancelled } from './model.js';
-import { SKILLS_CLI } from './management-catalog.js';
+import { skillsCliArgs } from './management-catalog.js';
+import { isVersion } from './npm-registry.js';
 import type { PreparationStage } from './model.js';
 
 /** 约束当前读取的取消、单调时钟绝对期限与可选准备进度 */
@@ -30,7 +32,8 @@ export interface ReadScope {
  * @returns 读取包装；缓存值克隆返回，失败也缓存，每次检查须新建实例
  * @throws 取消为 cancelled，非观察命令为 read-command-not-allowed；底层及进度异常原样传播
  * @remarks 所有作用域读取共享单调期限；耗尽使用 timeoutCode，默认 inspection-timeout
- * 所有读取前后均检查取消，缓存命中也不例外；share 打开的子作用域只在 share 的回调内生效
+ * 取消后停止等待，缓存命中也适用；支持信号的底层读取会收到中止信号
+ * share 打开的子作用域只在其回调内生效
  */
 export function createReadMachine(
   machine: ReadMachine,
@@ -39,39 +42,41 @@ export function createReadMachine(
 ): ScopedReadMachine {
   const nested = new AsyncLocalStorage<ReadScope>();
   const active = () => nested.getStore() ?? current();
-  const read = async <T>(work: (signal?: AbortSignal) => Promise<T>, cancellation?: AbortSignal) => {
+  const read = async <T>(
+    work: (signal: AbortSignal | undefined, remainingMs: () => number) => Promise<T>,
+    cancellation?: AbortSignal,
+  ) => {
     const scope = active();
-    const signal =
+    const cancellationSignal =
       cancellation && scope?.signal ? AbortSignal.any([cancellation, scope.signal]) : (cancellation ?? scope?.signal);
-    const timeout = () => new Error(scope?.timeoutCode ?? 'inspection-timeout');
-    const remaining = () => {
-      cancelled(signal);
+    const timeoutCode = scope?.timeoutCode ?? 'inspection-timeout';
+    const remainingMs = () => {
+      cancelled(cancellationSignal);
       const milliseconds = (scope?.deadlineMs ?? Infinity) - performance.now();
-      if (milliseconds <= 0) throw timeout();
+      if (milliseconds <= 0) throw new Error(timeoutCode);
       return milliseconds;
     };
-    const budget = remaining();
-    if (!Number.isFinite(budget)) {
-      try {
-        return await work(signal);
-      } finally {
-        cancelled(signal);
-      }
-    }
-    const expiry = new AbortController();
-    const reading = signal ? AbortSignal.any([signal, expiry.signal]) : expiry.signal;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const expired = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        reject(timeout());
-        expiry.abort();
-      }, Math.ceil(budget));
+    const budgetMs = remainingMs();
+    const expiry = Number.isFinite(budgetMs) ? new AbortController() : undefined;
+    const readSignal =
+      cancellationSignal && expiry
+        ? AbortSignal.any([cancellationSignal, expiry.signal])
+        : (expiry?.signal ?? cancellationSignal);
+    if (!readSignal) return work(undefined, remainingMs);
+    let listener: ReturnType<typeof addAbortListener> | undefined;
+    const stopped = new Promise<never>((_, reject) => {
+      listener = addAbortListener(readSignal, () =>
+        reject(new Error(cancellationSignal?.aborted ? 'cancelled' : timeoutCode)),
+      );
     });
+    const timer = expiry ? setTimeout(() => expiry.abort(), Math.ceil(budgetMs)) : undefined;
     try {
-      return await Promise.race([work(reading), expired]);
+      const operation = async () => work(readSignal, remainingMs);
+      return await Promise.race([operation(), stopped]);
     } finally {
       clearTimeout(timer);
-      remaining();
+      listener?.[Symbol.dispose]();
+      remainingMs();
     }
   };
   const shared = <T>(load: (key: string) => Promise<T>) => {
@@ -96,23 +101,29 @@ export function createReadMachine(
     const scope = active();
     if (!scope) return work(options ?? {});
     if (stage === 'inspect') timeoutMs = scope.commandTimeoutMs ?? timeoutMs;
-    return read(async signal => {
+    return read(async (signal, remainingMs) => {
       scope.report?.(stage);
-      const remainingMs = scope.deadlineMs === undefined ? Infinity : scope.deadlineMs - performance.now();
-      if (remainingMs <= 0) throw new Error(scope.timeoutCode ?? 'inspection-timeout');
       return work({
         ...options,
-        timeoutMs: Math.max(1, Math.ceil(Math.min(options?.timeoutMs ?? timeoutMs, timeoutMs, remainingMs))),
+        timeoutMs: Math.max(1, Math.ceil(Math.min(options?.timeoutMs ?? timeoutMs, timeoutMs, remainingMs()))),
         ...(signal ? { signal } : {}),
       });
     }, options?.signal);
   };
+  const skillSource = machine.skillSource?.bind(machine);
   return {
+    ...(skillSource
+      ? {
+          skillSource: (request, options) =>
+            command('source', SOURCE_TIMEOUT_MS, options, bounded => skillSource(request, bounded)),
+        }
+      : {}),
     npmIdentity: () => read(() => machine.npmIdentity()),
     userPathContains: (directory, options) =>
       command('inspect', READ_COMMAND_TIMEOUT_MS, options, bounded => machine.userPathContains(directory, bounded)),
     read: shared(file => machine.read(file)),
     entries: shared(directory => machine.entries(directory)),
+    volumeId: directory => read(() => machine.volumeId(directory)),
     realpath: shared(file => machine.realpath(file)),
     locate: shared(name => machine.locate(name)),
     fingerprint: (file, signal) => read(active => machine.fingerprint(file, active), signal),
@@ -182,9 +193,12 @@ function isObservationCommand(file: string, args: readonly string[]): boolean {
 
 function isNpmObservation(args: readonly string[]): boolean {
   if (args[0] === 'exec') {
-    const [action, source, option, ...extra] = args.slice(SKILLS_CLI.length);
+    const version = args[2]?.slice('--package=skills@'.length);
+    if (!isVersion(version)) return false;
+    const prefix = skillsCliArgs(version);
+    const [action, source, option, ...extra] = args.slice(prefix.length);
     return (
-      SKILLS_CLI.every((part, index) => args[index] === part) &&
+      prefix.every((part, index) => args[index] === part) &&
       action === 'a' &&
       source !== undefined &&
       source !== '' &&

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { copyFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -52,7 +53,7 @@ async function createInstallationScenario(
         await state.onNpm?.(args, options);
         const last = args.at(-1);
         if (state.fail === 'npm:' + args[0]) return fail();
-        if (args[0] === 'exec') return skills.npm(args, options);
+        if (args[0] === 'exec' || args[1] === 'skills@latest') return skills.npm(args, options);
         if (args[0] === 'config') return npmConfig(args);
         if (args[0] === 'root') return ok(npmRoot);
         if (args[0] === 'ls')
@@ -141,6 +142,10 @@ async function createInstallationScenario(
         return ok();
       },
     }),
+    async initialize(file, text) {
+      if (!state.onInitialize) return workspace.machine().initialize(file, text);
+      return state.onInitialize(file, text);
+    },
     async fingerprint(file, signal) {
       state.onFingerprint?.(file);
       return workspace.machine().fingerprint(file, signal);
@@ -426,10 +431,9 @@ test('Serena 通过插件安装和移除，无独立运行程序也能选择，�
   await scenario.json(scenario.stateFile, state);
   const inspection = await scenario.ccw.inspect();
   assert.equal(inspection.items.find(item => item.id === 'plugin:serena@claude-plugins-official').canInstall, true);
-  assert.equal(
-    inspection.items.some(item => item.id.startsWith('mcp:')),
-    false,
-  );
+  const registered = inspection.items.filter(item => item.kind === 'mcp');
+  assert.deepEqual(registered.map(item => item.id).sort(), ['mcp:context7', 'mcp:other', 'mcp:serena']);
+  assert.ok(registered.every(item => item.canUninstall && !item.canInstall));
   const result = await scenario.apply({
     task: 'install',
     selected: [{ id: 'claude' }, { id: 'plugin:serena@claude-plugins-official' }],
@@ -443,12 +447,13 @@ test('Serena 通过插件安装和移除，无独立运行程序也能选择，�
   );
   assert.equal((await scenario.readJson(scenario.settings)).enabledPlugins['serena@claude-plugins-official'], false);
   assert.deepEqual(await scenario.readJson(scenario.stateFile), state);
-  for (const task of ['install', 'uninstall']) {
-    const unsupported = await scenario.ccw.plan({ task, selected: [{ id: 'mcp:context7' }, { id: 'mcp:serena' }] });
-    assert.ok(unsupported.items.every(item => item.problem === 'unknown-selection'));
-    await scenario.ccw.apply(unsupported.id);
-    assert.deepEqual(await scenario.readJson(scenario.stateFile), state);
-  }
+  const unsupported = await scenario.ccw.plan({
+    task: 'install',
+    selected: [{ id: 'mcp:context7' }, { id: 'mcp:serena' }],
+  });
+  assert.ok(unsupported.items.every(item => item.problem === 'action-unavailable'));
+  await scenario.ccw.apply(unsupported.id);
+  assert.deepEqual(await scenario.readJson(scenario.stateFile), state);
 });
 
 for (const failure of ['invalid-json', 'unreadable-json', 'invalid-record', 'unreadable-installation'])
@@ -552,6 +557,22 @@ test('重复配置 CCometixLine 保留外观和子代理状态栏', async testCo
     assert.equal((await scenario.apply({ task: 'install', selected: [{ id: 'ccline' }] })).state, 'done');
   assert.equal(await fs.readFile(config, 'utf8'), '# custom appearance\n');
   assert.equal((await scenario.readJson(scenario.settings)).subagentStatusLine.command, 'my-subagent-status');
+});
+
+test('外观创建未写入时不把已出现的同内容文件记为本次复制', async testContext => {
+  const scenario = await createInstallationScenario(testContext);
+  const config = path.join(scenario.home, '.claude/ccline/config.toml');
+  scenario.state.onInitialize = async (file, text) => {
+    assert.equal(file, config);
+    await scenario.write(file, text);
+    return false;
+  };
+  const result = await scenario.apply({ task: 'install', selected: [{ id: 'ccline' }] });
+  assert.equal(result.items[0].state, 'partial');
+  assert.ok(result.items[0].effects.some(effect => effect.code === 'appearance-changed'));
+  assert.ok(!result.items[0].effects.some(effect => effect.code === 'appearance-copied'));
+  assert.equal((await scenario.readJson(scenario.settings)).statusLine, undefined);
+  assert.ok(await exists(config));
 });
 
 test('本地修改的 Skill 与状态栏不覆盖', async testContext => {
@@ -712,58 +733,48 @@ test('逐项最终核验拥有独立预算，较慢查询不会让后续项目�
   assert.equal(result.state, 'done', JSON.stringify(result));
 });
 
-test('最终核验超出预算：仅该项记为 verification-timeout，后续项目不受影响', async testContext => {
-  const scenario = await createInstallationScenario(testContext);
-  let now = 0;
-  let final = false;
-  let checked = 0;
-  let exhausted = false;
-  testContext.mock.method(performance, 'now', () => now);
-  scenario.state.onNpm = args => {
-    if (final && args[0] === 'ls' && !exhausted) {
-      exhausted = true;
-      now += 31_000;
-    }
-  };
-  const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'claude' }, { id: 'ccline' }] });
-  const result = await scenario.ccw.apply(plan.id, undefined, event => {
-    if (event.kind === 'checked' && ++checked === 2) final = true;
+for (const [phase, expectedClaudeState] of [
+  ['最终核验', 'partial'],
+  ['捕获安装证明', 'failed'],
+]) {
+  test(`本机摘要超时只影响当前项目 · ${phase}`, async testContext => {
+    const scenario = await createInstallationScenario(testContext);
+    const claudePackage = '@anthropic-ai/claude-code';
+    let now = 0;
+    let final = false;
+    let exhausted = false;
+    testContext.mock.method(performance, 'now', () => now);
+    scenario.state.onFingerprint = file => {
+      if (
+        !exhausted &&
+        final === (phase === '最终核验') &&
+        scenario.packages.has(claudePackage) &&
+        file.endsWith('cli.js')
+      ) {
+        exhausted = true;
+        now += 31_000;
+      }
+    };
+    const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'claude' }, { id: 'ccline' }] });
+    const result = await scenario.ccw.apply(plan.id, undefined, event => {
+      if (event.kind === 'checked' && event.id === 'ccline') final = true;
+    });
+    assert.equal(exhausted, true);
+    assert.equal(scenario.packages.has(claudePackage), true);
+    const claude = result.items.find(item => item.id === 'claude');
+    assert.equal(claude.state, expectedClaudeState);
+    assert.equal(
+      claude.effects.some(effect => effect.state === 'done'),
+      phase === '最终核验',
+    );
+    assert.ok(
+      claude.effects.some(effect => effect.code === 'verification-timeout'),
+      JSON.stringify(claude),
+    );
+    assert.equal(result.items.find(item => item.id === 'ccline').state, 'done');
+    assert.equal(result.state, 'partial');
   });
-  const claude = result.items.find(item => item.id === 'claude');
-  assert.equal(claude.state, 'partial');
-  assert.ok(
-    claude.effects.some(effect => effect.code === 'verification-timeout'),
-    JSON.stringify(result),
-  );
-  assert.equal(result.items.find(item => item.id === 'ccline').state, 'done', JSON.stringify(result));
-  assert.equal(result.state, 'partial');
-});
-
-test('最终核验的本机摘要超出预算：保留已核验的安装效果，其他项目仍完成', async testContext => {
-  const scenario = await createInstallationScenario(testContext);
-  let now = 0;
-  let final = false;
-  let checked = 0;
-  let exhausted = false;
-  testContext.mock.method(performance, 'now', () => now);
-  scenario.state.onFingerprint = file => {
-    if (final && !exhausted && file.endsWith('cli.js')) {
-      exhausted = true;
-      now += 31_000;
-    }
-  };
-  const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'claude' }, { id: 'ccline' }] });
-  const result = await scenario.ccw.apply(plan.id, undefined, event => {
-    if (event.kind === 'checked' && ++checked === 2) final = true;
-  });
-  assert.equal(exhausted, true);
-  const claude = result.items.find(item => item.id === 'claude');
-  assert.equal(claude.state, 'partial');
-  assert.ok(claude.effects.some(effect => effect.state === 'done'));
-  assert.ok(claude.effects.some(effect => effect.code === 'verification-timeout'));
-  assert.equal(result.items.find(item => item.id === 'ccline').state, 'done');
-  assert.equal(result.state, 'partial');
-});
+}
 
 test('已经安装完成的插件不因随后 Claude 核验失败而被降为部分完成', async testContext => {
   const scenario = await createInstallationScenario(testContext);
@@ -781,4 +792,67 @@ test('已经安装完成的插件不因随后 Claude 核验失败而被降为部
   });
   assert.equal(result.items.find(item => item.id === 'claude').state, 'partial');
   assert.equal(result.items.find(item => item.id.startsWith('plugin:')).state, 'done', JSON.stringify(result));
+});
+
+test('同批 Claude 就绪后，各插件只核对绑定身份，不重复运行版本探测', async t => {
+  const scenario = await createInstallationScenario(t);
+  const plugins = ['github', 'serena'].map(name => ({ id: 'plugin:' + name + '@claude-plugins-official' }));
+  const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'claude' }, ...plugins] });
+  let start, end;
+  const result = await scenario.ccw.apply(plan.id, undefined, event => {
+    if (event.kind === 'checked' && event.id === 'claude') start = scenario.calls.length;
+    if (event.kind === 'checked' && event.id === plugins.at(-1).id) end = scenario.calls.length;
+  });
+  assert.equal(result.state, 'done');
+  const calls = scenario.calls.slice(start, end).filter(call => call.kind === 'execute');
+  assert.equal(calls.filter(call => call.args.includes('plugin')).length, 3);
+  assert.equal(calls.filter(call => call.args.includes('--version')).length, 0);
+});
+
+test('同批 Claude 就绪后清单改指同内容的新路径，后继命令与复核均不使用新入口', async t => {
+  const scenario = await createInstallationScenario(t);
+  const directory = path.join(scenario.root, 'npm/node_modules/@anthropic-ai/claude-code');
+  const manifest = path.join(directory, 'package.json');
+  const replacement = path.join(directory, 'other.js');
+  const plan = await scenario.ccw.plan({
+    task: 'install',
+    selected: [{ id: 'claude' }, { id: 'plugin:github@claude-plugins-official' }],
+  });
+  const result = await scenario.ccw.apply(plan.id, undefined, event => {
+    if (event.kind !== 'checked' || event.id !== 'claude') return;
+    copyFileSync(path.join(directory, 'cli.js'), replacement);
+    writeFileSync(
+      manifest,
+      JSON.stringify({ ...JSON.parse(readFileSync(manifest, 'utf8')), bin: { claude: 'other.js' } }),
+    );
+  });
+  assert.equal(result.items[1].state, 'skipped');
+  assert.ok(
+    !scenario.calls.some(c => c.kind === 'execute' && (c.target === replacement || c.args.includes(replacement))),
+  );
+});
+
+test('依赖项读取入口失败只撤销本批命令资格，Claude 独立复核自己的结果', async testContext => {
+  const scenario = await createInstallationScenario(testContext);
+  const plan = await scenario.ccw.plan({
+    task: 'install',
+    selected: [
+      { id: 'claude' },
+      { id: 'plugin:github@claude-plugins-official' },
+      { id: 'plugin:serena@claude-plugins-official' },
+    ],
+  });
+  const result = await scenario.ccw.apply(plan.id, undefined, event => {
+    if (event.kind !== 'checked' || event.id !== 'claude') return;
+    scenario.state.onNpm = args => {
+      if (args[0] !== 'ls') return;
+      delete scenario.state.onNpm;
+      throw new Error('verification-timeout');
+    };
+  });
+  assert.deepEqual(
+    result.items.map(item => item.state),
+    ['done', 'skipped', 'skipped'],
+  );
+  assert.ok(!scenario.calls.some(call => call.kind === 'execute' && call.args.includes('plugin')));
 });
