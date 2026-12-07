@@ -230,6 +230,44 @@ for (const [method, args] of [
   });
 }
 
+test('核验期限：本机摘要到期停止等待，并中止仍在运行的读取', async () => {
+  const call = pendingCall('late-stamp');
+  const reading = createReadMachine({ treeStamp: call.invoke }, () => ({
+    deadlineMs: performance.now() + 20,
+    timeoutCode: 'verification-timeout',
+  }));
+  try {
+    await assert.rejects(reading.treeStamp('target'), /verification-timeout/);
+    assert.equal(call.argument.aborted, true);
+  } finally {
+    call.release();
+  }
+});
+
+test('核验期限：嵌套作用域到期后不派发本机读取，也不交付缓存', async testContext => {
+  let now = 0;
+  let calls = 0;
+  testContext.mock.method(performance, 'now', () => now);
+  const reading = createReadMachine(
+    {
+      read: async () => {
+        calls++;
+        return 'cached';
+      },
+    },
+    () => ({ deadlineMs: 2_000, commandTimeoutMs: 1_000, timeoutCode: 'verification-timeout' }),
+    { shouldShareReads: true },
+  );
+  assert.equal(await reading.read('target'), 'cached');
+  await reading.share(async () => {
+    now = 1_000;
+    await assert.rejects(reading.read('target'), /verification-timeout/);
+    await assert.rejects(reading.read('another'), /verification-timeout/);
+  });
+  assert.equal(await reading.read('target'), 'cached');
+  assert.equal(calls, 1);
+});
+
 for (const [method, args] of [
   ['processes', []],
   ['userPathContains', ['target']],

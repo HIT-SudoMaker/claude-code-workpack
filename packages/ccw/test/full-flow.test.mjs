@@ -141,6 +141,10 @@ async function createInstallationScenario(
         return ok();
       },
     }),
+    async fingerprint(file, signal) {
+      state.onFingerprint?.(file);
+      return workspace.machine().fingerprint(file, signal);
+    },
     userPathContains: async () => true,
     async ensureUserPath() {},
     async replaceFile(...args) {
@@ -732,6 +736,32 @@ test('最终核验超出预算：仅该项记为 verification-timeout，后续�
     JSON.stringify(result),
   );
   assert.equal(result.items.find(item => item.id === 'ccline').state, 'done', JSON.stringify(result));
+  assert.equal(result.state, 'partial');
+});
+
+test('最终核验的本机摘要超出预算：保留已核验的安装效果，其他项目仍完成', async testContext => {
+  const scenario = await createInstallationScenario(testContext);
+  let now = 0;
+  let final = false;
+  let checked = 0;
+  let exhausted = false;
+  testContext.mock.method(performance, 'now', () => now);
+  scenario.state.onFingerprint = file => {
+    if (final && !exhausted && file.endsWith('cli.js')) {
+      exhausted = true;
+      now += 31_000;
+    }
+  };
+  const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'claude' }, { id: 'ccline' }] });
+  const result = await scenario.ccw.apply(plan.id, undefined, event => {
+    if (event.kind === 'checked' && ++checked === 2) final = true;
+  });
+  assert.equal(exhausted, true);
+  const claude = result.items.find(item => item.id === 'claude');
+  assert.equal(claude.state, 'partial');
+  assert.ok(claude.effects.some(effect => effect.state === 'done'));
+  assert.ok(claude.effects.some(effect => effect.code === 'verification-timeout'));
+  assert.equal(result.items.find(item => item.id === 'ccline').state, 'done');
   assert.equal(result.state, 'partial');
 });
 

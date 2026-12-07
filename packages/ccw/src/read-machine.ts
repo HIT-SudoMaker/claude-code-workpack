@@ -29,7 +29,7 @@ export interface ReadScope {
  * @param options - shouldShareReads 按原始参数缓存 read、entries、realpath、locate 的 Promise
  * @returns 读取包装；缓存值克隆返回，失败也缓存，每次检查须新建实例
  * @throws 取消为 cancelled，非观察命令为 read-command-not-allowed；底层及进度异常原样传播
- * @remarks 作用域预算仅限制命令和远端读取；耗尽使用 timeoutCode，默认 inspection-timeout
+ * @remarks 所有作用域读取共享单调期限；耗尽使用 timeoutCode，默认 inspection-timeout
  * 所有读取前后均检查取消，缓存命中也不例外；share 打开的子作用域只在 share 的回调内生效
  */
 export function createReadMachine(
@@ -43,11 +43,35 @@ export function createReadMachine(
     const scope = active();
     const signal =
       cancellation && scope?.signal ? AbortSignal.any([cancellation, scope.signal]) : (cancellation ?? scope?.signal);
-    cancelled(signal);
-    try {
-      return await work(signal);
-    } finally {
+    const timeout = () => new Error(scope?.timeoutCode ?? 'inspection-timeout');
+    const remaining = () => {
       cancelled(signal);
+      const milliseconds = (scope?.deadlineMs ?? Infinity) - performance.now();
+      if (milliseconds <= 0) throw timeout();
+      return milliseconds;
+    };
+    const budget = remaining();
+    if (!Number.isFinite(budget)) {
+      try {
+        return await work(signal);
+      } finally {
+        cancelled(signal);
+      }
+    }
+    const expiry = new AbortController();
+    const reading = signal ? AbortSignal.any([signal, expiry.signal]) : expiry.signal;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(timeout());
+        expiry.abort();
+      }, Math.ceil(budget));
+    });
+    try {
+      return await Promise.race([work(reading), expired]);
+    } finally {
+      clearTimeout(timer);
+      remaining();
     }
   };
   const shared = <T>(load: (key: string) => Promise<T>) => {
@@ -76,14 +100,11 @@ export function createReadMachine(
       scope.report?.(stage);
       const remainingMs = scope.deadlineMs === undefined ? Infinity : scope.deadlineMs - performance.now();
       if (remainingMs <= 0) throw new Error(scope.timeoutCode ?? 'inspection-timeout');
-      const result = await work({
+      return work({
         ...options,
         timeoutMs: Math.max(1, Math.ceil(Math.min(options?.timeoutMs ?? timeoutMs, timeoutMs, remainingMs))),
         ...(signal ? { signal } : {}),
       });
-      if (scope.deadlineMs !== undefined && performance.now() >= scope.deadlineMs)
-        throw new Error(scope.timeoutCode ?? 'inspection-timeout');
-      return result;
     }, options?.signal);
   };
   return {
