@@ -10,6 +10,7 @@ const revision = 'a'.repeat(40);
 const CANCELLATION_TIMEOUT_MS = 150;
 const GATE_TIMEOUT_MS = 2_000;
 
+/** 限制测试等待时间，区分已拒绝与仍在等待的准备操作 */
 async function verdict(work) {
   let timer;
   try {
@@ -24,6 +25,7 @@ async function verdict(work) {
   }
 }
 
+/** 用隔离目录和 CLI 夹具准备技能，可单独替换 Git 或 npm 查询 */
 async function createPreparationScenario(testContext, overrides = {}) {
   const workspace = await createTestEnvironment(testContext);
   const cli = createSkillsCliFixture(workspace);
@@ -38,6 +40,7 @@ async function createPreparationScenario(testContext, overrides = {}) {
   return { ...workspace, machine, ccw };
 }
 
+/** 在来源读取阻塞时取消，并检查计划可再次准备 */
 async function verifyCancelledPreparation(testContext, { hook, release }) {
   const entered = Promise.withResolvers();
   const gate = Promise.withResolvers();
@@ -184,6 +187,32 @@ test('安装技能：隔离准备信号', async testContext => {
 });
 
 // 输入冲突与通知失败
+test('计划动作保留未知标识和仅可解除对象的诊断', async testContext => {
+  const workspace = await createTestEnvironment(testContext, {
+    seed: { state: { mcpServers: { context7: { command: 'test-mcp' } } } },
+  });
+  const ccw = workspace.ccw(workspace.machine());
+  const cases = [
+    { id: 'settings:extra', install: ['install', 'unknown-selection'], uninstall: ['detach', 'unknown-selection'] },
+    { id: 'mcp:context7', install: ['install', 'action-unavailable'], uninstall: ['detach', null] },
+    {
+      id: 'officecli:external',
+      install: ['install', 'channel-not-supported'],
+      uninstall: ['uninstall', 'channel-not-supported'],
+    },
+    { id: 'ccline:external', install: ['install', 'unknown-selection'], uninstall: ['uninstall', 'unknown-selection'] },
+    { id: 'unknown:target', install: ['install', 'unknown-selection'], uninstall: ['detach', 'unknown-selection'] },
+  ];
+  for (const task of ['install', 'uninstall']) {
+    const plan = await ccw.plan({ task, selected: cases.map(({ id }) => ({ id })) });
+    assert.deepEqual(
+      plan.items.map(({ id, action, problem }) => [id, action, problem]),
+      cases.map(entry => [entry.id, ...entry[task]]),
+    );
+  }
+  assert.deepEqual(workspace.calls, []);
+});
+
 test('未知插件先由 Plugins 拒绝，不触发 Claude 或 npm 发现', async testContext => {
   const workspace = await createTestEnvironment(testContext);
   const ccw = workspace.ccw(workspace.machine());

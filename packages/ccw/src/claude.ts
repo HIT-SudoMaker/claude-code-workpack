@@ -18,7 +18,7 @@ import type { ClaudeProgram } from './claude-program.js';
 import { npmProgram } from './program-operations.js';
 import { sequence } from './work.js';
 import { confirmation } from './transition.js';
-import { kindOf } from './model.js';
+import { isReadStop, kindOf } from './model.js';
 
 /**
  * 管理 Claude Code 程序
@@ -35,6 +35,7 @@ export function createClaudeDomain(ctx: Context): Domain {
     },
   };
 }
+/** 汇总程序候选，发现不完整时保留诊断与安装入口 */
 async function inspectClaudePrograms(ctx: Context): Promise<Inspection> {
   const found = await claudePrograms(ctx);
   return {
@@ -53,6 +54,7 @@ async function inspectClaudePrograms(ctx: Context): Promise<Inspection> {
     problems: found.problems.map(code => ({ code, detail: 'claude' })),
   };
 }
+/** 从检查候选中冻结选定程序，安装时将默认设置排在程序核验后 */
 async function prepareClaudeProgram(ctx: Context, selection: Selection): Promise<Prepared> {
   const { id, action } = selection;
   const kind = 'claude';
@@ -77,6 +79,7 @@ async function prepareClaudeProgram(ctx: Context, selection: Selection): Promise
   };
 }
 
+/** 冻结 npm 安装范围与来源，并在版本核验后提供批次内的 Claude 绑定 */
 async function prepareClaudeInstallation(
   ctx: Context,
   action: Selection['action'],
@@ -146,6 +149,7 @@ async function prepareClaudeInstallation(
   };
 }
 
+/** 解析当次 stable 版本，并将结果绑定到实际提供版本的注册表 */
 async function stableClaudeVersion(ctx: Context): Promise<NpmResolution<string>> {
   const release = await resolveNpmView(ctx.machine, `${CLAUDE_PACKAGE}@stable`, 'version', exactVersion);
   if (release !== null) return release;
@@ -160,10 +164,12 @@ async function stableClaudeVersion(ctx: Context): Promise<NpmResolution<string>>
     const version = exactVersion(metadata.version);
     if (version === null) throw new Error('invalid-release');
     return { value: version, registry: NPM_OFFICIAL };
-  } catch {
-    throw new Error('stable-release-unavailable');
+  } catch (error) {
+    if (isReadStop(errorCode(error))) throw error;
+    throw new Error('stable-release-unavailable', { cause: error });
   }
 }
+/** 将严格版本校验转为 npm 元数据解析所需的可空结果 */
 function exactVersion(value: unknown) {
   return isExactVersion(value) ? value : null;
 }

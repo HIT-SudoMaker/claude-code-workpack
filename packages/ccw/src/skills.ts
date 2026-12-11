@@ -105,6 +105,7 @@ async function inspectSkills(ctx: Context) {
   return { items, problems: [] };
 }
 
+/** 只接受非隐藏目录或链接，清单验证留给入口检查 */
 function isSkillCandidate(entry: FileEntry) {
   return !entry.name.startsWith('.') && (entry.kind === 'directory' || entry.kind === 'link');
 }

@@ -328,9 +328,9 @@ function writeSettings(
 function loginWork(claude: ClaudeCommand): Prepared {
   return transition({
     changes: [{ code: 'login-browser' }],
-    observe: async ({ dispatched, receipt }) => {
+    observe: async receipt => {
       // 明确失败时保留回执；丢失回执时查询认证事实
-      if (!dispatched || (receipt?.kind === 'returned' && receipt.failure !== null)) return false;
+      if (!receipt || (receipt.kind === 'returned' && receipt.failure !== null)) return false;
       const status: unknown = JSON.parse(success(await claude.read(['auth', 'status', '--json'])));
       return isObject(status) && status.loggedIn === true;
     },
@@ -370,6 +370,7 @@ function orderFields(value: Record<string, unknown>, fields: readonly (readonly 
   Object.defineProperties(value, Object.getOwnPropertyDescriptors(ordered));
 }
 
+/** 递归约束冻结字段的值为可写回 JSON 的结构 */
 function jsonValue(value: unknown): Json {
   if (
     value === null ||

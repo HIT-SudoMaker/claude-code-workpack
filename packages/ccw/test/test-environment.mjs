@@ -7,12 +7,12 @@ import { createMachine } from '../dist/machine.js';
 
 export { releaseContract } from './office-release.mjs';
 
-/** 构造命令/npm 成功结果：code 0、failed false、stdout 默认空串 */
+/** 模拟命令成功退出，可选择提供标准输出 */
 export const ok = (stdout = '') => ({ code: 0, stdout, failed: false });
-/** 构造命令/npm 失败结果：code 1、空 stdout、failed false */
+/** 模拟命令明确以非零码退出，保留已取得退出结果的事实 */
 export const fail = () => ({ code: 1, stdout: '', failed: false });
 export const revision = '0123456789abcdef0123456789abcdef01234567';
-/** 判定路径存在性：stat 成功即存在 */
+/** 用 stat 判断目标是否存在，跟随符号链接 */
 export const exists = file =>
   fs.stat(file).then(
     () => true,
@@ -56,6 +56,7 @@ export async function createTestEnvironment(testContext, { layout = 'home', seed
     if (fault !== undefined) await fault();
   };
 
+  /** 使用真实文件操作，按需替换命令、观察和写入故障点 */
   function machine(overrides = {}) {
     const base = createMachine({}, root);
     return {

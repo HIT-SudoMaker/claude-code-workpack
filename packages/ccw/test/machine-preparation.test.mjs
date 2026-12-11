@@ -16,6 +16,7 @@ const sourceEnvironment = {
   GIT_CONFIG_VALUE_0: 'never',
 };
 
+/** 为受控异步检查提供等待上限，完成后清除计时器 */
 async function within(promise, timeoutMs, fallback) {
   let timer;
   try {
@@ -30,6 +31,7 @@ async function within(promise, timeoutMs, fallback) {
   }
 }
 
+/** 构造带真实来源地址字段的 Fetch 回执 */
 function response(body = 'payload', url = 'https://example.invalid/asset', headers) {
   const value = new Response(body, { headers });
   Object.defineProperty(value, 'url', { value: url });

@@ -13,13 +13,15 @@ import { skillsCliArgs } from './management-catalog.js';
 import { isVersion } from './npm-registry.js';
 import type { PreparationStage } from './model.js';
 
-/** 约束当前读取的取消、单调时钟绝对期限与可选准备进度 */
+/** 约束当前读取的期限、取消和准备进度 */
 export interface ReadScope {
   readonly signal?: AbortSignal;
+  /** 以 performance.now() 为基准的单调时钟绝对期限 */
   readonly deadlineMs?: number;
+  /** 检查短命令及共享查询使用的单次毫秒时限 */
   readonly commandTimeoutMs?: number;
   readonly timeoutCode?: 'verification-timeout';
-  /** 核验作用域的标记：期间写入能力没有资格 */
+  /** 核验期间禁止派发受管写入 */
   readonly denyWrites?: true;
   readonly report?: (stage: PreparationStage) => void;
 }
@@ -29,11 +31,11 @@ export interface ReadScope {
  *
  * @param current - 当前作用域，deadlineMs 以 performance.now() 为基准
  * @param options - shouldShareReads 按原始参数缓存 read、entries、realpath、locate 的 Promise
- * @returns 读取包装；缓存值克隆返回，失败也缓存，每次检查须新建实例
- * @throws 取消为 cancelled，非观察命令为 read-command-not-allowed；底层及进度异常原样传播
+ * @returns 读取包装，启用共享时缓存成功与失败，成功值在交付时克隆
  * @remarks 所有作用域读取共享单调期限；耗尽使用 timeoutCode，默认 inspection-timeout
- * 取消后停止等待，缓存命中也适用；支持信号的底层读取会收到中止信号
- * share 打开的子作用域只在其回调内生效
+ * 缓存按实例保存，每次检查使用新实例
+ * 读取在取消时以 cancelled 拒绝，缓存命中也适用，支持信号的底层读取会收到中止信号
+ * 非观察命令以 read-command-not-allowed 拒绝，底层及进度异常原样传播
  */
 export function createReadMachine(
   machine: ReadMachine,
@@ -191,6 +193,7 @@ function isObservationCommand(file: string, args: readonly string[]): boolean {
   return false;
 }
 
+/** 识别允许的 npm 查询，只放行固定版本 Skills CLI 的成员列表命令 */
 function isNpmObservation(args: readonly string[]): boolean {
   if (args[0] === 'exec') {
     const version = args[2]?.slice('--package=skills@'.length);

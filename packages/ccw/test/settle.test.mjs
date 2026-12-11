@@ -18,8 +18,8 @@ const facts = overrides => ({
   title: 'Claude Code',
   problem: null,
   outcome: { complete: false, effects: [], problems: [] },
-  failure: undefined,
-  interrupted: false,
+  execution: { state: 'returned' },
+  verificationFailure: undefined,
   cancelled: false,
   ...overrides,
 });
@@ -35,9 +35,25 @@ for (const [title, overrides, state, effects] of [
   ],
   [
     '执行单元抛出失败：即使核验完成也不算完成',
-    { failure: 'effect-not-authorized', outcome: outcome({ complete: true }) },
+    { execution: { state: 'threw', problem: 'effect-not-authorized' }, outcome: outcome({ complete: true }) },
     'failed',
     [failedEffectOf('effect-not-authorized')],
+  ],
+  [
+    '批末复核抛出异常：仍保留先前确认的效果',
+    { verificationFailure: 'verification-timeout', outcome: outcome({ complete: true, effects: [doneEffect] }) },
+    'partial',
+    [doneEffect, failedEffectOf('verification-timeout')],
+  ],
+  [
+    '执行和批末复核均异常：按阶段保留原因，相同原因只列一次',
+    {
+      execution: { state: 'threw', problem: 'operation-failed' },
+      verificationFailure: 'verification-timeout',
+      outcome: outcome({ effects: [doneEffect], problems: ['verification-timeout'] }),
+    },
+    'partial',
+    [doneEffect, failedEffectOf('operation-failed'), failedEffectOf('verification-timeout')],
   ],
   [
     '未完成且没有效果：核验发现的问题记为失败',
@@ -66,13 +82,17 @@ for (const [title, overrides, state, effects] of [
   ],
   [
     '取消打断了尚未结束的项且没有其他问题：cancelled',
-    { interrupted: true, cancelled: true },
+    { execution: { state: 'pending' }, cancelled: true },
     'cancelled',
     [skippedEffectOf('cancelled')],
   ],
   [
     '取消之前已发现问题：失败优先于取消',
-    { interrupted: true, cancelled: true, outcome: outcome({ problems: ['program-changed'] }) },
+    {
+      execution: { state: 'threw', problem: 'cancelled' },
+      cancelled: true,
+      outcome: outcome({ problems: ['program-changed'] }),
+    },
     'failed',
     [failedEffectOf('program-changed'), skippedEffectOf('cancelled')],
   ],
@@ -90,7 +110,7 @@ for (const [title, overrides, state, effects] of [
   ],
   [
     '计划带有问题的项不因取消改记',
-    { problem: 'claude-not-installed', interrupted: true, cancelled: true },
+    { problem: 'claude-not-installed', execution: { state: 'pending' }, cancelled: true },
     'skipped',
     [skippedEffectOf('claude-not-installed')],
   ],
@@ -98,8 +118,7 @@ for (const [title, overrides, state, effects] of [
   [
     '效果顺序：已有效果在前，问题码按抛出、核验、取消的顺序追加',
     {
-      failure: 'p2',
-      interrupted: true,
+      execution: { state: 'threw', problem: 'p2' },
       cancelled: true,
       outcome: outcome({ effects: [keptEffect], problems: ['p3', 'dependency-not-ready'] }),
     },
@@ -114,7 +133,7 @@ for (const [title, overrides, state, effects] of [
   ],
   [
     '效果顺序：计划问题排在抛出与核验之前',
-    { problem: 'p1', failure: 'p2', outcome: outcome({ problems: ['p3'] }) },
+    { problem: 'p1', execution: { state: 'threw', problem: 'p2' }, outcome: outcome({ problems: ['p3'] }) },
     'failed',
     [failedEffectOf('p1'), failedEffectOf('p2'), failedEffectOf('p3')],
   ],

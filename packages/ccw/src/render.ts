@@ -405,6 +405,7 @@ function describeItem(item: Item, nameWidth: number, details: boolean, commonPat
   ].join('\n');
 }
 
+/** 按对象类别选择检查页短状态，已有问题优先展示 */
 function shortStatus(item: Item) {
   if (item.problem) return reason(item.problem);
   if (item.launcherFor) return 'npm 启动脚本';
@@ -426,6 +427,7 @@ function shortStatus(item: Item) {
   return has('skill-members-present') ? '已安装' : '未安装';
 }
 
+/** 将中间执行状态投影为进度页 */
 function progressView(items: readonly ExecutionItem[], details: boolean): RunView {
   return {
     title: '执行进度',
@@ -434,6 +436,7 @@ function progressView(items: readonly ExecutionItem[], details: boolean): RunVie
   };
 }
 
+/** 展示核心给出的批次结果与各项最终状态 */
 function resultView(
   result: RunResult,
   items: readonly ExecutionItem[],
@@ -447,6 +450,7 @@ function resultView(
   };
 }
 
+/** 汇总已处理项目，部分完成计入失败统计 */
 function executionSummary(items: readonly ExecutionItem[]) {
   const states = items.map(item => item.state);
   const count = (state: RunState) => states.filter(value => value === state).length;
@@ -454,6 +458,7 @@ function executionSummary(items: readonly ExecutionItem[]) {
   return `处理 ${processed}/${items.length} · 完成 ${count('done')} · 失败 ${count('failed') + count('partial')} · 跳过 ${count('skipped')}${count('cancelled') ? ` · 已停止 ${count('cancelled')}` : ''}`;
 }
 
+/** 对齐执行条目，优先呈现最近一次失败原因 */
 function executionRows(items: readonly ExecutionItem[], details: boolean): RunRow[] {
   const titleWidth = Math.max(0, ...items.map(item => stringWidth(contentName(item))));
   return items.map(item => {
@@ -508,6 +513,7 @@ function planVerb(item: { readonly action: Action }) {
   return ACTION_NAMES[item.action];
 }
 
+/** 操作已知时沿用其菜单名称生成失败标题 */
 function failureLabel(action?: Action) {
   return action ? ACTION_NAMES[action] + '失败' : '操作失败';
 }

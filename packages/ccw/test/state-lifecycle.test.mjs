@@ -4,6 +4,8 @@ import { test } from 'node:test';
 
 import { createTestEnvironment } from './test-environment.mjs';
 import { createRunPresentation } from '../dist/render.js';
+import { CONTENT_DOMAINS } from '../dist/planning.js';
+import { transition } from '../dist/transition.js';
 
 const quietNpm = () => ({ code: 0, failed: false, stdout: '{}' });
 const seed = {
@@ -24,6 +26,7 @@ test('最后一项失败后才取消：整批保留失败结果', async testCont
   assert.equal(result.state, 'failed');
 });
 
+/** 以已准备的配置和本机夹具验证计划生命周期 */
 async function createLifecycleScenario(testContext) {
   const workspace = await createTestEnvironment(testContext, { seed });
   return {
@@ -32,6 +35,7 @@ async function createLifecycleScenario(testContext) {
   };
 }
 
+/** 按需阻塞一次设置读取，检查准备期间的请求隔离 */
 async function createGatedLifecycleScenario(testContext) {
   const workspace = await createTestEnvironment(testContext, { seed });
   const entered = Promise.withResolvers();
@@ -128,6 +132,117 @@ test('新实例不能应用旧实例的内存计划', async testContext => {
   const result = await restarted.apply(plan.id);
   assert.equal(result.items[0].effects[0].code, 'plan-unavailable');
   assert.equal((await workspace.read(workspace.settingsFile)).enabledPlugins['serena@claude-plugins-official'], true);
+});
+
+test('并行准备完成顺序不同，仍按预览顺序执行和复核，漂移只修正结果', async testContext => {
+  const { ccw } = await createLifecycleScenario(testContext);
+  const ids = ['order-probe:first', 'order-probe:second'];
+  const [first, second] = ids;
+  const preparations = [];
+  const writes = [];
+  const finalReads = [];
+  const targets = new Map(ids.map(id => [id, 'before']));
+  let finalVerification = false;
+  const registration = [
+    ['order-probe'],
+    'order-probe',
+    () => ({
+      async prepare({ id }) {
+        if (id === first) await new Promise(resolve => setImmediate(resolve));
+        preparations.push(id);
+        return transition({
+          changes: [],
+          observe: async () => {
+            if (finalVerification) finalReads.push(id);
+            return targets.get(id);
+          },
+          intact: value => value === 'before',
+          done: value => value === 'written',
+          codes: { drift: 'target-changed', unconfirmed: 'operation-unconfirmed' },
+          effects: { done: { code: 'program-ready' } },
+          async write() {
+            writes.push(id);
+            targets.set(id, 'written');
+          },
+        });
+      },
+    }),
+  ];
+  CONTENT_DOMAINS.push(registration);
+  testContext.after(() => CONTENT_DOMAINS.splice(CONTENT_DOMAINS.indexOf(registration), 1));
+  const plan = await ccw.plan({ task: 'install', selected: ids.map(id => ({ id })) });
+  assert.deepEqual(preparations, [second, first]);
+  assert.deepEqual(
+    plan.items.map(item => item.id),
+    ids,
+  );
+  const checked = [];
+  const result = await ccw.apply(plan.id, undefined, event => {
+    if (event.kind !== 'checked') return;
+    checked.push([event.id, event.result.state]);
+    if (event.id === second) {
+      targets.set(first, 'changed');
+      finalVerification = true;
+    }
+  });
+  assert.deepEqual(checked, [
+    [first, 'done'],
+    [second, 'done'],
+  ]);
+  assert.deepEqual(writes, ids);
+  assert.deepEqual(finalReads, ids);
+  assert.equal(result.state, 'partial');
+  assert.deepEqual(
+    result.items.map(({ id, state }) => [id, state]),
+    [
+      [first, 'partial'],
+      [second, 'done'],
+    ],
+  );
+  assert.deepEqual(result.items[0].effects, [
+    { state: 'done', code: 'program-ready' },
+    { state: 'failed', code: 'target-changed' },
+  ]);
+});
+
+test('批次取消后只复核已进入执行的计划项', async testContext => {
+  const { ccw } = await createLifecycleScenario(testContext);
+  const base = 'cancel-order-probe';
+  const ids = ['first', 'second', 'third'].map(name => base + ':' + name);
+  const entered = [];
+  const verified = [];
+  const registration = [
+    [base],
+    base,
+    () => ({
+      async prepare({ id }) {
+        return {
+          changes: [],
+          result: () => ({ complete: entered.includes(id), effects: [], problems: [] }),
+          async run() {
+            entered.push(id);
+          },
+          async verify() {
+            verified.push(id);
+          },
+        };
+      },
+    }),
+  ];
+  CONTENT_DOMAINS.push(registration);
+  testContext.after(() => CONTENT_DOMAINS.splice(CONTENT_DOMAINS.indexOf(registration), 1));
+  const plan = await ccw.plan({ task: 'install', selected: ids.map(id => ({ id })) });
+  const abort = new AbortController();
+  const result = await ccw.apply(plan.id, abort.signal, event => {
+    if (event.kind === 'checked' && event.id === ids[0]) abort.abort();
+  });
+  assert.deepEqual(entered, [ids[0]]);
+  assert.deepEqual(verified, [ids[0]]);
+  assert.equal(result.state, 'cancelled');
+  assert.deepEqual(
+    result.items.map(item => item.state),
+    ['done', 'cancelled', 'cancelled'],
+  );
 });
 
 // 观察者失败隔离
@@ -289,4 +404,23 @@ test('写入已生效时取消：核验成功项，不继续写入', async testC
   );
   assert.equal((await workspace.read(workspace.settingsFile)).enabledPlugins['github@claude-plugins-official'], false);
   assert.equal((await workspace.read(workspace.settingsFile)).enabledPlugins['serena@claude-plugins-official'], true);
+});
+
+test('下一项开始前，已核对项目不再显示执行中', async testContext => {
+  const workspace = await createTestEnvironment(testContext, { seed });
+  const ccw = workspace.ccw(workspace.machine({ npm: quietNpm }));
+  const plan = await ccw.plan({
+    task: 'uninstall',
+    selected: [{ id: 'plugin:github@claude-plugins-official' }, { id: 'plugin:serena@claude-plugins-official' }],
+  });
+  const presentation = createRunPresentation(plan);
+  let duringSecond;
+  const result = await ccw.apply(plan.id, undefined, event => {
+    const view = presentation.progress(event);
+    if (event.kind === 'started' && event.id === 'plugin:serena@claude-plugins-official') duringSecond = view;
+  });
+  assert.equal(result.state, 'done');
+  assert.equal(duringSecond.rows[0].status, '完成');
+  assert.equal(duringSecond.rows[1].status, '执行中');
+  assert.match(duringSecond.summary, /处理 1\/2.*完成 1/);
 });

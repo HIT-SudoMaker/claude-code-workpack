@@ -8,20 +8,22 @@ import { describeInspection, describePlan } from '../dist/render.js';
 import { createCcw } from '../dist/ccw.js';
 import { readSkillSources } from '../dist/skill-files.js';
 
-test('读取技能来源时保留取消原因', async () => {
-  await assert.rejects(
-    readSkillSources({
-      storage: 'unused',
-      machine: {
-        read: async () => {
-          throw new Error('cancelled');
+for (const problem of ['cancelled', 'inspection-timeout', 'verification-timeout'])
+  test(`读取技能来源时保留 ${problem}`, async () => {
+    await assert.rejects(
+      readSkillSources({
+        storage: 'unused',
+        machine: {
+          read: async () => {
+            throw new Error(problem);
+          },
         },
-      },
-    }),
-    { message: 'cancelled' },
-  );
-});
+      }),
+      { message: problem },
+    );
+  });
 
+/** 以固定远程提交和独立 CLI 状态验证实际技能目录 */
 async function createSkillsScenario(testContext) {
   const workspace = await createTestEnvironment(testContext);
   const cli = createSkillsCliFixture(workspace);
@@ -43,7 +45,15 @@ async function createSkillsScenario(testContext) {
     );
     return ccw.apply(plan.id);
   };
-  return { ...workspace, ...cli, machine, ccw, apply, records: path.join(workspace.home, '.ccw/sources.json') };
+  return {
+    ...workspace,
+    ...cli,
+    machine,
+    ccw,
+    apply,
+    createCcw: workspace.ccw,
+    records: path.join(workspace.home, '.ccw/sources.json'),
+  };
 }
 
 test('同批 Skills 共用 latest 解析结果，预览后版本冻结，新计划自动跟进', async testContext => {
@@ -299,6 +309,28 @@ test('CLI 部分失败：报告并记录已完成成员，下次可重新安装'
   assert.equal((await scenario.apply(['skill-set:mattpocock'])).state, 'done');
 });
 
+test('CLI 批量登记后一项漂移时整笔拒绝，已核验的技能仍保留', async testContext => {
+  const scenario = await createSkillsScenario(testContext);
+  const skillsRoot = path.join(scenario.claudeRoot, 'skills');
+  const externalRecord = {
+    [path.join(skillsRoot, 'code-review')]: {
+      repository: 'https://example.test/external',
+      revision: 'other',
+      stamp: 'other',
+    },
+  };
+  scenario.state.afterLock = () => scenario.json(scenario.records, externalRecord);
+  const result = await scenario.apply(['skill-set:mattpocock']);
+  assert.equal(result.state, 'done');
+  assert.deepEqual(
+    result.items[0].effects.map(effect => effect.code),
+    ['skill-installed', 'skill-installed', 'source-metadata-unavailable'],
+  );
+  assert.equal(scenario.calls.filter(call => call.kind === 'editJson' && call.target === scenario.records).length, 1);
+  assert.deepEqual(await scenario.read(scenario.records), externalRecord);
+  assert.deepEqual((await fs.readdir(skillsRoot)).sort(), ['code-review', 'tdd']);
+});
+
 test('安装回执缺失但已写入本次来源锁：核验内容并允许重新计划', async testContext => {
   const scenario = await createSkillsScenario(testContext);
   scenario.state.afterLock = () => {
@@ -325,6 +357,27 @@ test('安装回执和新来源锁都缺失：显示已保留的技能，禁止�
   await scenario.apply(['skill:ssre2-design'], 'uninstall');
   scenario.state.afterWrite = undefined;
   assert.equal((await scenario.apply(['skill-set:ssre2'])).state, 'done');
+});
+
+test('首次安装 Skill：预览后来源记录漂移时不写入文件', async testContext => {
+  const workspace = await createTestEnvironment(testContext);
+  const directory = path.join(workspace.claudeRoot, 'skills/ssre2-design');
+  const sources = path.join(workspace.home, '.ccw/sources.json');
+  const cli = createSkillsCliFixture(workspace);
+  const base = workspace.machine({ execute: async () => ok(revision), npm: cli.npm });
+  const ccw = workspace.ccw(base);
+  const plan = await ccw.plan({ task: 'install', selected: [{ id: 'skill:ssre2-design' }] });
+  assert.equal(plan.items[0].problem, null);
+  const foreign = { repository: 'https://example.test/foreign', revision: 'foreign', stamp: 'foreign' };
+  await workspace.json(sources, { [directory]: foreign });
+  const result = await ccw.apply(plan.id);
+  assert.equal(result.state, 'failed');
+  assert.equal(
+    workspace.calls.some(call => call.kind === 'npm' && call.args.includes('--copy')),
+    false,
+  );
+  assert.equal(await base.treeStamp(directory), null);
+  assert.deepEqual((await workspace.read(sources))[directory], foreign);
 });
 
 test('第二阶段目标核验失败时不派发安装', async testContext => {
@@ -410,6 +463,132 @@ test('CLI 异常退出且没有输出：报告 CLI 安装失败，不改写为�
   assert.ok(!codes.includes('operation-failed'), JSON.stringify(result));
   assert.equal(await exists(path.join(scenario.claudeRoot, 'skills/tdd')), false);
 });
+
+for (const commandFails of [false, true])
+  test(`CLI 安装后目录核验超时：命令${commandFails ? '明确失败' : '返回成功'}`, async testContext => {
+    const scenario = await createSkillsScenario(testContext);
+    const skillsRoot = path.join(scenario.claudeRoot, 'skills');
+    let nowMs = 0;
+    let dispatched = false;
+    let timedOut = false;
+    testContext.mock.method(performance, 'now', () => nowMs);
+    scenario.state.crash = commandFails;
+    const ccw = scenario.createCcw({
+      ...scenario.machine,
+      async npm(args, options) {
+        if (args.includes('--copy')) dispatched = true;
+        return scenario.machine.npm(args, options);
+      },
+      async entries(directory) {
+        if (dispatched && directory === skillsRoot && !timedOut) {
+          timedOut = true;
+          nowMs += 31_000;
+        }
+        return scenario.machine.entries(directory);
+      },
+    });
+    const plan = await ccw.plan({ task: 'install', selected: [{ id: 'skill-set:mattpocock' }] });
+    assert.equal(plan.items[0].problem, null);
+    const result = await ccw.apply(plan.id);
+    assert.equal(timedOut, true);
+    assert.equal(scenario.calls.filter(call => call.args.includes('--copy')).length, 1);
+    assert.deepEqual(result.items[0].effects, [
+      { state: 'failed', code: commandFails ? 'skill-command-failed' : 'verification-timeout' },
+    ]);
+    assert.equal(result.state, 'failed');
+    assert.equal(await exists(scenario.records), false);
+  });
+
+test('CLI 回执未知且来源锁读取超时，报告核验超时', async testContext => {
+  const scenario = await createSkillsScenario(testContext);
+  const lock = path.join(scenario.home, '.ccw/skills/.skill-lock.json');
+  let nowMs = 0;
+  let dispatched = false;
+  let verificationReached = false;
+  testContext.mock.method(performance, 'now', () => nowMs);
+  const ccw = scenario.createCcw({
+    ...scenario.machine,
+    async npm(args, options) {
+      if (!args.includes('--copy')) return scenario.machine.npm(args, options);
+      dispatched = true;
+      return { code: null, stdout: '', failed: true };
+    },
+    async read(file) {
+      if (dispatched && file === lock && !verificationReached) {
+        verificationReached = true;
+        nowMs += 31_000;
+      }
+      return scenario.machine.read(file);
+    },
+  });
+  const plan = await ccw.plan({ task: 'install', selected: [{ id: 'skill-set:mattpocock' }] });
+  assert.equal(plan.items[0].problem, null);
+  const result = await ccw.apply(plan.id);
+  assert.equal(verificationReached, true);
+  assert.equal(result.state, 'failed');
+  assert.deepEqual(result.items[0].effects, [{ state: 'failed', code: 'verification-timeout' }]);
+});
+
+for (const [stop, timeout, expectedCode] of [
+  ['明确失败', true, 'skill-remove-failed'],
+  ['取消', true, 'cancelled'],
+  ['系统拒绝', false, 'EACCES'],
+])
+  test(`CLI 移除部分技能后${stop}${timeout ? '且核验超时' : ''}，保留停止原因和已确认效果`, async testContext => {
+    const scenario = await createSkillsScenario(testContext);
+    const selection = ['skill-set:mattpocock'];
+    assert.equal((await scenario.apply(selection)).state, 'done');
+    const skillsRoot = path.join(scenario.claudeRoot, 'skills');
+    let nowMs = 0;
+    let dispatched = false;
+    let verificationReads = 0;
+    const abort = new AbortController();
+    testContext.mock.method(performance, 'now', () => nowMs);
+    scenario.state.removeAfter = 1;
+    scenario.calls.length = 0;
+    const ccw = scenario.createCcw({
+      ...scenario.machine,
+      async npm(args, options) {
+        const result = await scenario.machine.npm(args, options);
+        if (!args.includes('remove')) return result;
+        dispatched = true;
+        if (stop === '系统拒绝') throw Object.assign(new Error('fixture'), { code: 'EACCES' });
+        if (stop !== '取消') return result;
+        abort.abort();
+        return { code: null, stdout: '', failed: true, reason: 'cancelled' };
+      },
+      async treeStamp(file, signal) {
+        if (dispatched && path.dirname(file) === skillsRoot && ++verificationReads === 2 && timeout) nowMs += 31_000;
+        return scenario.machine.treeStamp(file, signal);
+      },
+    });
+    const plan = await ccw.plan({ task: 'install', selected: selection.map(id => ({ id })) });
+    assert.equal(plan.items[0].problem, null);
+    const result = await ccw.apply(plan.id, abort.signal);
+    assert.ok(verificationReads >= 2);
+    assert.equal(scenario.calls.filter(call => call.args.includes('remove')).length, 1);
+    assert.equal(
+      scenario.calls.some(call => call.args.includes('--copy')),
+      false,
+    );
+    assert.equal(result.state, stop === '取消' ? 'cancelled' : 'partial');
+    assert.equal(result.items[0].state, 'partial');
+    assert.deepEqual(
+      result.items[0].effects.map(({ state, code }) => ({ state, code })),
+      [
+        { state: 'done', code: 'skill-removed' },
+        ...(stop === '取消'
+          ? [
+              { state: 'kept', code: 'source-metadata-unavailable' },
+              { state: 'skipped', code: 'cancelled' },
+            ]
+          : [{ state: 'failed', code: expectedCode }]),
+      ],
+    );
+    const removed = result.items[0].effects[0].detail;
+    assert.equal(await exists(path.join(skillsRoot, removed)), false);
+    assert.equal(Object.keys(await scenario.read(scenario.records)).length, stop === '取消' ? 2 : 1);
+  });
 
 test('预览后来源记录或目录改变，执行前拒绝清理', async testContext => {
   const scenario = await createSkillsScenario(testContext);

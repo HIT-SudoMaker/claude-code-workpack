@@ -64,7 +64,7 @@ export function createEffectMachine(machine: EffectMachine, allowed: () => boole
     replaceTree: guarded((directory, files, expected, preserveAt) =>
       machine.replaceTree(directory, files, expected, preserveAt),
     ),
-    // 资格拒绝同步抛出；交给底层命令后的异常统一进入回执 Promise
+    // 资格检查同步抛错，进入底层命令后的异常通过 Promise 拒绝
     execute: guarded(async (file, args, options) => machine.execute(file, args, options)),
     replaceFile: guarded((file, data, expected, executable) => machine.replaceFile(file, data, expected, executable)),
     ensureUserPath: guarded(directory => machine.ensureUserPath(directory)),

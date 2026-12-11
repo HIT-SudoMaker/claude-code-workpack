@@ -1,6 +1,12 @@
 import type { Effect, ItemResult, RunResult } from './model.js';
 import type { WorkResult } from './work.js';
 
+/** 批次记录的单项执行状态；工作单元单独维护派发和复核事实 */
+export type ItemExecution =
+  | { readonly state: 'pending' }
+  | { readonly state: 'returned' }
+  | { readonly state: 'threw'; readonly problem: string };
+
 /** 推导单项结果所需的全部事实；不含可变状态 */
 interface ItemFacts {
   readonly id: string;
@@ -9,10 +15,9 @@ interface ItemFacts {
   readonly problem: string | null;
   /** 执行单元的核验结果；计划没有提供执行单元时为 undefined */
   readonly outcome: WorkResult | undefined;
-  /** 执行单元抛出的问题码；正常结束为 undefined */
-  readonly failure: string | undefined;
-  /** 该项尚未正常返回，包括未开始、被取消或抛出异常 */
-  readonly interrupted: boolean;
+  readonly execution: ItemExecution;
+  /** 批末复核未能返回时的问题码；工作单元记录的核验结果仍可用 */
+  readonly verificationFailure: string | undefined;
   /** 整批因取消停止 */
   readonly cancelled: boolean;
 }
@@ -24,19 +29,23 @@ const SKIPPED_CAUSES: ReadonlySet<string> = new Set(['cancelled', 'dependency-no
  * 按产品合同的状态表推导单项结果
  *
  * @param facts - 该项的计划、执行与核验事实
- * @returns 最终状态与效果；尚未出现在效果中的问题码按计划、抛出、核验、取消的顺序补入
+ * @returns 最终状态与效果；按计划、执行异常、工作核验、批末复核异常、取消的顺序补入并去重
  * @remarks 优先级依次为已核验完成、存在已确认或保留的效果、存在失败效果、因取消停止、前置依赖未满足，其余为失败
  * 计划带有问题的项不因取消改记；执行单元正常结束后才发生的整批取消不改记该项
  */
 export function settleItem(facts: ItemFacts): ItemResult {
-  const { problem, outcome, failure, interrupted, cancelled } = facts;
-  const done = outcome?.complete === true && !problem && failure === undefined;
+  const { problem, outcome, execution, verificationFailure, cancelled } = facts;
+  const executionFailure =
+    execution.state === 'threw' && execution.problem !== 'cancelled' ? execution.problem : undefined;
+  const done =
+    outcome?.complete === true && !problem && executionFailure === undefined && verificationFailure === undefined;
   const effects: Effect[] = [...(outcome?.effects ?? [])];
   const causes = new Set<string>();
   if (problem) causes.add(problem);
-  if (failure !== undefined) causes.add(failure);
+  if (executionFailure !== undefined) causes.add(executionFailure);
   for (const code of outcome?.problems ?? []) causes.add(code);
-  if (!done && cancelled && interrupted && !problem) causes.add('cancelled');
+  if (verificationFailure !== undefined) causes.add(verificationFailure);
+  if (!done && cancelled && execution.state !== 'returned' && !problem) causes.add('cancelled');
   for (const code of causes)
     if (!effects.some(effect => effect.code === code))
       effects.push({ state: SKIPPED_CAUSES.has(code) ? 'skipped' : 'failed', code });

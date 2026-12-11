@@ -52,6 +52,7 @@ export async function acquireInstance(): Promise<{ release(): Promise<void> }> {
   };
 }
 
+/** 在有限时间内验证端口占用者是否持有同一用户的租约 */
 function isOwner(port: number, signature: string): Promise<boolean> {
   return new Promise(resolve => {
     const socket = createConnection({ host: HOST, port });

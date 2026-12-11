@@ -5,7 +5,13 @@ import { fileURLToPath } from 'node:url';
 
 const source = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 
-/** 构建独立运行包并返回目录；调用方可指定输出位置并负责清理 */
+/**
+ * 将已构建的 dist、运行资源和生产依赖组装为独立运行目录
+ *
+ * @param outputDirectory - 调用方负责管理的产物父目录，默认使用仓库的 .scratch
+ * @returns 新建的独立运行目录
+ * @throws Error - 缺少构建产物、版本无效或本地 npm 缓存无法完成离线安装
+ */
 export function packageRuntime(outputDirectory = path.join(source, '.scratch')) {
   fs.mkdirSync(outputDirectory, { recursive: true });
   const destination = fs.mkdtempSync(path.join(outputDirectory, 'runtime-'));
@@ -21,7 +27,7 @@ export function packageRuntime(outputDirectory = path.join(source, '.scratch')) 
   for (const field of ['devDependencies', 'files', 'publishConfig', 'scripts']) delete pkg[field];
   fs.writeFileSync(path.join(workspace, 'package.json'), `${JSON.stringify(pkg, null, 2)}\n`);
   const npm = process.env.npm_execpath ?? path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js');
-  // React 类型同时是 Ink 的可选 peer；两类均排除，避免类型与开发工具进入运行包
+  // React 类型是 Ink 的可选 peer，排除开发与可选依赖以限制运行包范围
   execFileSync(
     process.execPath,
     [npm, 'ci', '--omit=dev', '--omit=optional', '--ignore-scripts', '--offline', '--no-audit', '--no-fund'],

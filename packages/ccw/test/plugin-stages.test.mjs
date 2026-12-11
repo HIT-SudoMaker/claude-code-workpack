@@ -3,12 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { createRunPresentation, describeRun } from '../dist/render.js';
-import { createTestEnvironment, fail, ok } from './test-environment.mjs';
+import { createTestEnvironment, fail, npmConfig, ok } from './test-environment.mjs';
 
 const github = 'github@claude-plugins-official';
 const serena = 'serena@claude-plugins-official';
 
-async function pluginScenario(testContext, execute, onIdentityCheck) {
+/** 固定 Claude 入口，并允许分别注入市场、安装及核验阶段的变化 */
+async function pluginScenario(testContext, execute, { onIdentityCheck, onRead } = {}) {
   const workspace = await createTestEnvironment(testContext, { seed: { settings: {} } });
   const binary = path.join(workspace.home, 'bound', 'claude.exe');
   const root = path.join(workspace.claudeRoot, 'plugins');
@@ -39,6 +40,10 @@ async function pluginScenario(testContext, execute, onIdentityCheck) {
   });
   const ccw = workspace.ccw({
     ...machine,
+    async read(file) {
+      onRead?.(file);
+      return machine.read(file);
+    },
     async fingerprint(file, signal) {
       if (file === binary) onIdentityCheck?.();
       return machine.fingerprint(file, signal);
@@ -99,6 +104,45 @@ test('市场只归属实际添加它的条目；后续安装失败与重试均�
   const retry = await scenario.ccw.apply((await scenario.plan(github)).id);
   assert.equal(retry.state, 'failed');
   assert.deepEqual(scenario.commands, ['marketplace', 'install', 'install', 'install']);
+});
+
+test('市场已添加且安装命令明确失败，安装记录核验超时仍保留失败原因', async testContext => {
+  let now = 0;
+  let installDispatched = false;
+  let verificationReached = false;
+  const scenario = await pluginScenario(
+    testContext,
+    (verb, fixture) => {
+      if (verb === 'marketplace') {
+        fixture.addMarket();
+        return ok();
+      }
+      assert.equal(verb, 'install');
+      installDispatched = true;
+      return fail();
+    },
+    {
+      onRead(file) {
+        if (installDispatched && path.basename(file) === 'installed_plugins.json') {
+          verificationReached = true;
+          now += 31_000;
+        }
+      },
+    },
+  );
+  const plan = await scenario.plan(github);
+  assert.equal(plan.items[0].problem, null);
+  testContext.mock.method(performance, 'now', () => now);
+  const result = await scenario.ccw.apply(plan.id);
+  assert.deepEqual(scenario.commands, ['marketplace', 'install']);
+  assert.equal(verificationReached, true);
+  assert.ok(fs.existsSync(scenario.marketFile));
+  assert.equal(result.state, 'partial');
+  assert.equal(result.items[0].state, 'partial');
+  assert.deepEqual(result.items[0].effects, [
+    { state: 'done', code: 'marketplace-added' },
+    { state: 'failed', code: 'plugin-command-failed' },
+  ]);
 });
 
 test('命令提交后丢回执仍能从磁盘核实市场和安装，各派发一次', async testContext => {
@@ -185,13 +229,11 @@ test('更新完成后启用失败保留更新，更新回执丢失则不能凭�
 
 test('Claude 身份核验期间插件被外部装好时保留现场', async testContext => {
   let applying = false;
-  const scenario = await pluginScenario(
-    testContext,
-    () => fail(),
-    () => {
+  const scenario = await pluginScenario(testContext, () => fail(), {
+    onIdentityCheck() {
       if (applying) scenario.install(github);
     },
-  );
+  });
   scenario.addMarket();
   const plan = await scenario.plan(github);
   const result = await scenario.ccw.apply(plan.id, undefined, event => {
@@ -199,4 +241,66 @@ test('Claude 身份核验期间插件被外部装好时保留现场', async test
   });
   assert.deepEqual(scenario.commands, []);
   assert.deepEqual(result.items[0].effects, [{ state: 'failed', code: 'target-changed' }]);
+});
+
+for (const replacement of ['discovery', 'content'])
+  test(`插件绑定预览时的 Claude：${replacement}`, async testContext => {
+    const workspace = await createTestEnvironment(testContext, { seed: { settings: {}, state: {} } });
+    const first = path.join(workspace.home, 'first/claude.exe');
+    const second = path.join(workspace.home, 'second/claude.exe');
+    await workspace.write(first, 'first executable');
+    await workspace.write(second, 'second executable');
+    await workspace.json(path.join(workspace.claudeRoot, 'plugins/known_marketplaces.json'), {
+      'claude-plugins-official': { source: { repo: 'anthropics/claude-plugins-official' } },
+    });
+    let executable = first;
+    const invoked = [];
+    const plugin = 'github@claude-plugins-official';
+    const ccw = workspace.ccw(
+      workspace.machine({
+        npm: async () => ok('{}'),
+        locate: async name => (name === 'claude' ? [executable] : []),
+        execute: async (binary, args) => {
+          invoked.push(binary);
+          assert.deepEqual(args, ['plugin', 'install', plugin, '--scope', 'user']);
+          const installPath = path.join(workspace.claudeRoot, 'plugins/cache/github');
+          await workspace.write(path.join(installPath, '.claude-plugin/plugin.json'), '{}');
+          await workspace.json(path.join(workspace.claudeRoot, 'plugins/installed_plugins.json'), {
+            plugins: { [plugin]: [{ scope: 'user', installPath }] },
+          });
+          await workspace.json(workspace.settingsFile, { enabledPlugins: { [plugin]: true } });
+          return ok();
+        },
+      }),
+    );
+    const title = (await ccw.inspect()).items.find(item => item.id === 'plugin:' + plugin).title;
+    const plan = await ccw.plan({ task: 'install', selected: [{ id: 'plugin:' + plugin }] });
+    assert.equal(plan.items[0].problem, null);
+    assert.equal(plan.items[0].title, title);
+    if (replacement === 'discovery') executable = second;
+    else await workspace.write(first, 'changed executable');
+    const result = await ccw.apply(plan.id);
+    assert.deepEqual(invoked, replacement === 'discovery' ? [first] : []);
+    assert.equal(result.state, replacement === 'discovery' ? 'done' : 'failed');
+  });
+
+test('未装 Claude：依赖它的插件项记为跳过，不记为失败', async testContext => {
+  const workspace = await createTestEnvironment(testContext, { seed: { settings: {}, state: {} } });
+  const npmRoot = path.join(workspace.root, 'npm', 'node_modules');
+  const ccw = workspace.ccw(
+    workspace.machine({
+      locate: async () => [],
+      npm: async args => {
+        if (args[0] === 'config') return npmConfig(args);
+        if (args[0] === 'root') return ok(npmRoot);
+        if (args[0] === 'ls') return ok(JSON.stringify({ dependencies: {} }));
+        throw new Error('unexpected npm command: ' + args[0]);
+      },
+    }),
+  );
+  const plan = await ccw.plan({ task: 'install', selected: [{ id: 'plugin:github@claude-plugins-official' }] });
+  assert.equal(plan.items[0].problem, 'claude-not-installed');
+  const result = await ccw.apply(plan.id);
+  assert.equal(result.items[0].state, 'skipped');
+  assert.deepEqual(result.items[0].effects, [{ state: 'skipped', code: 'claude-not-installed' }]);
 });

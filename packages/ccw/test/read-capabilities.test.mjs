@@ -9,6 +9,7 @@ import { step } from '../dist/work.js';
 import { createReadMachine } from '../dist/read-machine.js';
 import { createEffectMachine, createEffectScope } from '../dist/effect-machine.js';
 
+/** 记录实际到达底层的观察命令，供派发资格断言 */
 function commandFixture() {
   const calls = [];
   const record = async args => {
@@ -26,6 +27,7 @@ function commandFixture() {
   return { reading, calls };
 }
 
+/** 截留底层读取并记录最后一个参数，测试可控制释放时机 */
 function pendingCall(result) {
   const gate = Promise.withResolvers();
   let argument;
@@ -455,7 +457,7 @@ test('apply 在派发期间临时禁止核验写入，返回后恢复写入资�
     prepare: () =>
       step(
         [],
-        async ({ dispatched }) => ({ state: dispatched ? 'complete' : 'ready' }),
+        async ({ phase }) => ({ state: phase === 'settled' ? 'complete' : 'ready' }),
         async (_signal, verify) => {
           try {
             await verify(() => ctx.effects.initialize('during', ''));

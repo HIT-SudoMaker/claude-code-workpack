@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { npmConfig, createTestEnvironment, exists, fail, ok, releaseContract, revision } from './test-environment.mjs';
 import { createSkillsCliFixture } from './skills-cli-fixture.mjs';
 
+/** 搭建完整安装环境，保留项目级 MCP 作为用户配置隔离对照 */
 async function createInstallationScenario(
   testContext,
   { platform = process.platform, cclineOutput = 'ccline 2.0.1', claudeEntry = 'cli.js' } = {},
@@ -162,7 +163,9 @@ async function createInstallationScenario(
       assert.equal(url, release.release + officeAsset);
       return officePayload;
     },
-    fetchText: release.fetchText,
+    async fetchText(url, options) {
+      return state.fetchText ? state.fetchText(url, release.fetchText, options) : release.fetchText(url);
+    },
     async source(repository, commit, folder) {
       assert.equal(commit, revision);
       assert.equal(repository, 'https://github.com/iOfficeAI/OfficeCLI');
@@ -611,6 +614,47 @@ for (const task of ['install', 'uninstall']) {
   });
 }
 
+for (const [problem, expected, mirror] of [
+  ['inspection-timeout', 'inspection-timeout', false],
+  ['verification-timeout', 'verification-timeout', false],
+  ['source-download-failed', null, true],
+])
+  test(`OfficeCLI 校验清单读取 · ${problem} · ${mirror ? '尝试传输镜像' : '停止查询'}`, async testContext => {
+    const scenario = await createInstallationScenario(testContext);
+    const downloads = [];
+    const budgetsMs = [];
+    scenario.state.fetchText = async (url, fallback, options) => {
+      if (!url.endsWith('/SHA256SUMS')) return fallback(url);
+      const source = new URL(url);
+      downloads.push(source.hostname);
+      budgetsMs.push(options.timeoutMs);
+      if (source.hostname === 'github.com') throw new Error(problem);
+      return fallback('https://github.com/iOfficeAI/OfficeCLI' + source.pathname);
+    };
+    const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'officecli' }] });
+    assert.deepEqual(downloads, mirror ? ['github.com', 'd.officecli.ai'] : ['github.com']);
+    assert.deepEqual(budgetsMs, mirror ? [10_000, 10_000] : [10_000]);
+    assert.equal(plan.items[0].problem, expected);
+  });
+
+for (const [problem, expected] of [
+  ['inspection-timeout', 'inspection-timeout'],
+  ['verification-timeout', 'verification-timeout'],
+  ['source-download-failed', 'stable-release-unavailable'],
+])
+  test(`Claude 官方 stable 元数据读取 · ${problem}`, async testContext => {
+    const scenario = await createInstallationScenario(testContext);
+    scenario.state.fail = 'npm:view';
+    const officialQueries = [];
+    scenario.state.fetchText = async url => {
+      officialQueries.push(url);
+      throw new Error(problem);
+    };
+    const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'claude' }] });
+    assert.deepEqual(officialQueries, ['https://registry.npmjs.org/@anthropic-ai%2Fclaude-code/stable']);
+    assert.equal(plan.items[0].problem, expected);
+  });
+
 test('OfficeCLI 写入权限失败保留真实原因，解除问题后可以重试', async testContext => {
   const scenario = await createInstallationScenario(testContext);
   scenario.state.fail = 'replace-file';
@@ -651,6 +695,30 @@ for (const elapsedMs of [6_000, 31_000])
     );
     assert.equal(await exists(path.join(scenario.claudeRoot, 'skills/officecli/SKILL.md')), !timedOut);
   });
+
+test('Claude 安装命令明确失败且核验超时，公开结果保留命令失败', async testContext => {
+  const scenario = await createInstallationScenario(testContext);
+  const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'claude' }] });
+  assert.equal(plan.items[0].problem, null);
+  let now = 0;
+  let dispatched = false;
+  let verificationReached = false;
+  testContext.mock.method(performance, 'now', () => now);
+  scenario.state.fail = 'npm:install';
+  scenario.state.onNpm = args => {
+    if (args[0] === 'install') dispatched = true;
+    if (dispatched && args[0] === 'ls') {
+      verificationReached = true;
+      now += 31_000;
+    }
+  };
+  const result = await scenario.ccw.apply(plan.id);
+  assert.equal(scenario.calls.filter(call => call.kind === 'npm' && call.args[0] === 'install').length, 1);
+  assert.equal(verificationReached, true);
+  assert.equal(result.state, 'failed');
+  assert.equal(result.items[0].state, 'failed');
+  assert.deepEqual(result.items[0].effects, [{ state: 'failed', code: 'npm-install-failed' }]);
+});
 
 test('npm 最终预检发现目标被替换为请求版本时不确认本次安装', async testContext => {
   const scenario = await createInstallationScenario(testContext);
@@ -794,8 +862,8 @@ test('已经安装完成的插件不因随后 Claude 核验失败而被降为部
   assert.equal(result.items.find(item => item.id.startsWith('plugin:')).state, 'done', JSON.stringify(result));
 });
 
-test('同批 Claude 就绪后，各插件只核对绑定身份，不重复运行版本探测', async t => {
-  const scenario = await createInstallationScenario(t);
+test('同批 Claude 就绪后，各插件只核对绑定身份，不重复运行版本探测', async testContext => {
+  const scenario = await createInstallationScenario(testContext);
   const plugins = ['github', 'serena'].map(name => ({ id: 'plugin:' + name + '@claude-plugins-official' }));
   const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'claude' }, ...plugins] });
   let start, end;
@@ -809,8 +877,8 @@ test('同批 Claude 就绪后，各插件只核对绑定身份，不重复运行
   assert.equal(calls.filter(call => call.args.includes('--version')).length, 0);
 });
 
-test('同批 Claude 就绪后清单改指同内容的新路径，后继命令与复核均不使用新入口', async t => {
-  const scenario = await createInstallationScenario(t);
+test('同批 Claude 就绪后清单改指同内容的新路径，后继命令与复核均不使用新入口', async testContext => {
+  const scenario = await createInstallationScenario(testContext);
   const directory = path.join(scenario.root, 'npm/node_modules/@anthropic-ai/claude-code');
   const manifest = path.join(directory, 'package.json');
   const replacement = path.join(directory, 'other.js');

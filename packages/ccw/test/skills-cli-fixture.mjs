@@ -7,7 +7,11 @@ const CLI_PREFIX_LENGTH = 5;
 const REMOVE_FLAGS = ['--global', '--agent', 'claude-code', '--yes'];
 const INSTALL_FLAGS = ['--agent', 'claude-code', '--global', '--yes', '--copy', '--json'];
 
-// 模拟官方 CLI 接口，使用独立测试数据构造安装内容
+/**
+ * 在独立测试目录模拟 Skills CLI 成员发现、安装、移除和来源锁
+ *
+ * @returns 可注入失败或竞争写入的状态及相应 npm 适配器
+ */
 export function createSkillsCliFixture(workspace) {
   const state = {
     cliVersion: '1.9.0',
@@ -23,6 +27,7 @@ export function createSkillsCliFixture(workspace) {
     afterRemove: undefined,
     afterLock: undefined,
   };
+  /** 检查调用参数和隔离路径，并为受支持的命令生成夹具回执 */
   async function npm(args, options) {
     if (args[0] === 'config') return npmConfig(args);
     if (args[0] === 'view') {
@@ -71,7 +76,7 @@ export function createSkillsCliFixture(workspace) {
     assert.deepEqual(args.slice(-INSTALL_FLAGS.length), INSTALL_FLAGS);
     assert.ok(args.includes('--skill'));
     assert.ok(!args.includes('--all'));
-    // 模拟 CLI 异常退出：非零退出码且标准输出为空
+    // CLI 自行以非零码退出，和未取得退出结果的传输失败分开
     if (state.crash) return { code: 1, stdout: '', failed: false };
     const selection = args.slice(args.indexOf('--skill') + 1, args.indexOf('--agent'));
     if (!selection.includes('*')) names = names.filter(name => selection.includes(name));
@@ -100,7 +105,7 @@ export function createSkillsCliFixture(workspace) {
       await state.afterWrite?.(name);
     }
     const lockFile = path.join(options.env.XDG_STATE_HOME, 'skills/.skill-lock.json');
-    // 模拟取消信号终止 CLI：子进程被杀，没有完整输出
+    // 文件可能已写入，取消后仍可能拿不到 CLI 输出和锁记录
     if (options.signal?.aborted) return { code: null, stdout: '', failed: true, reason: 'cancelled' };
     const lock = await fs.readFile(lockFile, 'utf8').then(JSON.parse, () => ({ version: 3, skills: {} }));
     for (const item of results.filter(item => item.status === 'installed'))

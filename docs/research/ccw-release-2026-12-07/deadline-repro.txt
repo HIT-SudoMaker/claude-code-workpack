@@ -1,0 +1,2 @@
+local treeStamp => "test-stamp"
+npm view => verification-timeout

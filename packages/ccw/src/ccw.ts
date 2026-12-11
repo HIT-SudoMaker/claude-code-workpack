@@ -9,7 +9,6 @@ import type {
   Inspection,
   ItemResult,
   Plan,
-  PlanItem,
   PreparationProgress,
   Progress,
   Request,
@@ -19,6 +18,7 @@ import { createReadMachine } from './read-machine.js';
 import type { ReadScope } from './read-machine.js';
 import { createEffectMachine, createEffectScope } from './effect-machine.js';
 import { settleItem, settleRun } from './settle.js';
+import type { ItemExecution } from './settle.js';
 import { inspectClaudeData } from './cleanup.js';
 import { CONTENT_DOMAINS, createPlanner } from './planning.js';
 import type { ApprovedPlan } from './planning.js';
@@ -27,6 +27,15 @@ export type { Action, Inspection, Item, Pick, Plan, Request } from './model.js';
 
 const INSPECTION_TIMEOUT_MS = 5_000;
 const VERIFICATION_TIMEOUT_MS = 30_000;
+
+/** 可用计划只存在于等待确认阶段 */
+type PlanState = { readonly phase: 'idle' | 'busy' } | { readonly phase: 'prepared'; readonly plan: ApprovedPlan };
+
+/** 可消费计划项在当前批次中的运行记录 */
+type RunItem = ApprovedPlan['items'][number] & {
+  execution: ItemExecution;
+  verificationFailure?: string;
+};
 
 /** 检查、准备并执行当前用户的工具配置 */
 export interface Ccw {
@@ -37,7 +46,7 @@ export interface Ccw {
    * @param scope - contents 检查工具，data 仅清点可清理的 Claude 数据
    * @returns 状态与检查问题；单域失败不阻断其他域
    * @throws Error - 取消时以 cancelled 拒绝
-   * @remarks 不消费现有计划，不写入受管目标；外部探测共享五秒预算
+   * @remarks 不消费现有计划，不写入受管目标；本机读取和外部探测共用五秒预算
    */
   inspect(signal?: AbortSignal, scope?: 'contents' | 'data'): Promise<Inspection>;
   /**
@@ -48,7 +57,8 @@ export interface Ccw {
    * @param progress - 准备进度接收器；抛错或拒绝后停止通知，不中断准备
    * @returns 不含凭据的计划副本；空选择记录为计划问题，单项准备失败记录在对应条目中
    * @throws Error - 并发操作、无效请求或取消时拒绝
-   * @remarks 新请求使旧计划失效；可查询或暂存来源，但不写入受管目标
+   * @remarks 开始准备新请求时旧计划立即失效，准备失败或取消后需要重新提交请求
+   * 准备阶段可查询来源和暂存资源，受管目标只读
    */
   plan(
     request: Request,
@@ -62,7 +72,8 @@ export interface Ccw {
    * @param signal - 停止后续写入的信号，不取消已发生效果的核验
    * @param progress - 进度接收器；接收副本，失败后停止通知
    * @returns 逐项结果；失效计划、执行失败和取消通过结果表达
-   * @remarks 计划只能消费一次；不回滚已发生的效果，独立项目可继续执行
+   * @remarks 接受计划后立即消费，已发生的效果会继续核验
+   * 单项失败时继续处理独立项目，取消时停止后续写入
    */
   apply(planId: string, signal?: AbortSignal, progress?: (event: Progress) => void | Promise<void>): Promise<RunResult>;
 }
@@ -75,8 +86,7 @@ export interface Ccw {
  */
 export function createCcw({ machine, ...options }: CcwOptions): Ccw {
   const base = context(options);
-  let busy = false;
-  let approved: ApprovedPlan | undefined;
+  let planState: PlanState = { phase: 'idle' };
   const readScope = new AsyncLocalStorage<ReadScope>();
   const effectScope = createEffectScope(machine, () => readScope.getStore()?.denyWrites === true);
   const preparationContext: Context = {
@@ -84,8 +94,9 @@ export function createCcw({ machine, ...options }: CcwOptions): Ccw {
     effects: effectScope.machine,
     machine: createReadMachine(machine, () => readScope.getStore()),
   };
-  const plan = createPlanner(preparationContext, readScope);
+  const plan = createPlanner(preparationContext, (scope, prepare) => readScope.run(scope, prepare));
 
+  /** 为一次检查装配独立的共享读取缓存，收集各领域的结果 */
   async function inspect(signal?: AbortSignal, scope: 'contents' | 'data' = 'contents'): Promise<Inspection> {
     cancelled(signal);
     const deadlineMs = performance.now() + INSPECTION_TIMEOUT_MS;
@@ -96,7 +107,7 @@ export function createCcw({ machine, ...options }: CcwOptions): Ccw {
         shouldShareReads: true,
       }),
     };
-    // 单域检查失败收敛为问题项，不打断其余域
+    // 领域失败以检查问题返回，保留其他领域的结果
     const guard = async (name: string, domain: Domain): Promise<Inspection> => {
       try {
         return await domain.inspect();
@@ -112,19 +123,18 @@ export function createCcw({ machine, ...options }: CcwOptions): Ccw {
     return { items: results.flatMap(result => result.items), problems: results.flatMap(result => result.problems) };
   }
 
+  /** 消费已确认计划，逐项派发并在批末复核已经开始的项目 */
   async function apply(
     planId: string,
     signal?: AbortSignal,
     progress?: (event: Progress) => void | Promise<void>,
   ): Promise<RunResult> {
-    if (busy) return failedRun('operation-in-progress');
-    const current = approved;
-    if (!current || current.plan.id !== planId) return failedRun('plan-unavailable');
-    approved = undefined;
-    busy = true;
+    if (planState.phase === 'busy') return failedRun('operation-in-progress');
+    if (planState.phase !== 'prepared' || planState.plan.id !== planId) return failedRun('plan-unavailable');
+    const current = planState.plan;
+    planState = { phase: 'busy' };
     const notify = progressGuard(progress);
-    const problems = new Map<string, string>();
-    const finished = new Set<string>();
+    const items = current.items.map<RunItem>(item => ({ ...item, execution: { state: 'pending' } }));
     let wasCancelled = false;
     const verify = <T>(read: () => Promise<T>): Promise<T> =>
       readScope.run(
@@ -136,56 +146,60 @@ export function createCcw({ machine, ...options }: CcwOptions): Ccw {
         },
         read,
       );
-    const resultFor = (item: PlanItem): ItemResult =>
+    const resultFor = ({ preview, work, execution, verificationFailure }: RunItem): ItemResult =>
       settleItem({
-        id: item.id,
-        title: item.title,
-        problem: item.problem,
-        outcome: current.work.get(item.id)?.result(),
-        failure: problems.get(item.id),
-        interrupted: !finished.has(item.id),
+        id: preview.id,
+        title: preview.title,
+        problem: preview.problem,
+        outcome: work?.result(),
+        execution,
+        verificationFailure,
         cancelled: wasCancelled,
       });
     try {
-      for (const item of current.plan.items) {
-        const job = current.work.get(item.id);
-        if (!job || item.problem) {
-          notify({ kind: 'checked', id: item.id, result: resultFor(item) });
-          continue;
+      for (const item of items) {
+        const {
+          preview: { id },
+          work,
+        } = item;
+        if (work && signal?.aborted) {
+          wasCancelled = true;
+        } else if (work) {
+          try {
+            let started = false;
+            await work.run({
+              ...(signal ? { signal } : {}),
+              perform: action => effectScope.run(action, signal),
+              verify,
+              started: () => {
+                if (!started) notify({ kind: 'started', id });
+                started = true;
+              },
+              report: effect => notify({ kind: 'effect', id, effect }),
+            });
+            item.execution = { state: 'returned' };
+            wasCancelled = work.result().problems.includes('cancelled');
+          } catch (error) {
+            const problem = errorCode(error);
+            item.execution = { state: 'threw', problem };
+            wasCancelled = problem === 'cancelled';
+          }
         }
-        try {
-          cancelled(signal);
-          let started = false;
-          await job.run({
-            ...(signal ? { signal } : {}),
-            perform: action => effectScope.run(action, signal),
-            verify,
-            started: () => {
-              if (!started) notify({ kind: 'started', id: item.id });
-              started = true;
-            },
-            report: effect => notify({ kind: 'effect', id: item.id, effect }),
-          });
-          finished.add(item.id);
-          wasCancelled = job.result().problems.includes('cancelled');
-        } catch (error) {
-          if (errorCode(error) === 'cancelled') {
-            wasCancelled = true;
-          } else problems.set(item.id, errorCode(error));
-        }
-        notify({ kind: 'checked', id: item.id, result: resultFor(item) });
+        notify({ kind: 'checked', id, result: resultFor(item) });
         if (wasCancelled) break;
       }
-      for (const [id, job] of current.work) {
+      for (const item of items) {
+        const { work } = item;
+        if (!work || item.execution.state === 'pending') continue;
         try {
-          await verify(() => job.verify());
+          await verify(() => work.verify());
         } catch (error) {
-          problems.set(id, errorCode(error));
+          item.verificationFailure = errorCode(error);
         }
       }
-      const results = current.plan.items.map(item => {
+      const results = items.map(item => {
         const result = resultFor(item);
-        notify({ kind: 'finished', id: item.id, result });
+        notify({ kind: 'finished', id: item.preview.id, result });
         return result;
       });
       const result: RunResult = { state: settleRun(results, wasCancelled), items: results };
@@ -193,22 +207,28 @@ export function createCcw({ machine, ...options }: CcwOptions): Ccw {
     } catch (error) {
       return failedRun(errorCode(error));
     } finally {
-      busy = false;
+      planState = { phase: 'idle' };
     }
   }
 
   return {
     inspect,
     async plan(input, signal, progress) {
-      if (busy) throw new Error('operation-in-progress');
-      approved = undefined;
-      busy = true;
+      if (planState.phase === 'busy') throw new Error('operation-in-progress');
+      planState = { phase: 'busy' };
       try {
         const current = await plan(input, signal, progressGuard(progress));
-        approved = current;
-        return structuredClone(current.plan);
-      } finally {
-        busy = false;
+        const preview: Plan = {
+          id: current.id,
+          items: current.items.map(item => item.preview),
+          problem: current.items.length ? null : 'empty-selection',
+        };
+        const snapshot = structuredClone(preview);
+        planState = { phase: 'prepared', plan: current };
+        return snapshot;
+      } catch (error) {
+        planState = { phase: 'idle' };
+        throw error;
       }
     },
     apply: (id, signal, progress) =>

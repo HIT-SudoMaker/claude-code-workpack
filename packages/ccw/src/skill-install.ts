@@ -7,18 +7,18 @@ import type { SkillSuite } from './management-catalog.js';
 import { isVersion, resolveNpmView } from './npm-registry.js';
 import type { NpmResolution } from './npm-registry.js';
 import { isObject, isGitRevision, errorCode } from './machine.js';
-import type { FileEntry, Machine, SkillSourceRequest, SkillSourceSnapshot, TreeFile } from './machine.js';
-import { json, object, success, normalizePath, unchanged, commandReceipt, cancelled } from './model.js';
+import type {
+  CommandResult,
+  FileEntry,
+  Machine,
+  SkillSourceRequest,
+  SkillSourceSnapshot,
+  TreeFile,
+} from './machine.js';
+import { json, object, success, normalizePath, unchanged, commandReceipt, cancelled, isReadStop } from './model.js';
 import type { Change, Context, Prepared, Effect } from './model.js';
-import {
-  sourcesFile,
-  readSkillSources,
-  ownsSkill,
-  checkSkillSource,
-  skillFilesStamp,
-  writeSkillSource,
-} from './skill-files.js';
-import { step } from './work.js';
+import { readSkillSources, ownsSkill, checkSkillSource, skillFilesStamp, writeSkillSources } from './skill-files.js';
+import { step, diagnoseVerificationException } from './work.js';
 import type { Receipt, Work } from './work.js';
 import { jsonFingerprint } from './frozen-json.js';
 
@@ -40,6 +40,7 @@ type SkillAcquisition =
  */
 export function createSkillInstaller(ctx: Context) {
   let cliResolution: Promise<NpmResolution<string> | null> | undefined;
+  /** 按平台选择来源读取方式，CLI 版本及来源在同一计划中复用 */
   async function prepare(source: SkillSource, records: Readonly<Record<string, unknown>>, selection?: SkillSelection) {
     if (ctx.platform === 'win32' && ctx.machine.skillSource)
       return prepareSkillRefresh(ctx, { readSource: ctx.machine.skillSource }, source, records, selection);
@@ -124,17 +125,17 @@ async function prepareSkillRefresh(
     address: source.source,
     ...(source.stamp === undefined ? { revision: source.revision, folder: source.folder ?? '' } : {}),
   };
-  const prefix = 'cli' in acquisition ? skillsCliArgs(acquisition.cli.value) : [];
+  const usesStaging = 'readSource' in acquisition;
+  const prefix = usesStaging ? [] : skillsCliArgs(acquisition.cli.value);
   const env = {
     CLAUDE_CONFIG_DIR: ctx.claudeRoot,
     XDG_STATE_HOME: ctx.storage,
     NO_COLOR: '1',
     FORCE_COLOR: undefined,
-    npm_config_registry: 'cli' in acquisition ? acquisition.cli.registry : undefined,
+    npm_config_registry: usesStaging ? undefined : acquisition.cli.registry,
   };
-  const discovery = 'readSource' in acquisition ? await acquisition.readSource(request) : undefined;
-  const available = discovery
-    ? stagedMembers(discovery)
+  const available = usesStaging
+    ? stagedMembers(await acquisition.readSource(request))
     : listedSkills(
         success(await ctx.machine.npm([...prefix, 'a', source.source, '--list'], { env }), 'skill-source-unavailable'),
       );
@@ -148,7 +149,7 @@ async function prepareSkillRefresh(
     : available;
   if (!members.length) throw new Error('skill-payload-missing');
   if (members.some(member => 'hasDuplicates' in member && member.hasDuplicates)) throw new Error('skill-name-conflict');
-  if ((selection || discovery) && members.some(skill => skill.name.startsWith('-') || skill.name === '*'))
+  if ((selection || usesStaging) && members.some(skill => skill.name.startsWith('-') || skill.name === '*'))
     throw new Error('skill-cli-output-invalid');
   const installNames = new Map(members.map(skill => [skill.directory, skill.name]));
   const sharedLockFile = path.join(ctx.home, '.agents/.skill-lock.json');
@@ -174,7 +175,7 @@ async function prepareSkillRefresh(
     return actual !== null && normalizePath(ctx.platform, actual) === normalizePath(ctx.platform, expected);
   };
   const entries = await readEntryKinds();
-  const backupRoot = discovery ? await skillBackupRoot(ctx, root) : undefined;
+  const backupRoot = usesStaging ? await skillBackupRoot(ctx, root) : undefined;
   // 只有整仓刷新才清理本次列表以外的旧成员，旧来源记录不含分组
   const oldNames = selection
     ? []
@@ -209,7 +210,7 @@ async function prepareSkillRefresh(
         const empty =
           record === undefined && kind === 'directory' && (await ctx.machine.entries(directory)).length === 0;
         if (!owned && !isRegisteredSharedLink && !empty) {
-          mayOnlyConfirm = discovery !== undefined && kind === 'directory' && installNames.has(name);
+          mayOnlyConfirm = usesStaging && kind === 'directory' && installNames.has(name);
           if (!mayOnlyConfirm) throw new Error('local-edits-preserved');
         }
       }
@@ -275,7 +276,7 @@ async function prepareSkillRefresh(
       .filter(target => target.installName !== undefined || target.before !== null || target.record !== undefined)
       .map(target => target.directory),
   });
-  if ('readSource' in acquisition && discovery) {
+  if (usesStaging) {
     const readSource = acquisition.readSource;
     return planResult(
       prepareStagedRefresh(ctx, {
@@ -302,35 +303,56 @@ async function prepareSkillRefresh(
       }),
     );
   }
+  let refreshFailure: string | undefined;
   const operation = step(
     changes,
     async attempt => {
-      if (!attempt.dispatched) {
+      if (attempt.phase === 'pending') {
         await verifyBefore();
         return { state: 'ready' };
       }
+      const failure = refreshFailure ?? attempt.receipt.failure;
       await verifySkillRoots(ctx, root);
       for (const target of planned) {
         const expected = outcomes.get(target) ?? null;
         if ((await ctx.machine.treeStamp(target.directory)) !== expected)
-          return { state: 'blocked', problem: attempt.receipt?.failure ?? 'skill-install-unconfirmed' };
+          return { state: 'blocked', problem: failure ?? 'skill-install-unconfirmed' };
       }
       if (planned.some(target => target.installName !== undefined && typeof outcomes.get(target) !== 'string'))
-        return { state: 'blocked', problem: attempt.receipt?.failure ?? 'skill-install-unconfirmed' };
-      if (attempt.receipt?.failure) return { state: 'blocked', problem: attempt.receipt.failure };
+        return { state: 'blocked', problem: failure ?? 'skill-install-unconfirmed' };
+      if (failure) return { state: 'blocked', problem: failure };
       return { state: 'complete' };
     },
     async (signal, verify) => {
       const effects: Effect[] = [];
+      /** 登记已核实的部分效果，再交回原回执 */
+      const finishRefresh = async (receipt: Receipt) => {
+        if ([...outcomes].some(([target, stamp]) => stamp !== null || target.record !== undefined)) {
+          try {
+            await writeSkillSources(
+              ctx,
+              [...outcomes].map(([target, stamp]) => ({
+                directory: target.directory,
+                expectedDigest: jsonFingerprint(target.record),
+                source:
+                  stamp === null ? undefined : { repository: source.repository, revision: source.revision, stamp },
+              })),
+            );
+          } catch {
+            effects.push({ state: 'kept', code: 'source-metadata-unavailable' });
+          }
+        }
+        return { receipt, effects };
+      };
       let receipt: Receipt | undefined;
       try {
         await verifyBefore();
         const existing = planned.filter(target => target.before !== null);
         if (existing.length) {
           const privateHome = path.join(ctx.storage, 'skills-cli');
-          try {
-            success(
-              await ctx.effects.npm(
+          const removal = await dispatchSkillsCommand(
+            () =>
+              ctx.effects.npm(
                 [
                   ...prefix,
                   'remove',
@@ -345,15 +367,16 @@ async function prepareSkillRefresh(
                   ...(signal ? { signal } : {}),
                 },
               ),
-              'skill-remove-failed',
-            );
-          } finally {
-            await verify(async () => {
-              await verifySkillRoots(ctx, root);
-              for (const target of existing)
-                if ((await ctx.machine.treeStamp(target.directory)) === null) markCleared(target, effects);
-            });
-          }
+            'skill-remove-failed',
+          );
+          receipt = removal.receipt;
+          await verify(async () => {
+            await verifySkillRoots(ctx, root);
+            for (const target of existing)
+              if ((await ctx.machine.treeStamp(target.directory)) === null) markCleared(target, effects);
+          });
+          if (receipt.failure !== null) return finishRefresh(receipt);
+          receipt = undefined;
         }
         await verifySkillRoots(ctx, root);
         for (const target of planned) {
@@ -376,32 +399,29 @@ async function prepareSkillRefresh(
           if (target.installName !== undefined) unchanged(await ctx.machine.treeStamp(target.directory), null);
         await verifySkillRoots(ctx, root);
         cancelled(signal);
-        let output: string | undefined;
-        try {
-          const result = await ctx.effects.npm(
-            [
-              ...prefix,
-              'a',
-              source.source,
-              '--skill',
-              ...(selection
-                ? planned.flatMap(({ installName }) => (installName === undefined ? [] : [installName]))
-                : ['*']),
-              '--agent',
-              'claude-code',
-              '--global',
-              '--yes',
-              '--copy',
-              '--json',
-            ],
-            { env, ...(signal ? { signal } : {}) },
-          );
-          receipt = commandReceipt(result, 'skill-command-failed');
-          output = result.stdout;
-        } catch (error) {
-          receipt = { kind: 'unknown', failure: errorCode(error) };
-        }
-        const installReceipt = receipt;
+        const { receipt: installReceipt, output } = await dispatchSkillsCommand(
+          () =>
+            ctx.effects.npm(
+              [
+                ...prefix,
+                'a',
+                source.source,
+                '--skill',
+                ...(selection
+                  ? planned.flatMap(({ installName }) => (installName === undefined ? [] : [installName]))
+                  : ['*']),
+                '--agent',
+                'claude-code',
+                '--global',
+                '--yes',
+                '--copy',
+                '--json',
+              ],
+              { env, ...(signal ? { signal } : {}) },
+            ),
+          'skill-command-failed',
+        );
+        receipt = installReceipt;
         await verify(async () => {
           await verifySkillRoots(ctx, root);
           const present = await readEntryKinds();
@@ -415,7 +435,10 @@ async function prepareSkillRefresh(
             if (member) markInstalled(member.target, member.stamp);
           }
           if (installReceipt.kind === 'unknown') {
-            const changedLock = await readLock(ccwLockFile).catch(() => ({}));
+            const changedLock = await readLock(ccwLockFile).catch(error => {
+              if (isReadStop(errorCode(error))) throw error;
+              return {};
+            });
             const verifiedNames = new Set(
               Object.entries(changedLock)
                 .filter(
@@ -444,29 +467,25 @@ async function prepareSkillRefresh(
           }
         });
       } catch (error) {
-        if (receipt?.failure !== 'cancelled') receipt = { kind: 'unknown' as const, failure: errorCode(error) };
+        refreshFailure = receipt?.failure === 'cancelled' ? 'cancelled' : diagnoseVerificationException(receipt, error);
       }
-      // 部分失败仍登记已核实结果，仅修改本次来源的记录
-      if ([...outcomes].some(([target, stamp]) => stamp !== null || target.record !== undefined)) {
-        try {
-          await ctx.effects.editJson(sourcesFile(ctx), current => {
-            for (const target of planned) {
-              const stamp = outcomes.get(target);
-              if (stamp === undefined) continue;
-              unchanged(jsonFingerprint(current[target.directory]), jsonFingerprint(target.record));
-              if (stamp !== null)
-                current[target.directory] = { repository: source.repository, revision: source.revision, stamp };
-              else delete current[target.directory];
-            }
-          });
-        } catch {
-          effects.push({ state: 'kept', code: 'source-metadata-unavailable' });
-        }
-      }
-      return { receipt, effects };
+      return finishRefresh(receipt ?? { kind: 'unknown', failure: refreshFailure ?? 'skill-install-unconfirmed' });
     },
   );
   return planResult(operation);
+}
+
+/** 保留 CLI 的实际回执和可核验输出；底层拒绝时回执未知 */
+async function dispatchSkillsCommand(
+  dispatch: () => Promise<CommandResult>,
+  failure: string,
+): Promise<{ readonly receipt: Receipt; readonly output?: string }> {
+  try {
+    const result = await dispatch();
+    return { receipt: commandReceipt(result, failure), output: result.stdout };
+  } catch (error) {
+    return { receipt: { kind: 'unknown', failure: errorCode(error) } };
+  }
 }
 
 /** 优先在技能发现目录之外保留原件，同卷路径允许用移动保留旧入口 */
@@ -514,11 +533,11 @@ function prepareStagedRefresh(ctx: Context, refresh: StagedRefresh): Work {
   return step(
     changes,
     async attempt => {
-      if (!attempt.dispatched) {
+      if (attempt.phase === 'pending') {
         await verifyBefore();
         return { state: 'ready' };
       }
-      if (attempt.receipt?.failure) return { state: 'blocked', problem: attempt.receipt.failure };
+      if (attempt.receipt.failure) return { state: 'blocked', problem: attempt.receipt.failure };
       await verifyRoot();
       if (outcome.size !== planned.length) return { state: 'blocked', problem: 'skill-install-unconfirmed' };
       for (const [target, stamp] of outcome) {
@@ -529,6 +548,7 @@ function prepareStagedRefresh(ctx: Context, refresh: StagedRefresh): Work {
     },
     async (signal, verify) => {
       const effects: Effect[] = [];
+      const failed = (failure: string) => ({ receipt: { kind: 'unknown' as const, failure }, effects });
       const reportBackup = (target: RefreshTarget) => {
         if (target.backup) effects.push({ state: 'kept', code: 'preserved-at', detail: target.backup });
       };
@@ -553,23 +573,32 @@ function prepareStagedRefresh(ctx: Context, refresh: StagedRefresh): Work {
           const backup = target.backup;
           const alreadyCurrent = candidate !== undefined && target.kind === 'directory' && target.before === stamp;
           if (!alreadyCurrent && (candidate || target.before !== null)) {
-            let failure: string | undefined;
+            let receipt: Receipt;
             try {
               if (candidate)
                 await ctx.effects.replaceTree(target.directory, candidate.files, target.before, target.backup);
               else if (target.before !== null)
                 await ctx.effects.removeTree(target.directory, target.before, target.backup);
+              receipt = { kind: 'returned', failure: null };
             } catch (error) {
-              failure = errorCode(error);
+              receipt = { kind: 'unknown', failure: errorCode(error) };
             }
-            const confirmed = await verify(async () => {
-              await verifyRoot();
-              const retained = backup && (await matches(backup, target.before, target.kind));
-              if ((await matches(target.directory, stamp, 'directory')) && (!backup || retained)) return true;
+            let retained = false;
+            let confirmed = false;
+            let verificationFailure: string | undefined;
+            try {
+              confirmed = await verify(async () => {
+                await verifyRoot();
+                retained = backup !== undefined && (await matches(backup, target.before, target.kind));
+                return (await matches(target.directory, stamp, 'directory')) && (!backup || retained);
+              });
+            } catch (error) {
+              verificationFailure = diagnoseVerificationException(receipt, error);
+            }
+            if (!confirmed) {
               if (retained) reportBackup(target);
-              return false;
-            });
-            if (!confirmed) throw new Error(failure ?? 'skill-install-unconfirmed');
+              return failed(verificationFailure ?? receipt.failure ?? 'skill-install-unconfirmed');
+            }
             effects.push({
               state: 'done',
               code: candidate ? 'skill-installed' : 'skill-removed',
@@ -584,7 +613,9 @@ function prepareStagedRefresh(ctx: Context, refresh: StagedRefresh): Work {
           let recorded = true;
           if (jsonFingerprint(target.record) !== jsonFingerprint(record)) {
             try {
-              await writeSkillSource(ctx, target.directory, jsonFingerprint(target.record), record);
+              await writeSkillSources(ctx, [
+                { directory: target.directory, expectedDigest: jsonFingerprint(target.record), source: record },
+              ]);
             } catch {
               recorded = false;
               if (!effects.some(effect => effect.code === 'source-metadata-unavailable'))
@@ -606,7 +637,7 @@ function prepareStagedRefresh(ctx: Context, refresh: StagedRefresh): Work {
         }
         return { receipt: { kind: 'returned', failure: null }, effects };
       } catch (error) {
-        return { receipt: { kind: 'unknown', failure: errorCode(error) }, effects };
+        return failed(errorCode(error));
       }
     },
   );
@@ -726,6 +757,7 @@ function stagedMembers(snapshot: SkillSourceSnapshot) {
   });
 }
 
+/** 将 CLI 分组名称归一为可比较的键 */
 function normalizeGroup(group: string | undefined) {
   return group?.toLowerCase().replace(/\s+/g, '-');
 }
@@ -749,6 +781,7 @@ async function remoteSource(ctx: Context, repository: string, folder: string): P
   return { repository, revision, source: folder ? root + '/' + folder : root, folder };
 }
 
+/** 限制生成的技能目录名为单个安全路径段 */
 function validateSkillName(name: string) {
   if (!/^[\w.-]+$/.test(name) || name === '.' || name === '..') throw new Error('invalid-target');
 }

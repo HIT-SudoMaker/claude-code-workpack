@@ -47,10 +47,10 @@ export async function disableEntry(
       { code: 'preserved-at', detail: destination },
       { code: 'keep-link-target' },
     ],
-    observe: async ({ dispatched }) => {
+    observe: async receipt => {
       const stamp = await ctx.machine.treeStamp(entryPath);
       const preserved = await ctx.machine.treeStamp(destination);
-      if (!dispatched) await check();
+      if (!receipt) await check();
       return { stamp, preserved };
     },
     satisfied: ({ stamp, preserved }) => stamp === null && preserved === before,
@@ -74,6 +74,7 @@ export function createCommandsDomain(ctx: Context): Domain {
     async inspect() {
       const items: Item[] = [];
       const problems: Change[] = [];
+      /** 逐层查找命令，一个子目录失败时记录问题并继续其余目录 */
       async function collectCommands(parent: string) {
         let entries;
         try {

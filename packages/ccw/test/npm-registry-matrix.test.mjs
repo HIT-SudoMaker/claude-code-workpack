@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { test } from 'node:test';
 import { createTestEnvironment, fail, ok, npmConfig } from './test-environment.mjs';
-import { compareVersions } from '../dist/npm-registry.js';
+import { compareVersions, resolveNpmView } from '../dist/npm-registry.js';
+import { npmVersion } from '../dist/program-channels.js';
 
 const npmOf = (scenario, command) => scenario.calls.filter(call => call.kind === 'npm' && call.target === command);
 const registryOf = args => option(args, '--registry');
 const scopedRegistryOf = (args, scope) => option(args, '--' + scope + ':registry');
+/** 识别两种 npm 参数写法，比较来源时忽略末尾斜杠 */
 function option(args, key) {
   const inline = args.find(arg => arg.startsWith(key + '='));
   const index = args.indexOf(key);
@@ -15,6 +17,7 @@ function option(args, key) {
     null
   );
 }
+/** 模拟 npm 版本查询、安装状态及全局根目录 */
 function npmPackage({ name, npmRoot, version = null, view, install }) {
   const state = { version };
   return {
@@ -37,6 +40,7 @@ function npmPackage({ name, npmRoot, version = null, view, install }) {
     },
   };
 }
+/** 按入口类型核对外部版本命令及参数 */
 function versionProbe({ binary, node = false, output }) {
   return async (executable, args) => {
     assert.equal(executable, node ? process.execPath : binary);
@@ -49,6 +53,68 @@ const OFFICIAL = 'https://registry.npmjs.org';
 const MIRROR = 'https://registry.npmmirror.com';
 const PACKAGE = '@cometix/ccline';
 
+for (const [problem, returnsCancelled] of [
+  ['cancelled', true],
+  ['cancelled', false],
+  ['inspection-timeout', false],
+  ['verification-timeout', false],
+])
+  test(`npm 查询在${returnsCancelled ? '底层返回' : '读取抛出'} ${problem} 后停止，保留原因`, async () => {
+    const queries = [];
+    const machine = {
+      async npm(args) {
+        if (args[0] === 'config') return npmConfig(args);
+        queries.push(registryOf(args));
+        if (queries.length > 1) return ok('"2.0.1"');
+        if (returnsCancelled) return { code: null, stdout: '', failed: true, reason: 'cancelled' };
+        throw new Error(problem);
+      },
+    };
+    await assert.rejects(
+      resolveNpmView(machine, PACKAGE, 'version', value => (typeof value === 'string' ? value : null)),
+      { message: problem },
+    );
+    assert.deepEqual(queries, [OFFICIAL]);
+  });
+
+test('npm 安装记录读取区分已取消和普通失败', async () => {
+  const context = result => ({ machine: { npm: async () => result } });
+  await assert.rejects(npmVersion(context({ code: null, stdout: '', failed: true, reason: 'cancelled' }), PACKAGE), {
+    message: 'cancelled',
+  });
+  await assert.rejects(npmVersion(context({ code: null, stdout: '', failed: true }), PACKAGE), {
+    message: 'npm-inspection-failed',
+  });
+});
+
+test('读取 npm 配置被取消时不进入版本查询', async () => {
+  const calls = [];
+  const machine = {
+    async npm(args) {
+      calls.push(args[0]);
+      return { code: null, stdout: '', failed: true, reason: 'cancelled' };
+    },
+  };
+  await assert.rejects(
+    resolveNpmView(machine, PACKAGE, 'version', () => null),
+    { message: 'cancelled' },
+  );
+  assert.deepEqual(calls, ['config']);
+});
+
+test('配置源和镜像为同一地址时只查询一次', async () => {
+  const queries = [];
+  const machine = {
+    async npm(args) {
+      if (args[0] === 'config') return npmConfig(args, 'https://REGISTRY.npmmirror.com:443/');
+      queries.push(registryOf(args));
+      return fail();
+    },
+  };
+  assert.equal(await resolveNpmView(machine, PACKAGE, 'version', () => null), null);
+  assert.deepEqual(queries, ['https://REGISTRY.npmmirror.com:443']);
+});
+
 const viewResult = outcome =>
   outcome === 'ok'
     ? ok(JSON.stringify('2.0.1'))
@@ -58,6 +124,7 @@ const viewResult = outcome =>
         ? ok(JSON.stringify('not-a-version'))
         : fail();
 
+/** 为 CCometixLine 注入可独立变化的配置源、镜像和安装结果 */
 async function createNpmScenario(
   testContext,
   { configuredView = 'ok', mirrorView = 'ok', install = 'ok', installed = false, installedVersion = '2.0.1' } = {},

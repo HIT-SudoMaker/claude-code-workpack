@@ -1,18 +1,10 @@
 import { errorCode } from './machine.js';
 import { cancelled } from './model.js';
 import type { Change, Effect } from './model.js';
-import { step } from './work.js';
+import { step, verificationProblem } from './work.js';
 import type { Attempt, Check, Receipt, Work } from './work.js';
 
-/** 观察时的执行相位 */
-interface Phase {
-  /** 是否已派发写入 */
-  readonly dispatched: boolean;
-  /** 派发后的回执，区分明确失败和没有收到回执 */
-  readonly receipt: Receipt | undefined;
-}
-
-/** 效果词汇；done 或 kept 由 Module 按是否派发赋予 */
+/** 效果说明及可选详情，状态由转换根据派发事实赋予 */
 export interface EffectWord {
   readonly code: string;
   readonly detail?: string;
@@ -21,8 +13,8 @@ export interface EffectWord {
 /** 转换的共有声明：观察、冻结事实、写入与词汇 */
 interface TransitionBase<O> {
   readonly changes: readonly Change[];
-  /** 按执行相位读取当前事实，复核时可重复调用 */
-  readonly observe: (phase: Phase) => Promise<O>;
+  /** 读取当前事实；派发前无回执，派发后提供实际返回或未知回执 */
+  readonly observe: (receipt: Exclude<Receipt, { kind: 'not-sent' }> | undefined) => Promise<O>;
   /** 未写入即已满足；为 true 时不派发并以 kept 效果完成 */
   readonly satisfied?: (observation: O) => boolean;
   /** 冻结事实未变，可以派发 */
@@ -41,7 +33,7 @@ interface TransitionBase<O> {
 interface CapturedTransition<O, P> extends TransitionBase<O> {
   /** 捕获证明；write 抛错时仍执行，抛错则证明缺失 */
   readonly captureProof: () => Promise<P>;
-  /** 证明缺失时的默认问题码；回执失败与核验超时优先 */
+  /** 普通取证失败的回退码，超时和已有回执按核验诊断规则处理 */
   readonly captureFailed?: string;
   /** 派发后按事实与证明判定完成；回执是否干净只能否决，不能单独产生完成 */
   readonly done: (observation: O, proof: P, clean: boolean) => boolean;
@@ -63,12 +55,12 @@ interface DirectTransition<O> extends TransitionBase<O> {
  *
  * @param spec - 观察、判定与写入的声明
  * @returns 可执行的步骤；派发守卫、回执与漂移的分支、效果归属由 Module 独占
- * @remarks 未派发时依次判断已满足与冻结事实；已确认的转换不重新派发
- * 取消发生在派发前时不写入；派发后仍在禁止写入的作用域检查事实，按声明决定是否捕获证明
- * 捕获失败不会伪造证明，回执的问题码优先于诊断
+ * @remarks 派发前先判断是否已满足，再核对冻结事实和写入资格
+ * 取消会停止派发，已派发的步骤仍在只读作用域内取证和核验
+ * 捕获或观察超时时，明确失败回执和明确取消优先
  */
 export function transition<O>(spec: DirectTransition<O>): Work;
-/** 带派发后证明的转换，捕获失败时优先保留回执问题码 */
+/** 使用派发后捕获的独立证明核验转换 */
 export function transition<O, P>(spec: CapturedTransition<O, P>): Work;
 export function transition<O, P>(spec: DirectTransition<O> | CapturedTransition<O, P>): Work {
   if (spec.captureProof === undefined) {
@@ -119,35 +111,43 @@ function build<O, P>(
 ): Work {
   const doneEffect = effectOf('done', spec.effects.done);
   const keptEffect = effectOf('kept', spec.effects.kept);
-  let dispatched = false;
   // 证明可以是 undefined，成功取证与缺少证明按字段区分
   let captured: { readonly proof: P } | { readonly problem: string } =
     'proof' in evidence ? evidence : { problem: evidence.failure };
   const assess = async (attempt: Attempt): Promise<Check> => {
-    const phase: Phase = { dispatched, receipt: attempt.receipt };
-    if (attempt.dispatched && !dispatched)
-      return { state: 'blocked', problem: attempt.receipt?.failure ?? spec.codes.unconfirmed };
-    const observation = await spec.observe(phase);
-    if (!phase.dispatched) {
+    const receipt = attempt.receipt;
+    if (receipt?.kind === 'not-sent') return { state: 'blocked', problem: receipt.failure };
+    let observation: O;
+    try {
+      observation = await spec.observe(receipt);
+    } catch (error) {
+      if (!receipt || !('problem' in captured) || captured.problem !== 'verification-timeout') throw error;
+      return { state: 'blocked', problem: verificationProblem(receipt, captured.problem) };
+    }
+    if (receipt === undefined) {
       if (spec.satisfied?.(observation)) return complete(keptEffect);
       if (!spec.intact(observation)) return { state: 'blocked', problem: spec.codes.drift };
       if (attempt.confirmed) return { state: 'blocked', problem: spec.codes.reverted ?? spec.codes.drift };
       return { state: 'ready' };
     }
-    if ('problem' in captured) return { state: 'blocked', problem: attempt.receipt?.failure ?? captured.problem };
-    const clean = phase.receipt?.kind === 'returned' && phase.receipt.failure === null;
+    if ('problem' in captured) return { state: 'blocked', problem: verificationProblem(receipt, captured.problem) };
+    const clean = receipt.kind === 'returned' && receipt.failure === null;
     const judgement = { observation, proof: captured.proof, clean };
     if (done(judgement)) return complete(doneEffect);
     return {
       state: 'blocked',
       problem:
-        attempt.receipt?.failure ??
+        receipt.failure ??
         (diagnose ? diagnose(judgement) : spec.intact(observation) ? spec.codes.unconfirmed : spec.codes.drift),
     };
   };
   return step(spec.changes, assess, async (signal, verify) => {
-    if (spec.preflight) await spec.preflight();
-    cancelled(signal);
+    try {
+      if (spec.preflight) await spec.preflight();
+      cancelled(signal);
+    } catch (error) {
+      return { receipt: { kind: 'not-sent', failure: errorCode(error) } };
+    }
     let receipt: Receipt;
     try {
       receipt = (await spec.write()) ?? { kind: 'returned', failure: null };
@@ -155,7 +155,6 @@ function build<O, P>(
       receipt = { kind: 'unknown', failure: errorCode(error) };
     }
     if (receipt.kind === 'not-sent') return { receipt };
-    dispatched = true;
     if ('capture' in evidence) {
       try {
         captured = { proof: await verify(evidence.capture) };

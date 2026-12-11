@@ -60,8 +60,9 @@ export async function verifyNpmScope(ctx: Context, scope: FrozenNpmScope) {
  * @param name - 要精确匹配的包名
  * @param root - 已冻结的全局包目录；省略时检查当前默认范围，允许 npm 尚未安装
  * @returns 已校验的版本；包未登记、确认全局目录缺失或默认检查中 npm 缺失时返回 null
- * @throws Error - 指定范围时 npm 缺失、命令失败、安装记录异常或版本字段无效时拒绝 Promise
- * @remarks 退出码 1 仍需检查返回记录，不单凭非零退出码判定失败；版本记录不证明入口存在
+ * @throws Error - 指定范围时 npm 缺失、查询取消、命令失败、安装记录异常或版本字段无效时拒绝 Promise
+ * @remarks 退出码 1 也可能表示未安装，仍需检查错误字段与依赖记录
+ * 版本记录与入口存在性分别核验
  * 读取时限取自当前读取作用域
  */
 export async function npmVersion(ctx: Context, name: string, root?: string): Promise<string | null> {
@@ -70,6 +71,7 @@ export async function npmVersion(ctx: Context, name: string, root?: string): Pro
     if (root !== undefined) throw new Error('npm-not-found');
     return null;
   }
+  if (result.reason === 'cancelled') throw new Error('cancelled');
   if (result.failed) throw new Error('npm-inspection-failed');
   let npmResult: unknown;
   try {
@@ -84,7 +86,6 @@ export async function npmVersion(ctx: Context, name: string, root?: string): Pro
     (await ctx.machine.treeStamp(await npmGlobalRoot(ctx, root))) === null
   )
     return null;
-  // npm ls 的退出码 1 也可能表示未安装，仍须继续检查错误字段与依赖记录
   if (result.code !== 0 && result.code !== 1) throw new Error('npm-inspection-failed');
   if (
     !isObject(npmResult) ||
@@ -125,10 +126,12 @@ export async function npmGlobalRoot(ctx: Context, expected?: string) {
   if (!path.isAbsolute(root) || /[\r\n]/.test(root)) throw new Error('invalid-npm-root');
   return root;
 }
+/** 按规范路径核对当前 npm 根是否仍在冻结范围内 */
 async function matchesNpmScope(ctx: Context, scope: FrozenNpmScope, root: string) {
   return samePath(ctx, (await ctx.machine.realpath(root)) ?? root, scope.canonical);
 }
 
+/** 从 npm 平台目录结构推导相应的全局前缀参数 */
 function npmScopeArgs(ctx: Context, root?: string) {
   if (root === undefined) return [];
   const prefix = ctx.platform === 'win32' ? path.dirname(root) : path.dirname(path.dirname(root));

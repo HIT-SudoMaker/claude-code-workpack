@@ -1,8 +1,6 @@
 # CCW
 
-**先预览，再执行；集中管理 Claude Code 及其常用接入。**
-
-CCW 在安装、更新、解除接入或清理数据前展示确切变更，确认后执行，并根据实际目标核验完成状态。
+CCW 集中管理 Claude Code 及其常用接入。安装、更新、移除或清理前先展示变更，确认后执行，再根据实际目标核验结果。
 
 ## 安装与启动
 
@@ -13,7 +11,7 @@ npm install -g @hit-sudomaker/ccw
 ccw
 ```
 
-上面的命令安装 npm 已发布版本。运行 `ccw --version` 可以查看当前版本；使用源码见[开发与文档](#开发与文档)。
+运行 `ccw --version` 查看当前版本。使用源码时请参阅[开发与验证](docs/development.md#使用当前源码)。
 
 ## 工作方式
 
@@ -22,7 +20,7 @@ ccw
                                Ctrl+C 只停止后续写入，不回滚已发生效果
 ```
 
-检查和计划准备不会写入受管目标。命令退出码不能单独证明完成；目标在预览后发生变化时，CCW 会停止对应步骤，不自动重发或换源重装。
+检查和计划准备只读取受管目标。CCW 根据目标状态核验结果。目标在预览后发生变化时，对应步骤会停止，已经发生的变更会保留。
 
 ## 使用菜单
 
@@ -34,20 +32,20 @@ ccw
 | 清理数据 | 按类别清理 Claude 数据                 |
 | 退出程序 | 关闭 CCW                               |
 
-在“安装配置”中勾选已安装的项目，即可更新。已有的有效模型连接、语言和输出风格会直接复用；需要修改时，可以在列表中进入对应的设置项。检查状态是只读操作，会显示默认模型、Fable、Opus、Sonnet 和 Haiku，未设置的字段标为“未配置”。
+在“安装配置”中勾选需要更新的程序或扩展，再查看实际变更。已有的有效模型连接、语言和输出风格会直接复用，需要修改时可进入对应设置项。“检查状态”会显示默认模型、Fable、Opus、Sonnet 和 Haiku，未设置的字段标为“未配置”。
 
 方向键移动，空格勾选，`A` 全选或取消全选，`Enter` 确认，`Esc` 返回。长页面可用 `PgUp` 和 `PgDn` 翻页。
 
 ## 管理内容
 
-- **Claude Code**：通过 npm 安装当次 `stable` 版本，并配置模型连接、语言和输出风格。
-- **Plugins**：管理 Code Simplifier、Frontend Design、GitHub、Context7、MCP Server Dev、Skill Creator 和 Serena。
-- **Skills**：Windows 先核验临时候选，再更新实际目录。Matt Pocock 套件只安装上游的 `Mattpocock Skills` 主组。另可安装 HIT-SudoMaker/SSRE2 和随包提供的 AMIRC Research Skill。
-- **额外工具**：管理 OfficeCLI 及其配套 Skill，以及 CCometixLine 和主状态栏。
+- **Claude Code**通过 npm 安装当次 `stable` 版本，即使已装版本更高。可配置模型连接、语言和输出风格。
+- **Plugins**包括 Code Simplifier、Frontend Design、GitHub、Context7、MCP Server Dev、Skill Creator 和 Serena。
+- **Skills**包括 Matt Pocock 主组、HIT-SudoMaker/SSRE2 和随包的 AMIRC Research Skill。
+- **额外工具**包括 OfficeCLI 与配套 Skill，以及 CCometixLine 与主状态栏。
 
-GitHub、Context7 和 Serena 使用 Claude 的插件安装流程，CCW 不要求填写插件访问令牌。Context7 和 Serena 的 MCP 配置由插件提供；Serena 通过插件声明的 `uvx` 启动。插件显示已安装只表示插件就绪，服务是否连接仍需在 Claude 中检查。
+GitHub、Context7 和 Serena 通过 Claude 插件接入。服务连接与登录请在 Claude 中检查。上游来源、安装方式和配置位置见[接入说明](docs/integrations.md)。
 
-安装或更新 Claude Code 时，CCW 始终选择当次 `stable` 版本，即使已安装版本更高也不例外。CCW 会将自动更新通道设为 `stable`，并在缺少对应设置时补入 `bypassPermissions` 和 `skipDangerousModePermissionPrompt`。已有的明确权限选择会保留；API 密钥确认及其他首次使用提示仍由 Claude 处理。
+安装或更新 Claude Code 后，CCW 将自动更新通道设为 `stable`，保留已有权限设置。缺失时会补入 `bypassPermissions` 和 `skipDangerousModePermissionPrompt`，分别绕过权限检查和跳过危险模式确认。API 密钥确认及其他首次使用提示由 Claude 处理。
 
 ## 移除与数据清理
 
@@ -76,13 +74,6 @@ ccw --version           # 查看 CCW 版本
 ccw --help              # 查看帮助
 ```
 
-## 信任边界
-
-- 被取消或失败的操作不会自动回滚已经发生的效果，结果会保留已核验的完成部分
-- 插件显示已安装只表示文件与启用声明就绪，不证明对应服务已经连接
-- Skills 更新会核对来源和本地内容；来源冲突或本地修改会阻止自动替换
-- Windows 终端交互经过 ConPTY 原生测试；macOS 和 Linux 目前主要通过平台模拟覆盖
-
 ## 开发与文档
 
 在仓库根目录执行完整检查：
@@ -92,7 +83,7 @@ npm ci
 npm run check
 ```
 
-从[文档索引](docs/README.md)按任务进入详细资料。本地运行、打包和发布候选检查见[开发与验证](docs/development.md)；接入来源见[接入说明](docs/integrations.md)；产品行为见[产品与执行合同](docs/specs/operation-state-machine.md)；源码写法见 [CSU 编码规范](docs/standards/typescript-csu.md)。
+本地运行、打包与平台测试范围见[开发与验证](docs/development.md)。其他维护资料按任务收录于[文档索引](docs/README.md)。
 
 交互设计参考了 [ZCF](https://github.com/UfoMiao/zcf)。本项目集成的工具与扩展归各自作者所有。
 

@@ -42,8 +42,8 @@ for (const [name, command, expected] of [
 
 test('识别 npm 启动的 Claude 进程', { timeout: 20_000 }, async testContext => {
   const machine = createMachine();
-  if ((await claudeRunning(machine)) !== false) {
-    testContext.skip('主机已有 Claude 或进程状态未知，不能隔离此探测');
+  if ((await machine.processes()) === null) {
+    testContext.skip('宿主无法枚举进程');
     return;
   }
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ccw-process-'));
@@ -52,13 +52,29 @@ test('识别 npm 启动的 Claude 进程', { timeout: 20_000 }, async testContex
   await fs.writeFile(file, 'setInterval(() => {}, 1000); process.stdout.write("ready");');
   const child = spawn(process.execPath, [file], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
   testContext.after(async () => {
-    const exited = once(child, 'exit');
-    child.kill();
-    await exited;
-    await fs.rm(root, { recursive: true, force: true });
+    try {
+      if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+        const exited = once(child, 'exit');
+        child.kill();
+        await exited;
+      }
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
-  await once(child.stdout, 'data');
-  assert.equal(await claudeRunning(machine), true);
+  await Promise.race([
+    once(child.stdout, 'data'),
+    once(child, 'exit').then(() => {
+      throw new Error('测试进程在就绪前退出');
+    }),
+  ]);
+  const marker = path.basename(root);
+  const scoped = {
+    async processes(options) {
+      return (await machine.processes(options))?.filter(entry => entry.command.includes(marker)) ?? null;
+    },
+  };
+  assert.equal(await claudeRunning(scoped), true);
 });
 
 // 查询信号与预算

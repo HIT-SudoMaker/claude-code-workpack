@@ -148,6 +148,7 @@ const machine = {
 };
 const ccw = createCcw({ machine, home, claudeRoot, cclineRoot, platform: process.platform });
 
+/** 从打包后的入口验证设置写入和随包技能部署 */
 async function settings() {
   const batch = await ccw.plan({
     task: 'install',

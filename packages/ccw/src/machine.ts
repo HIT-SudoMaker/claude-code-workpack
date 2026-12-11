@@ -260,7 +260,7 @@ export interface Machine {
    *
    * @param repository - HTTPS GitHub 仓库地址
    * @param revision - 40 位小写十六进制提交号
-   * @param subdirectory - 仓库相对目录，禁用反斜杠及 .、..、.git 路径段；单独 . 表示仓库根
+   * @param subdirectory - 仓库相对目录，禁用反斜杠以及 `.`、`..`、`.git` 路径段，单独的 `.` 表示仓库根
    * @param options - 可覆盖默认 120 秒总时限并提供取消信号
    * @returns 总计不超过 256 MiB 的非空普通文件集合
    * @throws Error - 来源无效、命令失败、含链接、为空、超限、超时、取消或文件操作失败时 Promise 拒绝
@@ -329,13 +329,15 @@ export type ReadMachine = Pick<
   | 'processes'
 >;
 
-/** 在共享预算内执行多笔读取的能力；由读取包装提供，底层适配器没有 */
+/** 由读取包装为一组查询提供共享预算 */
 export interface SharedReads {
   /**
-   * 在一个命令预算内执行多笔读取
+   * 为回调中的受管读取设定共同期限
    *
-   * @param read - 共用预算的读取；子作用域继承取消、进度与超时码，期限取当前剩余时间与一次命令时限的较小者
-   * @returns 读取结果；预算耗尽时以作用域的超时码拒绝
+   * @param read - 在子作用域内运行的回调，继承父作用域的取消、进度和超时码
+   * @returns 回调返回的 Promise
+   * @remarks 子作用域期限取父级剩余时间与一次命令时限的较小者
+   * 子作用域内的受管读取在取消或超时时拒绝，其他回调逻辑自行处理取消与期限
    */
   share<T>(read: () => Promise<T>): Promise<T>;
 }
@@ -696,6 +698,7 @@ export function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** 读取限额内的常规 UTF-8 文件，缺失时返回 null */
 async function read(file: string): Promise<string | null> {
   const stat = await fileStat(file);
   if (stat === null) return null;
@@ -713,6 +716,7 @@ async function unlessCancelled<T>(signal: AbortSignal | undefined, read: () => P
   }
 }
 
+/** 流式计算常规文件的 SHA-256，缺失时返回 null */
 async function fingerprint(file: string, signal?: AbortSignal): Promise<string | null> {
   return unlessCancelled(signal, async () => {
     const stat = await fileStat(file);
@@ -723,6 +727,7 @@ async function fingerprint(file: string, signal?: AbortSignal): Promise<string |
   });
 }
 
+/** 暂存编辑结果，替换前再次核对 JSON 原文 */
 async function editJson(file: string, edit: (value: Record<string, unknown>) => void) {
   await prepareParent(file);
   const temporary = `${file}.${randomUUID()}.tmp`;
@@ -740,6 +745,7 @@ async function editJson(file: string, edit: (value: Record<string, unknown>) => 
   }
 }
 
+/** 按名称排序列出直接子项，以链接本身为准 */
 async function entries(directory: string): Promise<readonly FileEntry[]> {
   try {
     if ((await fs.lstat(directory)).isSymbolicLink()) throw new Error('linked-parent');
@@ -771,6 +777,7 @@ async function volumeId(directory: string): Promise<bigint> {
   }
 }
 
+/** 生成树摘要，记录子项名称与内容，链接使用其目标文本 */
 async function treeStamp(file: string, signal?: AbortSignal): Promise<string | null> {
   return unlessCancelled(signal, async () => {
     try {
@@ -789,12 +796,14 @@ async function treeStamp(file: string, signal?: AbortSignal): Promise<string | n
   });
 }
 
+/** 确认父路径安全且摘要匹配后删除常规文件 */
 async function removeFile(file: string, expectedFingerprint: string) {
   await checkParentLinks(file);
   if ((await fingerprint(file)) !== expectedFingerprint) throw new Error('target-changed');
   await fs.unlink(file);
 }
 
+/** 删除空目录，允许目标已消失并将新增内容视为漂移 */
 async function removeEmptyDirectory(directory: string) {
   if (path.resolve(directory) === path.parse(path.resolve(directory)).root) throw new Error('invalid-target');
   await checkParentLinks(directory);
@@ -810,6 +819,7 @@ async function removeEmptyDirectory(directory: string) {
   }
 }
 
+/** 核对入口摘要后删除或移至保留位置，最后确认原入口消失 */
 async function removeTree(file: string, expected: string, preserveAt?: string) {
   if (path.resolve(file) === path.parse(path.resolve(file)).root) throw new Error('invalid-target');
   await prepareParent(file);
@@ -823,6 +833,7 @@ async function removeTree(file: string, expected: string, preserveAt?: string) {
   if ((await treeStamp(file)) !== null) throw new Error('target-remains');
 }
 
+/** 在同目录暂存并同步新文件，替换前核对预期摘要 */
 async function replaceFile(file: string, data: Uint8Array, expected: string | null, shouldMarkExecutable = false) {
   await prepareParent(file);
   const stat = await fileStat(file);
@@ -985,6 +996,7 @@ async function querySkills(
   });
 }
 
+/** 通过 HTTPS 按读取期限和字节上限下载内容 */
 async function download(
   url: string,
   maximumBytes: number,
@@ -1025,10 +1037,10 @@ async function download(
   return Buffer.concat(chunks, sizeBytes);
 }
 
+/** 按 Node 在 Windows 上的优先级合并大小写不同的环境键 */
 function normalizeEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   if (process.platform !== 'win32') return { ...environment };
   const normalized: NodeJS.ProcessEnv = {};
-  // 与 Node 的重复键优先级一致；调用选项在归一后覆盖已有环境
   for (const key of Object.keys(environment).sort()) {
     const name = key.toUpperCase();
     if (!Object.hasOwn(normalized, name)) normalized[name] = environment[key];
@@ -1036,6 +1048,7 @@ function normalizeEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv
   return normalized;
 }
 
+/** 定位可由 Node 直接执行的 npm CLI 入口 */
 async function npmPath(environment: NodeJS.ProcessEnv) {
   const candidates = [
     environment[process.platform === 'win32' ? 'NPM_EXECPATH' : 'npm_execpath'],
@@ -1214,6 +1227,7 @@ function pathIncludes(value: string, directory: string) {
     );
 }
 
+/** 校验来源文件路径，避免越过指定根目录或进入 Git 元数据 */
 function relativeFile(root: string, relative: string) {
   const result = path.resolve(root, relative);
   if (
@@ -1226,6 +1240,7 @@ function relativeFile(root: string, relative: string) {
   return result;
 }
 
+/** 检查父路径中的链接后创建缺失的父目录 */
 async function prepareParent(file: string) {
   await checkParentLinks(file);
   await fs.mkdir(path.dirname(file), { recursive: true });
@@ -1244,6 +1259,7 @@ async function checkParentLinks(file: string) {
   }
 }
 
+/** 获取常规文件的 stat，缺失时返回 null，其他错误继续传播 */
 async function fileStat(file: string) {
   try {
     const stat = await fs.lstat(file);

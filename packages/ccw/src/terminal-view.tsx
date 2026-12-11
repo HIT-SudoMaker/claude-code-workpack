@@ -193,7 +193,7 @@ export function createTerminal(interrupt: () => void = () => {}): Terminal & { c
       } finally {
         isSuspended = false;
         await ownership.resume();
-        // 交互命令仅限执行屏活动期发起；恢复重放最近执行视图
+        // 恢复终端时重放最近的执行视图
         if (progressView !== undefined) display(<RunScreen view={progressView} interrupt={interrupt} />);
         // 快速任务可能在 readable 监听恢复前结束；重新启动读取但不消费输入
         process.stdin.read(0);
@@ -217,6 +217,7 @@ export function createTerminal(interrupt: () => void = () => {}): Terminal & { c
   };
 }
 
+/** 向终端宿主交付 Ink 的暂停能力，供执行命令时交接控制权 */
 function Host({
   children,
   ready,
@@ -231,6 +232,7 @@ function Host({
   return children;
 }
 
+/** 处理菜单与多选页面的输入和分页 */
 function Menu({
   title,
   choices,
@@ -372,6 +374,7 @@ function Menu({
   );
 }
 
+/** 管理表单草稿、字段编辑及提交验证 */
 function InlineForm({
   title,
   fields,
@@ -505,6 +508,7 @@ function InlineForm({
   );
 }
 
+/** 展示等待阶段的消息，并响应当前任务的取消 */
 function Waiting({
   title,
   message,
@@ -529,6 +533,7 @@ function Waiting({
   );
 }
 
+/** 展示执行快照，由 Ctrl+C 请求停止后续操作 */
 function RunScreen({ view, interrupt }: Readonly<{ view: RunView; interrupt: () => void }>) {
   const [page, setPage] = useState(0);
   useInput((input, key) => {
@@ -558,6 +563,7 @@ function RunScreen({ view, interrupt }: Readonly<{ view: RunView; interrupt: () 
   );
 }
 
+/** 根据可用行列决定环境信息、署名和标志是否能显示 */
 function homeLayout(width: number, height: number) {
   const showEnvironment = height >= LAYOUT.homeExpandedRows;
   const showCredit = height >= LAYOUT.homeCreditRows;
@@ -574,6 +580,7 @@ function homeLayout(width: number, height: number) {
   };
 }
 
+/** 按当前终端空间显示首页标题与环境信息 */
 function HomeHeader({ width, height }: Readonly<{ width: number; height: number }>) {
   const platform = process.platform === 'win32' ? 'Windows' : process.platform === 'darwin' ? 'macOS' : 'Linux';
   const { showLogo, showCredit, showEnvironment } = homeLayout(width, height);
@@ -622,6 +629,7 @@ function HomeHeader({ width, height }: Readonly<{ width: number; height: number 
   );
 }
 
+/** 为标题、页脚和滚动内容分配终端空间 */
 function Frame({
   title,
   footer,
@@ -689,13 +697,15 @@ function Frame({
   );
 }
 
+/** 交接输入前通知 Node 暂停底层读取 */
 async function pauseReading() {
-  // Ink 使用 readable 模式，pause() 可能不发事件；通知 Node 停止底层读取后再交接
+  // Ink 使用 readable 模式，pause() 可能不发出暂停事件
   process.stdin.pause();
   process.stdin.emit('pause');
   await new Promise<void>(resolve => process.nextTick(resolve));
 }
 
+/** 保留 Error 实例，其他抛出值仅使用已知的问题码 */
 function asError(error: unknown, fallback: string) {
   return error instanceof Error ? error : new Error(fallback);
 }

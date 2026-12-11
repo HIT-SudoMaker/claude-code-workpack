@@ -1,7 +1,8 @@
 import { errorCode, READ_COMMAND_TIMEOUT_MS, succeeded } from './machine.js';
 import type { ReadMachine } from './machine.js';
+import { isReadStop, success } from './model.js';
 
-/** npm 公开来源输入；null 在查询时表示读取当前配置，在卸载计划中表示无需来源 */
+/** 安装计划使用已确认的公开注册表，卸载计划以 null 表示无需来源 */
 export type NpmRegistry = string | null;
 
 /** 已解析的 npm 元数据及取得该值时使用的来源 */
@@ -19,9 +20,8 @@ export const NPM_OFFICIAL = 'https://registry.npmjs.org';
 const NPM_AUDIT_FREE = ['--no-audit', '--no-fund'] as const;
 /** Claude 与 CCometixLine 所需的安装期脚本开关，集中维护该固定策略 */
 export const NPM_ENABLE_SCRIPTS = ['--ignore-scripts=false'] as const;
-/** npm 在 CCW 终止查询进程前自行放弃网络请求的余量 */
+/** 默认读取预算内为 npm 自行结束网络请求预留的时间 */
 const NPM_EXIT_MARGIN_MS = 1_000;
-// 查询时限须短于 CCW 的观察时限，让 npm 自行超时退出，而不是被终止
 const QUERY_FETCH_TIMEOUT_MS = READ_COMMAND_TIMEOUT_MS - NPM_EXIT_MARGIN_MS;
 const INSTALL_FETCH_TIMEOUT_MS = 30_000;
 const QUERY_FLAGS = ['--fetch-retries=0', `--fetch-timeout=${QUERY_FETCH_TIMEOUT_MS}`] as const;
@@ -60,8 +60,8 @@ export const isExactVersion = (value: unknown): value is string => isVersion(val
  * @param field - npm view 查询字段
  * @param parse - 校验解析后的 JSON，无效值返回 null
  * @returns 首个有效值及来源；npm 不可用或全部查询无效时为 null
- * @throws Error - 来源配置或地址无法确认、配置查询拒绝或 npm 身份变化时拒绝
- * @remarks 单次查询失败或内容无效时尝试镜像；返回来源供安装绑定，不修改 npm 配置
+ * @throws Error - 来源配置或地址无法确认、配置查询拒绝、npm 身份变化、取消或作用域到期时拒绝
+ * @remarks 单次查询失败或内容无效时尝试不同地址的镜像；返回来源供安装绑定，不修改 npm 配置
  * 单个查询的时限取自当前读取作用域
  */
 export async function resolveNpmView<T>(
@@ -70,17 +70,21 @@ export async function resolveNpmView<T>(
   field: string,
   parse: (value: unknown) => T | null,
 ): Promise<NpmResolution<T> | null> {
-  for (const candidate of [null, NPM_MIRROR]) {
-    const registry = candidate === null ? await configuredRegistry(machine, packageSpec) : publicRegistry(candidate);
-    if (registry === null) return null;
+  const configured = await configuredRegistry(machine, packageSpec);
+  if (configured === null) return null;
+  const registries = new URL(configured).href === new URL(NPM_MIRROR).href ? [configured] : [configured, NPM_MIRROR];
+  for (const registry of registries) {
     const args = ['view', packageSpec, field, '--json', ...QUERY_FLAGS, ...registryFlags(registry, packageSpec)];
     try {
       const result = await machine.npm(args);
+      if (result.reason === 'cancelled') throw new Error('cancelled');
       if (!succeeded(result)) continue;
-      const value = parse(JSON.parse(result.stdout) as unknown);
+      const metadata: unknown = JSON.parse(result.stdout);
+      const value = parse(metadata);
       if (value !== null) return { value, registry };
     } catch (error) {
-      if (errorCode(error) === 'npm-changed') throw error;
+      const problem = errorCode(error);
+      if (problem === 'npm-changed' || isReadStop(problem)) throw error;
     }
   }
   return null;
@@ -127,8 +131,9 @@ export function npmUninstallArgs(args: readonly string[]): readonly string[] {
  * @param left - 左侧版本
  * @param right - 右侧版本
  * @returns 正值表示左侧更新，负值表示右侧更新，零表示先后相同
- * @throws Error - 任一侧不是三段数字版本时抛出 invalid-npm-result
- * @remarks 预发布版本早于同号正式版本；数字标识按数值比较且早于字母标识；构建后缀不参与比较
+ * @throws Error - 任一版本不符合 SemVer 时抛出 invalid-npm-result
+ * @remarks 预发布版本早于同核心的正式版本
+ * 数字标识按数值比较且早于非数字标识，构建元数据不参与比较
  */
 export function compareVersions(left: string, right: string): number {
   const leftVersion = parseVersion(left);
@@ -181,26 +186,27 @@ function comparePrerelease(left: ParsedVersion['prerelease'], right: ParsedVersi
 }
 
 // 按 npm view 的项目及用户配置解析作用域来源，再将同一来源绑定到全局安装
+/** 优先读取包作用域的注册表，未配置时使用全局注册表 */
 async function configuredRegistry(machine: Pick<ReadMachine, 'npm'>, packageSpec: string): Promise<string | null> {
   const scope = packageScope(packageSpec);
   for (const key of [...(scope ? [`${scope}:registry`] : []), 'registry']) {
     const result = await machine.npm(['config', 'get', key]);
     if (result.reason === 'npm-not-found') return null;
-    if (!succeeded(result)) throw new Error('source-registry-unconfirmed');
-    const value = result.stdout.trim();
+    const value = success(result, 'source-registry-unconfirmed').trim();
     if (key !== 'registry' && (value === 'undefined' || value === 'null' || value === '')) continue;
     return publicRegistry(value);
   }
   throw new Error('source-registry-unconfirmed');
 }
 
+/** 同时覆盖全局与包作用域配置，使操作沿用计划固定的来源 */
 function registryFlags(registry: string, packageSpec: string) {
   const scope = packageScope(packageSpec);
   if (scope === undefined) return [`--registry=${registry}`];
   return [`--registry=${registry}`, `--${scope}:registry=${registry}`];
 }
 
-// 冻结的来源地址不含凭据、查询参数及片段，认证仍由 npm 处理
+/** 规范化可公开的来源地址，拒绝凭据、查询参数和片段 */
 function publicRegistry(value: string): string {
   try {
     const url = new URL(value);
@@ -220,6 +226,7 @@ function publicRegistry(value: string): string {
   }
 }
 
+/** 从带版本或标签的 npm 包标识提取作用域 */
 function packageScope(packageSpec: string) {
   return /^(@[a-z0-9._-]+)\/[a-z0-9._-]+(?:@[^\s]+)?$/i.exec(packageSpec)?.[1];
 }

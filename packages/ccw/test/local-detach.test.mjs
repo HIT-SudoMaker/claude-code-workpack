@@ -7,6 +7,7 @@ import { runTerminal } from '../dist/terminal.js';
 import { HOME_TITLE } from '../dist/render.js';
 import { createCommandsDomain } from '../dist/local-entries.js';
 
+/** 在独立配置根中准备移除计划和本平台的链接入口 */
 async function createDetachScenario(testContext) {
   const workspace = await createTestEnvironment(testContext, { layout: 'root' });
   const ccw = workspace.ccw(workspace.machine({ npm: async () => ok('{}') }));

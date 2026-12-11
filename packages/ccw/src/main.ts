@@ -15,6 +15,7 @@ const CLI_MODES = ['--help', '--version', '--inspect'] as const;
 
 type Mode = (typeof CLI_MODES)[number] | undefined;
 
+/** 直接处理帮助和版本，检查与交互在单实例租约内运行 */
 async function main() {
   const { mode: argument, hasDetails } = parseArguments(process.argv.slice(2));
   if (argument === '--version') {
@@ -76,6 +77,7 @@ async function main() {
   }
 }
 
+/** 只接受一个命令模式和一次 --details，遇到重复或未知参数时拒绝 */
 function parseArguments(args: readonly string[]): { mode: Mode; hasDetails: boolean } {
   let mode: Mode;
   let hasDetails = false;

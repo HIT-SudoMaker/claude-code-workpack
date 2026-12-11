@@ -177,13 +177,13 @@ export async function prepareDataCleanup(ctx: Context, selection: Selection): Pr
         ...(inventory.links.length ? [{ code: 'data-links-kept', detail: String(inventory.links.length) }] : []),
       ],
       async attempt => {
-        if (!attempt.dispatched) {
+        if (attempt.phase === 'pending') {
           await checkCleanupTargets();
           return { state: 'ready' };
         }
         const remainingInventory = await collectCleanupInventory(ctx, category);
         if (remainingInventory.files.length || remainingInventory.directories.length)
-          return { state: 'blocked', problem: attempt.receipt?.failure ?? 'cleanup-incomplete' };
+          return { state: 'blocked', problem: attempt.receipt.failure ?? 'cleanup-incomplete' };
         return { state: 'complete' };
       },
       async () => {

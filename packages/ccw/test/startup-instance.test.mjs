@@ -11,14 +11,15 @@ const main = fileURLToPath(new URL('../dist/main.js', import.meta.url));
 const STARTUP_TIMEOUT_MS = 5_000;
 const SCENARIO_TIMEOUT_MS = 15_000;
 
+/** 分配启动测试专用目录并在测试结束后回收 */
 function temporaryRoot(testContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ccw-startup-'));
   testContext.after(() => fs.rmSync(root, { recursive: true, force: true }));
   return root;
 }
 
+/** 隔离系统用户并以管道输入启动真实 CLI */
 function startCli(testContext, home, args = [], endpoint) {
-  // 隔离系统用户并通过管道提供终端输入，保留真实 CLI 与终端流程
   const script = `
     import os from 'node:os';
     import net from 'node:net';
@@ -91,6 +92,7 @@ function startCli(testContext, home, args = [], endpoint) {
           if (stdout.includes('退出程序')) finish();
         };
         const exited = () => finish(new Error(`CLI exited before ready: ${stdout}\n${stderr}`));
+        /** 结束就绪等待，并清除本次等待注册的计时器和监听器 */
         function finish(error) {
           clearTimeout(timer);
           child.stdout.off('data', check);

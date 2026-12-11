@@ -21,8 +21,8 @@ npm ci
 | `npm run format:check` | 检查 Prettier 格式，不修改文件 |
 | `npm test` | 重新构建并运行包内行为测试 |
 | `npm run check` | 依次执行类型、Lint、格式和全部包内测试 |
-| `npm run package:runtime` | 构建隔离的生产依赖运行目录，输出位置在 `.scratch` |
-| `npm run test:runtime` | 验证独立运行包的依赖、资源、许可和真实启动场景 |
+| `npm run package:runtime` | 重新编译并在 `.scratch` 组装独立运行目录 |
+| `npm run test:runtime` | 使用已编译的 `dist` 验证独立运行包的依赖、资源、许可和真实启动场景 |
 
 普通改动至少运行 `npm run check`。修改打包、资源、依赖、入口或平台行为时，再运行：
 
@@ -30,6 +30,8 @@ npm ci
 npm run package:runtime
 npm run test:runtime
 ```
+
+组装独立运行目录时，脚本从本地 npm 缓存离线安装生产依赖。首次验证前先在仓库根目录运行 `npm ci`。
 
 ## 使用当前源码
 
@@ -68,8 +70,8 @@ npm install --global --force (Join-Path .scratch $archive)
 
 准备新版本时按以下顺序核对：
 
-1. 根 `package.json` 与 `packages/ccw/package.json` 使用相同版本
-2. README、帮助和包内版本从同一包元数据读取或与之保持一致
+1. 根包、CCW 包和 `package-lock.json` 中的版本一致
+2. 核对运行产物的 `ccw --version` 和 `ccw --help`。版本应与产物的包清单一致
 3. `npm run check` 通过，且没有被忽略的失败或意外跳过
 4. `npm run package:runtime` 与 `npm run test:runtime` 通过
 5. 从干净提交运行 `npm pack --workspace @hit-sudomaker/ccw --pack-destination <产物目录>`，核对实际归档中只有预期的 `dist`、`assets`、README、LICENSE 和包清单，记录提交与 SHA-512 SRI

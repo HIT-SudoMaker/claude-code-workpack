@@ -283,6 +283,12 @@ export function success(result: CommandResult, code = 'command-failed') {
 export function cancelled(signal?: AbortSignal) {
   if (signal?.aborted) throw new Error('cancelled');
 }
+
+/** 判断读取是否因取消或作用域期限而停止 */
+export function isReadStop(code: string): boolean {
+  return code === 'cancelled' || code === 'inspection-timeout' || code === 'verification-timeout';
+}
+
 /** 深度比较当前值与冻结值；不相等时抛出 target-changed */
 export function unchanged(value: unknown, expected: unknown) {
   if (!isDeepStrictEqual(value, expected)) throw new Error('target-changed');

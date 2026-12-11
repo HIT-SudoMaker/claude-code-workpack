@@ -12,7 +12,7 @@ import {
 } from './skill-files.js';
 import { isGitRevision, isObject, errorCode, succeeded } from './machine.js';
 import { createHash } from 'node:crypto';
-import { userBinDirectory } from './model.js';
+import { isReadStop, userBinDirectory } from './model.js';
 import type { Context, Domain, Prepared, Selection, Item } from './model.js';
 import { isExactVersion, isVersion, compareVersions } from './npm-registry.js';
 import { samePath } from './program-channels.js';
@@ -106,6 +106,7 @@ export function createOfficecli(ctx: Context): Domain {
     },
   };
 }
+/** 验证受管原生程序的身份，冻结程序及已知更新残留 */
 async function prepareOfficeRemoval(ctx: Context, program?: OfficeProgram): Promise<Prepared> {
   if (program?.channel === 'manual') throw new Error('channel-not-supported');
   if (!program || program.channel !== 'native') throw new Error('program-not-installed');
@@ -123,6 +124,7 @@ async function prepareOfficeRemoval(ctx: Context, program?: OfficeProgram): Prom
   );
 }
 
+/** 固定原生程序的目标、发布版本和资产摘要供执行时核验 */
 async function prepareOfficeNative(
   ctx: Context,
   program?: OfficeProgram,
@@ -162,15 +164,16 @@ async function prepareOfficeNative(
     throw new Error('release-asset-unavailable');
   const fetchReleaseFile = async <T>(
     name: string,
-    read: (url: string, options?: { readonly timeoutMs: number }) => Promise<T>,
+    read: (url: string, options: { readonly timeoutMs: number }) => Promise<T>,
     timeoutMs: number,
   ): Promise<T> => {
+    const options = { timeoutMs };
     try {
-      return await read(`${baseUrl}${name}`, { timeoutMs });
+      return await read(`${baseUrl}${name}`, options);
     } catch (error) {
-      if (errorCode(error) === 'cancelled') throw error;
+      if (isReadStop(errorCode(error))) throw error;
       // 上游官方镜像只作为传输备选，标签、文件名与摘要仍由 GitHub 发布约束
-      return read(`${OFFICE_INTEGRATION.releaseMirror}/releases/download/${tag}/${name}`);
+      return read(`${OFFICE_INTEGRATION.releaseMirror}/releases/download/${tag}/${name}`, options);
     }
   };
   const checksums = await fetchReleaseFile(
@@ -234,6 +237,7 @@ async function prepareOfficeNative(
     targetVersion,
   };
 }
+/** 将对应程序版本的发布标签解析为 Skill 使用的 Git 提交 */
 async function officeRevision(ctx: Context, version: string): Promise<string> {
   if (!isExactVersion(version)) throw new Error('source-version-unavailable');
   const reference: unknown = JSON.parse(
@@ -257,6 +261,7 @@ async function officeRevision(ctx: Context, version: string): Promise<string> {
   throw new Error('source-version-unavailable');
 }
 
+/** 查找受管更新残留，遇到同名目录时拒绝自动处理 */
 async function officeUpdates(ctx: Context, binary: string) {
   const files = ['.update', '.update.partial', '.old'].map(suffix => binary + suffix);
   const entries = await ctx.machine.entries(path.dirname(binary));
@@ -268,6 +273,7 @@ async function officeUpdates(ctx: Context, binary: string) {
     }),
   );
 }
+/** 按平台、架构与 Linux libc 选择发布资产名称 */
 function officeAsset(ctx: Context) {
   const arch = ctx.arch ?? process.arch;
   if (arch !== 'x64' && arch !== 'arm64') throw new Error('unsupported-architecture');

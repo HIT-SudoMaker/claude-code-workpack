@@ -16,6 +16,7 @@ const BASE_ENV = {
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
 };
 
+/** 在独立配置根模拟配置写回、已存在的入口和继承变量 */
 async function createSettingsScenario(
   testContext,
   { before = {}, platform = 'win32', inheritedKeys = [], hasProgram = false } = {},
@@ -87,6 +88,19 @@ for (const { token, expected } of [
       assert.equal(JSON.stringify(view).includes(hidden), false);
     assert.equal(await scenario.contents(), before);
     assert.equal(scenario.state.writes, 0);
+  });
+
+for (const [env, hasCredential, auth] of [
+  [{ ANTHROPIC_BASE_URL: 'https://gateway.example.test' }, false, 'key'],
+  [{ ANTHROPIC_API_KEY: '' }, false, 'key'],
+  [{ ANTHROPIC_API_KEY: 'key', ANTHROPIC_AUTH_TOKEN: '  ' }, true, 'key'],
+  [{ ANTHROPIC_AUTH_TOKEN: 'token' }, true, 'token'],
+])
+  test('凭据状态独立于 API 配置：' + JSON.stringify(env), async testContext => {
+    const scenario = await createSettingsScenario(testContext, { before: { env } });
+    const item = (await scenario.ccw.inspect()).items.find(item => item.id === 'settings');
+    assert.equal(item.hasCredential, hasCredential);
+    assert.equal(item.values.auth, auth);
   });
 
 test('保存 API 配置：按平台和模型顺序写入', async testContext => {

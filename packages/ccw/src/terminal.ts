@@ -396,6 +396,7 @@ async function configure(item: Item, editor: SettingsEditor, terminal: Terminal,
     : null;
 }
 
+/** 合并同一对象的多份编辑草稿，后出现的字段覆盖先前值 */
 function mergeSelections(selections: Iterable<Pick>): Pick[] {
   const merged = new Map<string, Pick>();
   for (const selection of selections) {

@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { runTerminal } from '../dist/terminal.js';
 import { HOME_TITLE, reason } from '../dist/render.js';
 
+/** 记录终端输入如何产生请求与执行调用 */
 function createTerminalScenario({ cancel = false, inspectOnly = false } = {}) {
   const requests = [];
   let applied = 0,
@@ -424,6 +425,42 @@ test('移除入口说明数据范围，不使用卸载或括号文案', async ()
         assert.match(page.title, /保留会话记录和个人文件/);
         assert.doesNotMatch(page.title + page.submitLabel, /卸载|[（）()]/);
         return 'cancel';
+      },
+    },
+  );
+});
+
+test('没有有效凭据时，表单立即拒绝空 API Key', async () => {
+  let homes = 0,
+    selections = 0;
+  const item = {
+    id: 'settings',
+    title: '模型配置',
+    kind: 'settings',
+    canInstall: true,
+    hasCredential: false,
+    values: { baseUrl: 'https://gateway.example.test' },
+    facts: [{ code: 'api-configured' }],
+  };
+  await runTerminal(
+    {
+      inspect: async () => ({ items: [item], problems: [] }),
+      plan: async () => {
+        throw new Error('invalid draft reached planner');
+      },
+    },
+    {
+      wait: (_title, work) => work(new AbortController().signal),
+      choose: async title => (title === HOME_TITLE ? (homes++ === 0 ? 0 : 4) : 1),
+      select: async (_page, change) => {
+        if (selections++) return 'cancel';
+        change({ kind: 'toggle', index: 0 });
+        return 'submit';
+      },
+      form: async (_title, fields, validate) => {
+        const problem = validate(Object.fromEntries(fields.map(field => [field.key, field.value])));
+        assert.equal(problem.field, 'secret');
+        return null;
       },
     },
   );

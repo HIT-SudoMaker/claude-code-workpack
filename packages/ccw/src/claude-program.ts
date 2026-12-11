@@ -178,6 +178,7 @@ export async function claudeNpmBinary(ctx: Context, root: string) {
   if (!binary.startsWith(`${directory}${path.sep}`)) throw new Error('invalid-program-entry');
   return binary;
 }
+/** 判断文件是否位于指定目录内，Windows 比较时忽略大小写 */
 function containsPath(ctx: Context, directory: string, file: string) {
   const root = path.resolve(directory);
   const target = path.resolve(file);
@@ -186,11 +187,11 @@ function containsPath(ctx: Context, directory: string, file: string) {
     : target.startsWith(`${root}${path.sep}`);
 }
 
+/** 识别同一 npm 前缀下指向已知入口的 Windows 启动脚本，仅供展示归组 */
 async function npmLauncher(ctx: Context, candidate: ClaudeProgram, installed: ClaudeProgram | undefined) {
   if (ctx.platform !== 'win32' || candidate.channel !== 'manual' || installed?.channel !== 'npm') return false;
   if (!samePath(ctx, path.dirname(candidate.binary), path.dirname(installed.npmRoot))) return false;
   if (!['claude', 'claude.cmd', 'claude.ps1'].includes(path.basename(candidate.binary).toLowerCase())) return false;
-  // 只关联相同 npm 前缀内明确调用已知入口的脚本；此关联不参与执行资格判断
   try {
     const source = (await ctx.machine.read(candidate.binary))?.replaceAll('\\', '/');
     const target = path.relative(path.dirname(candidate.binary), installed.binary).replaceAll('\\', '/');
