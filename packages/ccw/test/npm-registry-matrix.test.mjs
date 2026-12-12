@@ -8,7 +8,7 @@ import { npmVersion } from '../dist/program-channels.js';
 const npmOf = (scenario, command) => scenario.calls.filter(call => call.kind === 'npm' && call.target === command);
 const registryOf = args => option(args, '--registry');
 const scopedRegistryOf = (args, scope) => option(args, '--' + scope + ':registry');
-/** 识别两种 npm 参数写法，比较来源时忽略末尾斜杠 */
+/** 解析 npm 参数并规范化来源地址 */
 function option(args, key) {
   const inline = args.find(arg => arg.startsWith(key + '='));
   const index = args.indexOf(key);
@@ -17,7 +17,7 @@ function option(args, key) {
     null
   );
 }
-/** 模拟 npm 版本查询、安装状态及全局根目录 */
+/** 模拟 npm 查询和全局安装状态 */
 function npmPackage({ name, npmRoot, version = null, view, install }) {
   const state = { version };
   return {
@@ -40,7 +40,7 @@ function npmPackage({ name, npmRoot, version = null, view, install }) {
     },
   };
 }
-/** 按入口类型核对外部版本命令及参数 */
+/** 核对外部版本命令和参数 */
 function versionProbe({ binary, node = false, output }) {
   return async (executable, args) => {
     assert.equal(executable, node ? process.execPath : binary);
@@ -124,7 +124,7 @@ const viewResult = outcome =>
         ? ok(JSON.stringify('not-a-version'))
         : fail();
 
-/** 为 CCometixLine 注入可独立变化的配置源、镜像和安装结果 */
+/** 模拟 CCometixLine 的来源和安装结果 */
 async function createNpmScenario(
   testContext,
   { configuredView = 'ok', mirrorView = 'ok', install = 'ok', installed = false, installedVersion = '2.0.1' } = {},
@@ -152,7 +152,7 @@ async function createNpmScenario(
   return { ...workspace, ccw: workspace.ccw(machine) };
 }
 
-// 安装、更新与卸载
+// 验证安装、更新和卸载
 test('安装 CCometixLine：复用镜像与查询期限', async testContext => {
   const scenario = await createNpmScenario(testContext, { configuredView: 'fail' });
   const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'ccline' }] });
@@ -279,7 +279,7 @@ test('npm 读取时限由所在作用域决定：派发前为观察时限，最�
   let dispatchAt = -1;
   let finalFrom = scenario.calls.length;
   const result = await scenario.ccw.apply(plan.id, undefined, event => {
-    // 一个条目可多次派发；派发前指首次派发之前
+    // 记录首次派发前的调用次数
     if (event.kind === 'started' && dispatchAt === -1) dispatchAt = scenario.calls.length;
     if (event.kind === 'checked') finalFrom = scenario.calls.length;
   });
@@ -298,7 +298,7 @@ test('npm 读取时限由所在作用域决定：派发前为观察时限，最�
     assert.ok(call.options.timeoutMs > 5_000 && call.options.timeoutMs <= 30_000, JSON.stringify(call));
 });
 
-// 版本先后：降级保护依赖全序比较
+// 验证版本顺序和降级保护
 for (const [left, right, sign] of [
   ['2.1.1-beta', '2.1.0', 1],
   ['2.1.1-beta', '2.1.1', -1],
@@ -338,7 +338,7 @@ test('已安装较早的预发布版本：可更新到同号正式版本', async
   assert.equal((await scenario.ccw.apply(plan.id)).state, 'done');
 });
 
-// 配置源与镜像的选择边界
+// 验证注册表与镜像选择
 for (const { title, options, views, problem = null, state = 'done', installs = [] } of [
   { title: '安装 CCometixLine：沿用有效配置源', views: [OFFICIAL], installs: [OFFICIAL] },
   {

@@ -8,38 +8,38 @@ import { pipeline } from 'node:stream/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 
-/** 子进程退出状态与捕获的标准输出；非零退出码也可能对应 failed 为 false */
+/** 命令退出状态与标准输出 */
 export interface CommandResult {
   readonly code: number | null;
   readonly stdout: string;
   readonly failed: boolean;
-  /** 未取得命令自身退出结果的原因：npm 不可用，或命令被取消信号终止 */
+  /** 命令中止原因 */
   readonly reason?: 'npm-not-found' | 'cancelled';
 }
-/** 目录直属条目的类型与字节大小 */
+/** 目录条目类型与字节数 */
 export interface FileEntry {
   readonly name: string;
   readonly kind: 'file' | 'directory' | 'link';
   readonly sizeBytes: bigint;
 }
-/** 进程名称与可读取的命令行；命令行不可读时为空串 */
+/** 进程名与命令行 */
 interface ProcessEntry {
   readonly name: string;
   readonly command: string;
 }
-/** 待部署文件的斜杠分隔相对路径与原始字节 */
+/** 文件相对路径与原始字节 */
 export interface TreeFile {
   readonly path: string;
   readonly data: Uint8Array;
 }
-/** 来源查询参数，selected 使用上游成员名并启用候选暂存 */
+/** 来源查询与暂存参数 */
 export interface SkillSourceRequest {
   readonly address: string;
   readonly revision?: string;
   readonly folder?: string;
   readonly selected?: readonly string[];
 }
-/** 来源成员与候选文件，payloads 以实际暂存目录名为键 */
+/** 来源成员与按目录索引的候选文件 */
 export interface SkillSourceSnapshot {
   readonly members: readonly {
     readonly name: string;
@@ -49,251 +49,85 @@ export interface SkillSourceSnapshot {
   }[];
   readonly payloads: ReadonlyMap<string, readonly TreeFile[]>;
 }
-/** 子进程选项；省略环境或工作目录时沿用实例配置 */
+/** 子进程选项 */
 export interface CommandOptions {
-  /** 按键覆盖实例环境；undefined 值不传入子进程 */
+  /** 覆盖子进程环境变量 */
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly cwd?: string;
   readonly isInteractive?: boolean;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
 }
-/** 读取操作可选的毫秒时限与取消信号 */
+/** 读取时限与取消信号 */
 type ReadOptions = Pick<CommandOptions, 'timeoutMs' | 'signal'>;
 
 interface RemoteRead {
   readonly signal: AbortSignal;
   readonly check: () => void;
 }
-/**
- * 提供本机文件、进程与远端来源访问
- *
- * @remarks 写入授权与只读命令限制由能力包装层施加；这些方法本身不提供统一取消门禁
- * 写入失败可能已产生目录、文件或进程效果，不自动回滚，调用者须独立核验
- */
+/** 访问文件、进程和远程来源 */
 export interface Machine {
-  /**
-   * 获取并复核本实例固定的 npm 入口、真实路径与内容摘要
-   *
-   * @returns 首次成功解析后固定的 npm 身份
-   * @throws Error - 无法找到 npm、入口或内容已改变以及文件读取失败时 Promise 拒绝
-   */
+  /** 固定并复核 npm 入口及指纹 */
   npmIdentity(): Promise<{ readonly entry: string; readonly binary: string; readonly stamp: string }>;
-  /**
-   * 检查继承的 PATH 或持久配置是否包含目录
-   *
-   * @param directory - 不含换行或空字符的非根绝对目录
-   * @param options - Windows 查询命令的可选毫秒时限与取消信号
-   * @returns 已确认包含时为 true；Windows 查询用户与系统 PATH，POSIX 配置仅识别本工具生成的完整行
-   * @throws Error - 目录无效、用户配置位置不明、读取失败或 Windows 查询无法确认时 Promise 拒绝
-   */
+  /** 检查用户 PATH 是否包含指定目录 */
   userPathContains(directory: string, options?: ReadOptions): Promise<boolean>;
-  /**
-   * 检查普通文件大小不超过 2 MiB 后读取 UTF-8 文本
-   *
-   * @returns 文件内容；路径不存在时为 null
-   * @throws Error - 文件为链接、不是普通文件、超过大小限制或读取失败时 Promise 拒绝
-   */
+  /** 读取不超过 2 MiB 的 UTF-8 文件 */
   read(file: string): Promise<string | null>;
-  /**
-   * 流式计算普通文件的 SHA-256 摘要
-   *
-   * @param file - 待读取的普通文件路径
-   * @param signal - 可选取消信号；已取消时以 cancelled 拒绝，流式读取时也会响应取消
-   * @returns 十六进制摘要；路径不存在时为 null
-   * @throws 文件类型不符、读取失败或信号取消时 Promise 拒绝
-   */
+  /** 流式计算文件的 SHA-256 摘要 */
   fingerprint(file: string, signal?: AbortSignal): Promise<string | null>;
-  /**
-   * 创建父目录后，以排他创建方式写入 UTF-8 文件
-   *
-   * @returns 新建成功时为 true；已有普通文件未被覆盖时为 false
-   * @throws Error - 父目录含链接、已有目标类型不符或文件操作失败时 Promise 拒绝
-   */
+  /** 以独占方式创建 UTF-8 文件 */
   initialize(file: string, text: string): Promise<boolean>;
-  /**
-   * 修改 JSON 对象，并在原文本未变化时以暂存文件替换目标
-   *
-   * @param file - 待编辑的 JSON 文件路径
-   * @param edit - 同步修改对象的回调；目标缺失时接收空对象
-   * @throws JSON 解析、对象校验、序列化、原文复核或文件操作失败时 Promise 拒绝；回调抛出的值原样传播
-   * @remarks 会创建父目录；写回使用两空格缩进并添加末尾换行
-   */
+  /** 核对原文并原子更新 JSON */
   editJson(file: string, edit: (value: Record<string, unknown>) => void): Promise<void>;
-  /**
-   * 使用本实例固定的 npm 执行参数数组
-   *
-   * @param args - 传给 npm 的参数，不经过 shell 展开
-   * @param options - 环境、工作目录、默认 5 分钟时限与取消信号
-   * @returns 退出码与标准输出；解析失败、进程失败、超时或取消通过失败结果返回，取消与 npm 缺失另由 reason 标明
-   * @throws Error - 固定入口或内容变化时以 npm-changed 拒绝 Promise；本实例不会改用新的 npm 身份
-   */
+  /** 通过固定入口执行 npm 命令 */
   npm(args: readonly string[], options?: CommandOptions): Promise<CommandResult>;
-  /**
-   * 按名称排序列出目录直属条目
-   *
-   * @returns 条目列表；路径不存在时为空数组
-   * @throws Error - 目录本身为链接、存在特殊文件或读取失败时 Promise 拒绝
-   */
+  /** 按名称列出直属条目 */
   entries(directory: string): Promise<readonly FileEntry[]>;
-  /** 读取目录所在文件系统的设备号，目录尚未创建时以最近现有祖先为准，其他读取错误原样传播 */
+  /** 读取所在文件系统的设备号 */
   volumeId(directory: string): Promise<bigint>;
-  /**
-   * 计算文件、目录树或链接目标文本的 SHA-256 摘要，不跟随链接
-   *
-   * @param file - 待核验的文件、目录或链接路径
-   * @param signal - 可选取消信号；已取消时以 cancelled 拒绝，遍历及文件读取期间也会检查
-   * @returns 十六进制摘要；路径不存在时为 null
-   * @throws 遇到特殊文件、读取失败或信号取消时 Promise 拒绝
-   */
+  /** 计算文件树摘要，不跟随链接 */
   treeStamp(file: string, signal?: AbortSignal): Promise<string | null>;
-  /**
-   * 按摘要移除普通文件
-   *
-   * @param expectedFingerprint - 操作前要求匹配的 SHA-256 文件摘要
-   * @throws Error - 类型或摘要不匹配、父路径含链接或文件操作失败时拒绝 Promise
-   * @remarks 分开执行摘要核对与文件移除，不创建父目录
-   */
+  /** 按摘要移除普通文件 */
   removeFile(file: string, expectedFingerprint: string): Promise<void>;
-  /**
-   * 仅移除空目录
-   *
-   * @returns 目录已移除或原先就不存在时完成
-   * @throws Error - 根路径、目录非空、类型变化、父路径含链接或文件操作失败时拒绝 Promise
-   * @remarks 由文件系统在移除时检查目录是否为空，不递归删除或创建父目录
-   */
+  /** 仅移除空目录 */
   removeEmptyDirectory(directory: string): Promise<void>;
-  /**
-   * 核对摘要后删除目标，或将目标移到保留位置
-   *
-   * @param file - 待移除的非根路径
-   * @param expected - 操作前要求匹配的 treeStamp 摘要
-   * @param preserveAt - 可选保留位置，必须尚不存在
-   * @throws Error - 目标为文件系统根、摘要变化、保留位置已存在、目标仍残留或文件操作失败时 Promise 拒绝
-   * @remarks 会检查并创建父目录；删除链接仅移除链接本身
-   */
+  /** 核对摘要后删除或移出目标 */
   removeTree(file: string, expected: string, preserveAt?: string): Promise<void>;
-  /**
-   * 暂存文件集合，核对目标摘要后替换整个目录
-   *
-   * @param directory - 待替换的目标目录路径
-   * @param files - 目标树内的相对路径文件集合，不得含反斜杠或 .、..、.git 路径段
-   * @param expected - 要求匹配的 treeStamp 摘要；null 表示目标应不存在
-   * @param preserveAt - expected 非 null 时已有目标的可选保留位置，必须尚不存在
-   * @throws Error - 路径无效、摘要变化、保留失败或文件操作失败时 Promise 拒绝
-   * @remarks 不保留空目录或原文件权限
-   * 移出已有目标后复核父目录与目标缺失状态，再发布暂存树
-   * 发布失败时由调用方核验目标与保留副本
-   */
+  /** 暂存文件并按摘要替换目录 */
   replaceTree(
     directory: string,
     files: readonly TreeFile[],
     expected: string | null,
     preserveAt?: string,
   ): Promise<void>;
-  /**
-   * 按参数数组启动命令，交互执行时可通过终端交接回调运行
-   *
-   * @param executable - 可执行文件名或路径；Windows 的 .ps1 文件与 scoop 可通过 PowerShell 执行
-   * @param args - 传给进程的参数，不经过 shell 展开
-   * @param options - 环境覆盖、工作目录、交互模式、时限与取消信号
-   * @returns 退出码与捕获的标准输出；进程错误、超时、取消或输出超限通常以 failed 返回，取消另由 reason 标明
-   * @throws 启动准备或终端交接失败时可同步抛出或拒绝 Promise
-   * @remarks 非交互标准输出上限为 1 MiB，标准错误不进入结果；交互执行继承终端流
-   * 默认时限为非交互 5 分钟、交互 15 分钟；非零退出码须结合 succeeded 判断
-   */
+  /** 按参数列表执行命令 */
   execute(executable: string, args: readonly string[], options?: CommandOptions): Promise<CommandResult>;
-  /**
-   * 在实例当前 PATH 中查找同名普通文件
-   *
-   * @param command - 仅含字母、数字、下划线、点或连字符的命令名
-   * @returns 去重的绝对路径；Windows 同时检查 exe、cmd、ps1 和无扩展名文件
-   * @throws Error - 命令名无效或文件检查失败时 Promise 拒绝
-   */
+  /** 在 PATH 中查找同名文件 */
   locate(command: string): Promise<readonly string[]>;
-  /**
-   * 解析路径及其中的符号链接
-   *
-   * @returns 真实路径；路径不存在时为 null
-   * @throws Error - 除路径缺失外的解析失败使 Promise 拒绝
-   */
+  /** 解析真实路径 */
   realpath(file: string): Promise<string | null>;
-  /**
-   * 下载不超过 8 MiB 的 HTTPS 响应并解码为 UTF-8 文本
-   *
-   * @param url - HTTPS 请求地址；最终响应地址也须为 HTTPS
-   * @param options - 可覆盖默认 30 秒时限并提供取消信号
-   * @returns 解码后的响应正文；没有响应体时为空串
-   * @throws Error - URL 或最终响应协议无效、请求失败、超限、超时或取消时 Promise 拒绝
-   */
+  /** 下载不超过 8 MiB 的 HTTPS 文本 */
   fetchText(url: string, options?: ReadOptions): Promise<string>;
-  /**
-   * 下载不超过 256 MiB 且带响应体的 HTTPS 响应
-   *
-   * @param url - HTTPS 请求地址；最终响应地址也须为 HTTPS
-   * @param options - 可覆盖默认 120 秒时限并提供取消信号
-   * @returns 原始响应字节
-   * @throws Error - URL 或最终响应协议无效、请求失败、超限、超时或取消时 Promise 拒绝
-   */
+  /** 下载不超过 256 MiB 的 HTTPS 响应体 */
   fetchBytes(url: string, options?: ReadOptions): Promise<Uint8Array>;
-  /**
-   * 两次核对原文件摘要后，以已同步的暂存文件替换目标并复核新摘要
-   *
-   * @param file - 待替换的普通文件路径
-   * @param data - 新文件的原始字节
-   * @param expected - 要求匹配的文件摘要；null 表示目标应不存在
-   * @param shouldMarkExecutable - 为 true 时以 0755 创建暂存文件，否则以已有权限或 0600 创建；受 umask 约束
-   * @throws Error - 父目录含链接、目标类型不符、摘要变化或文件操作失败时 Promise 拒绝
-   * @remarks 会创建父目录；替换后的同步或摘要核验也可能失败，此时目标已发生变化
-   */
+  /** 按摘要替换文件并复核新内容 */
   replaceFile(file: string, data: Uint8Array, expected: string | null, shouldMarkExecutable?: boolean): Promise<void>;
-  /**
-   * 当前 PATH 缺少目录时，将其写入用户持久配置并更新本实例环境
-   *
-   * @param directory - 不含换行或空字符的非根绝对目录
-   * @throws Error - 目录无效、用户配置位置不明、配置变化或保存失败时 Promise 拒绝
-   * @remarks Windows 写入用户 PATH，POSIX 更新所选 shell 配置文件；不修改父进程环境
-   */
+  /** 补齐用户和当前实例的 PATH */
   ensureUserPath(directory: string): Promise<void>;
-  /**
-   * 在临时目录检出 GitHub 提交并读取指定子树，结束时清理临时目录
-   *
-   * @param repository - HTTPS GitHub 仓库地址
-   * @param revision - 40 位小写十六进制提交号
-   * @param subdirectory - 仓库相对目录，禁用反斜杠以及 `.`、`..`、`.git` 路径段，单独的 `.` 表示仓库根
-   * @param options - 可覆盖默认 120 秒总时限并提供取消信号
-   * @returns 总计不超过 256 MiB 的非空普通文件集合
-   * @throws Error - 来源无效、命令失败、含链接、为空、超限、超时、取消或文件操作失败时 Promise 拒绝
-   * @remarks 不写入受管目标，但会创建临时目录并执行 git
-   */
+  /** 读取指定 GitHub 提交的文件树 */
   source(
     repository: string,
     revision: string,
     subdirectory: string,
     options?: ReadOptions,
   ): Promise<readonly TreeFile[]>;
-  /**
-   * 查询固定 Skills 来源，按需返回在私有目录生成的候选文件
-   *
-   * @param request - 随包路径或固定提交来源，selected 省略时只查询成员
-   * @param options - 可覆盖默认 120 秒总时限并提供取消信号
-   * @returns 成员清单及总计不超过 256 MiB 的候选文件
-   * @throws Error - 来源漂移、子进程失败、输出无效、超限、超时、取消或清理失败时拒绝
-   * @remarks 本机 Adapter 目前在 Windows 提供此能力
-   * 超时或取消会停止子进程，结束后清理独占临时目录
-   */
+  /** 查询技能来源并按需隔离暂存 */
   skillSource?(request: SkillSourceRequest, options?: ReadOptions): Promise<SkillSourceSnapshot>;
-  /**
-   * 枚举进程名称与可读取的命令行，不作产品归属判定
-   *
-   * @param options - 枚举命令的可选毫秒时限与取消信号
-   * @returns 进程列表；命令或解析失败时为 null，命令行不可读时保留名称并使用空串
-   * @throws 底层命令调用本身拒绝时 Promise 拒绝；取消通常通过失败结果返回 null
-   */
+  /** 列出进程名和命令行 */
   processes(options?: ReadOptions): Promise<readonly ProcessEntry[] | null>;
 }
 
-/** 可产生受管目标或进程效果的能力集合；需通过执行资格包装后交给工具域 */
+/** 受控写入与命令执行接口 */
 export type EffectMachine = Pick<
   Machine,
   | 'initialize'
@@ -308,7 +142,7 @@ export type EffectMachine = Pick<
   | 'ensureUserPath'
 >;
 
-/** 观察与来源暂存能力；不含受管目标写入方法，命令仍需经过可信查询门 */
+/** 只读查询与来源暂存接口 */
 export type ReadMachine = Pick<
   Machine,
   | 'npmIdentity'
@@ -329,53 +163,37 @@ export type ReadMachine = Pick<
   | 'processes'
 >;
 
-/** 由读取包装为一组查询提供共享预算 */
-export interface SharedReads {
-  /**
-   * 为回调中的受管读取设定共同期限
-   *
-   * @param read - 在子作用域内运行的回调，继承父作用域的取消、进度和超时码
-   * @returns 回调返回的 Promise
-   * @remarks 子作用域期限取父级剩余时间与一次命令时限的较小者
-   * 子作用域内的受管读取在取消或超时时拒绝，其他回调逻辑自行处理取消与期限
-   */
+/** 受时限和取消信号约束的读取接口 */
+export type ScopedReadMachine = ReadMachine & {
+  /** 限制回调内的读取时限 */
   share<T>(read: () => Promise<T>): Promise<T>;
-}
-/** 经作用域约束的读取能力：受预算、取消与可信查询门限制，并可共享预算 */
-export type ScopedReadMachine = ReadMachine & SharedReads;
+};
 
-/** 只读短命令的默认毫秒时限 */
+/** 短命令默认时限 */
 export const READ_COMMAND_TIMEOUT_MS = 5_000;
-/** Git 元数据查询的默认毫秒时限 */
+/** Git 查询默认时限 */
 export const GIT_COMMAND_TIMEOUT_MS = 15_000;
-/** 远端文本下载的默认毫秒时限 */
+/** 文本下载默认时限 */
 export const FETCH_TEXT_TIMEOUT_MS = 30_000;
-/** 远端字节下载的默认毫秒时限 */
+/** 二进制下载默认时限 */
 export const FETCH_BYTES_TIMEOUT_MS = 120_000;
-/** Git 来源检出的默认总毫秒时限 */
+/** 来源检出默认时限 */
 export const SOURCE_TIMEOUT_MS = 120_000;
 const COMMAND_TIMEOUT_MS = 300_000;
 const INTERACTIVE_COMMAND_TIMEOUT_MS = 900_000;
 const FORCE_STOP_DELAY_MS = 250;
 
-/** 检查是否为 40 位小写十六进制提交号，不验证提交是否存在 */
+/** 校验 Git 提交号格式 */
 export const isGitRevision = (value: string): boolean => /^[a-f0-9]{40}$/.test(value);
 
-/** 限制整读内容的内存占用 */
+/** 限制单次读取大小 */
 const FILE_LIMIT_BYTES = 2 * 1024 * 1024;
 const OUTPUT_LIMIT_BYTES = 1024 * 1024;
 const TEXT_LIMIT_BYTES = 8 * 1024 * 1024;
 const DOWNLOAD_LIMIT_BYTES = 256 * 1024 * 1024;
 const SOURCE_LIMIT_BYTES = 256 * 1024 * 1024;
 
-/**
- * 创建隔离的环境副本，封装本机访问并在首次成功解析时固定 npm 身份
- *
- * @param environment - 命令环境初值，后续用户 PATH 更新只修改实例内副本
- * @param cwd - 未单独指定工作目录时使用的目录
- * @param handoff - 交互命令可选的终端交接回调，由回调负责执行传入工作
- * @returns 具有直接系统访问能力的 Machine，调用方仍需施加读写权限包装
- */
+/** 创建本机访问接口 */
 export function createMachine(
   environment: NodeJS.ProcessEnv = process.env,
   cwd = process.cwd(),
@@ -472,7 +290,7 @@ export function createMachine(
         const found: ProcessEntry[] = [];
         for (const entry of list) {
           if (!isObject(entry) || typeof entry.Name !== 'string') return null;
-          // 命令行不可读时填空串，保留可按名称识别的进程
+          // 保留命令行不可读的进程
           found.push({ name: entry.Name, command: typeof entry.CommandLine === 'string' ? entry.CommandLine : '' });
         }
         return found;
@@ -595,12 +413,7 @@ export function createMachine(
         }
       });
     },
-    ...(process.platform === 'win32'
-      ? {
-          skillSource: (request: SkillSourceRequest, options: ReadOptions = {}) =>
-            querySkills(environment, request, options),
-        }
-      : {}),
+    skillSource: (request, options = {}) => querySkills(environment, request, options),
     async initialize(file, text) {
       await prepareParent(file);
       try {
@@ -639,13 +452,7 @@ export function createMachine(
   };
 }
 
-/**
- * 按 treeStamp 的目录规则计算文件集合摘要
- *
- * @param files - 使用斜杠分隔的相对路径，不得重复或形成文件与目录冲突
- * @returns 部署这些文件后可用于核验的 SHA-256 目录摘要
- * @throws Error - 路径为空、越界、含禁用片段、重复或冲突时抛出 invalid-source-path
- */
+/** 计算待部署文件树的摘要 */
 export function treeFilesStamp(files: readonly TreeFile[]) {
   type Node = Map<string, Node | Uint8Array>;
   const root: Node = new Map();
@@ -681,24 +488,24 @@ export function treeFilesStamp(files: readonly TreeFile[]) {
   return stamp(root);
 }
 
-/** 仅在未标记失败且退出码为零时确认命令成功 */
+/** 检查命令是否正常退出 */
 export function succeeded(result: CommandResult) {
   return !(result.failed || result.code !== 0);
 }
 
-/** 提取字符串 code 或符合错误码形状的 Error.message，否则返回 operation-failed */
+/** 提取错误码 */
 export function errorCode(error: unknown): string {
   if (isObject(error) && typeof error.code === 'string') return error.code;
   if (error instanceof Error && /^[a-z][a-z-]+$/.test(error.message)) return error.message;
   return 'operation-failed';
 }
 
-/** 判断值是否为非 null、非数组对象，不验证原型或属性内容 */
+/** 排除 null、数组和非对象值 */
 export function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** 读取限额内的常规 UTF-8 文件，缺失时返回 null */
+/** 按大小限制读取 UTF-8 文件 */
 async function read(file: string): Promise<string | null> {
   const stat = await fileStat(file);
   if (stat === null) return null;
@@ -706,7 +513,7 @@ async function read(file: string): Promise<string | null> {
   return fs.readFile(file, 'utf8');
 }
 
-/** 读取期间的取消统一以 cancelled 拒绝，不泄漏中止信号的内部错误码 */
+/** 统一读取取消错误码 */
 async function unlessCancelled<T>(signal: AbortSignal | undefined, read: () => Promise<T>): Promise<T> {
   if (signal?.aborted) throw new Error('cancelled');
   try {
@@ -716,7 +523,7 @@ async function unlessCancelled<T>(signal: AbortSignal | undefined, read: () => P
   }
 }
 
-/** 流式计算常规文件的 SHA-256，缺失时返回 null */
+/** 流式计算文件摘要 */
 async function fingerprint(file: string, signal?: AbortSignal): Promise<string | null> {
   return unlessCancelled(signal, async () => {
     const stat = await fileStat(file);
@@ -727,7 +534,7 @@ async function fingerprint(file: string, signal?: AbortSignal): Promise<string |
   });
 }
 
-/** 暂存编辑结果，替换前再次核对 JSON 原文 */
+/** 核对原文并替换 JSON 文件 */
 async function editJson(file: string, edit: (value: Record<string, unknown>) => void) {
   await prepareParent(file);
   const temporary = `${file}.${randomUUID()}.tmp`;
@@ -745,7 +552,7 @@ async function editJson(file: string, edit: (value: Record<string, unknown>) => 
   }
 }
 
-/** 按名称排序列出直接子项，以链接本身为准 */
+/** 按名称列出直属条目 */
 async function entries(directory: string): Promise<readonly FileEntry[]> {
   try {
     if ((await fs.lstat(directory)).isSymbolicLink()) throw new Error('linked-parent');
@@ -766,7 +573,7 @@ async function entries(directory: string): Promise<readonly FileEntry[]> {
   }
 }
 
-/** 沿尚未创建的目录逐级查找挂载设备，不创建路径 */
+/** 查找最近现有祖先的设备号 */
 async function volumeId(directory: string): Promise<bigint> {
   try {
     return (await fs.stat(directory, { bigint: true })).dev;
@@ -777,7 +584,7 @@ async function volumeId(directory: string): Promise<bigint> {
   }
 }
 
-/** 生成树摘要，记录子项名称与内容，链接使用其目标文本 */
+/** 计算文件树和链接目标文本的摘要 */
 async function treeStamp(file: string, signal?: AbortSignal): Promise<string | null> {
   return unlessCancelled(signal, async () => {
     try {
@@ -796,14 +603,14 @@ async function treeStamp(file: string, signal?: AbortSignal): Promise<string | n
   });
 }
 
-/** 确认父路径安全且摘要匹配后删除常规文件 */
+/** 核对父路径和摘要后删除文件 */
 async function removeFile(file: string, expectedFingerprint: string) {
   await checkParentLinks(file);
   if ((await fingerprint(file)) !== expectedFingerprint) throw new Error('target-changed');
   await fs.unlink(file);
 }
 
-/** 删除空目录，允许目标已消失并将新增内容视为漂移 */
+/** 移除空目录并检测新增内容 */
 async function removeEmptyDirectory(directory: string) {
   if (path.resolve(directory) === path.parse(path.resolve(directory)).root) throw new Error('invalid-target');
   await checkParentLinks(directory);
@@ -819,7 +626,7 @@ async function removeEmptyDirectory(directory: string) {
   }
 }
 
-/** 核对入口摘要后删除或移至保留位置，最后确认原入口消失 */
+/** 按摘要移除或保留入口 */
 async function removeTree(file: string, expected: string, preserveAt?: string) {
   if (path.resolve(file) === path.parse(path.resolve(file)).root) throw new Error('invalid-target');
   await prepareParent(file);
@@ -833,7 +640,7 @@ async function removeTree(file: string, expected: string, preserveAt?: string) {
   if ((await treeStamp(file)) !== null) throw new Error('target-remains');
 }
 
-/** 在同目录暂存并同步新文件，替换前核对预期摘要 */
+/** 同步暂存文件并按摘要替换目标 */
 async function replaceFile(file: string, data: Uint8Array, expected: string | null, shouldMarkExecutable = false) {
   await prepareParent(file);
   const stat = await fileStat(file);
@@ -857,7 +664,7 @@ async function replaceFile(file: string, data: Uint8Array, expected: string | nu
   }
 }
 
-/** 统一远端读取的总期限、取消与迟到结果 */
+/** 控制远程读取时限和取消 */
 async function remoteRead<T>(
   options: ReadOptions,
   timeoutMs: number,
@@ -881,7 +688,7 @@ async function remoteRead<T>(
   }
 }
 
-/** 读取临时树的普通文件，按一次来源请求共用字节预算 */
+/** 按共享字节上限读取暂存文件 */
 async function readSourceTree(
   root: string,
   reading: RemoteRead,
@@ -912,14 +719,14 @@ async function readSourceTree(
   return files;
 }
 
-/** 用私有工作目录执行来源查询或暂存，退出后独立读取候选文件 */
+/** 在独立目录查询并暂存技能 */
 async function querySkills(
   environment: NodeJS.ProcessEnv,
   request: SkillSourceRequest,
   options: ReadOptions,
 ): Promise<SkillSourceSnapshot> {
   return remoteRead(options, SOURCE_TIMEOUT_MS, async reading => {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ccw-skill-source-'));
+    const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'ccw-skill-source-'));
     try {
       const command = await run(
         process.execPath,
@@ -996,7 +803,7 @@ async function querySkills(
   });
 }
 
-/** 通过 HTTPS 按读取期限和字节上限下载内容 */
+/** 限制 HTTPS 下载时长和大小 */
 async function download(
   url: string,
   maximumBytes: number,
@@ -1037,7 +844,7 @@ async function download(
   return Buffer.concat(chunks, sizeBytes);
 }
 
-/** 按 Node 在 Windows 上的优先级合并大小写不同的环境键 */
+/** 按 Windows 规则合并环境变量 */
 function normalizeEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   if (process.platform !== 'win32') return { ...environment };
   const normalized: NodeJS.ProcessEnv = {};
@@ -1048,7 +855,7 @@ function normalizeEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv
   return normalized;
 }
 
-/** 定位可由 Node 直接执行的 npm CLI 入口 */
+/** 定位 npm CLI 入口 */
 async function npmPath(environment: NodeJS.ProcessEnv) {
   const candidates = [
     environment[process.platform === 'win32' ? 'NPM_EXECPATH' : 'npm_execpath'],
@@ -1060,7 +867,7 @@ async function npmPath(environment: NodeJS.ProcessEnv) {
       try {
         candidates.push(await fs.realpath(path.join(directory, 'npm')));
       } catch {
-        // 不可解析的 PATH 位置跳过，继续收集
+        // 跳过无法解析的 PATH 条目
       }
     }
   }
@@ -1070,7 +877,7 @@ async function npmPath(environment: NodeJS.ProcessEnv) {
   throw new Error('npm-not-found');
 }
 
-/** 执行结构化命令，不经过 shell；输出有上限，超时不报告成功 */
+/** 直接执行命令并限制输出 */
 async function run(
   executable: string,
   args: readonly string[],
@@ -1118,7 +925,7 @@ async function run(
       hasFailed = true;
       if (isStopping || child.pid === undefined) return;
       isStopping = true;
-      // Git 的 HTTP helper 继承输出管道；只杀父进程无法结束等待
+      // 按平台终止子进程
       if (process.platform === 'win32') {
         const killer = spawn(
           path.join(process.env.SystemRoot ?? process.env.WINDIR ?? 'C:\\Windows', 'System32/taskkill.exe'),
@@ -1146,7 +953,7 @@ async function run(
           child.kill('SIGKILL');
         }
       } else {
-        // 交互命令共享终端进程组，只终止所选子进程
+        // 仅终止选中的交互子进程
         child.kill();
         forceStop = setTimeout(() => {
           child.kill('SIGKILL');
@@ -1157,7 +964,7 @@ async function run(
       stop,
       options.timeoutMs ?? (options.isInteractive ? INTERACTIVE_COMMAND_TIMEOUT_MS : COMMAND_TIMEOUT_MS),
     );
-    // 只有取消信号触发的终止记为 cancelled；超时与输出超限仍按失败处理
+    // 标记主动取消的命令
     const abort = () => {
       if (!hasFailed) isCancelled = true;
       stop();
@@ -1170,7 +977,7 @@ async function run(
       else stdout += decoder.write(chunk);
     });
     child.stderr?.on('data', () => {
-      /* 不向结果或日志暴露外部配置及凭据 */
+      // 丢弃标准错误输出
     });
     child.once('error', () => {
       hasFailed = true;
@@ -1185,7 +992,7 @@ async function run(
   });
 }
 
-/** 为已校验的目录生成用户 PATH 配置位置与写入行 */
+/** 生成用户 PATH 配置路径和写入内容 */
 function userPathProfile(environment: NodeJS.ProcessEnv, directory: string) {
   const home =
     process.platform === 'win32'
@@ -1209,7 +1016,7 @@ function userPathProfile(environment: NodeJS.ProcessEnv, directory: string) {
   return { profile, line };
 }
 
-/** 校验目标目录，并按平台规则检查 PATH 是否包含它 */
+/** 按平台规则检查 PATH 条目 */
 function pathIncludes(value: string, directory: string) {
   if (
     !path.isAbsolute(directory) ||
@@ -1227,7 +1034,7 @@ function pathIncludes(value: string, directory: string) {
     );
 }
 
-/** 校验来源文件路径，避免越过指定根目录或进入 Git 元数据 */
+/** 校验来源文件的相对路径 */
 function relativeFile(root: string, relative: string) {
   const result = path.resolve(root, relative);
   if (
@@ -1240,13 +1047,13 @@ function relativeFile(root: string, relative: string) {
   return result;
 }
 
-/** 检查父路径中的链接后创建缺失的父目录 */
+/** 检查并创建父目录 */
 async function prepareParent(file: string) {
   await checkParentLinks(file);
   await fs.mkdir(path.dirname(file), { recursive: true });
 }
 
-/** 检查父路径，阻止通过符号链接修改目标 */
+/** 拒绝含符号链接的父路径 */
 async function checkParentLinks(file: string) {
   let directory = path.dirname(file);
   while (directory !== path.dirname(directory)) {
@@ -1259,7 +1066,7 @@ async function checkParentLinks(file: string) {
   }
 }
 
-/** 获取常规文件的 stat，缺失时返回 null，其他错误继续传播 */
+/** 读取普通文件状态 */
 async function fileStat(file: string) {
   try {
     const stat = await fs.lstat(file);
@@ -1271,7 +1078,7 @@ async function fileStat(file: string) {
   }
 }
 
-/** POSIX 还需提交目录项；Windows 不支持用普通目录句柄执行 fsync */
+/** 在 POSIX 上同步目录项 */
 async function syncParentDirectory(file: string) {
   if (os.type() === 'Windows_NT') return;
   const directory = await fs.open(path.dirname(file), 'r');

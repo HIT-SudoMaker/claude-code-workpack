@@ -1,6 +1,6 @@
 import { installSkills, resolveSource } from 'skills';
 
-// Machine 提供独占临时目录，标准输出只返回成员清单或问题码
+// 在独立目录查询和暂存技能
 const [operation, address, revision, folder, ...selected] = process.argv.slice(2);
 try {
   if (!address || (operation !== 'inspect' && operation !== 'stage') || (operation === 'stage' && !selected.length))

@@ -9,7 +9,7 @@ import { step } from '../dist/work.js';
 import { createReadMachine } from '../dist/read-machine.js';
 import { createEffectMachine, createEffectScope } from '../dist/effect-machine.js';
 
-/** 记录实际到达底层的观察命令，供派发资格断言 */
+/** 记录实际执行的查询命令 */
 function commandFixture() {
   const calls = [];
   const record = async args => {
@@ -27,7 +27,7 @@ function commandFixture() {
   return { reading, calls };
 }
 
-/** 截留底层读取并记录最后一个参数，测试可控制释放时机 */
+/** 暂停底层读取并记录参数 */
 function pendingCall(result) {
   const gate = Promise.withResolvers();
   let argument;
@@ -45,7 +45,7 @@ function pendingCall(result) {
   };
 }
 
-// 查询与共享读取
+// 验证查询和共享读取
 test('读取能力：实际查询与暂存来源仍可用', async () => {
   const { reading, calls } = commandFixture();
   await reading.npm(['view', '@officecli/officecli@latest', 'version', '--json']);
@@ -92,7 +92,7 @@ test('共享读取复用查询并隔离返回值与底层失败', async () => {
   assert.equal(readCalls, 1);
 });
 
-// 读写能力与作用域边界
+// 验证读写作用域
 test('读取能力：不暴露受管写方法', () => {
   const machine = {
     read: async () => null,
@@ -195,7 +195,7 @@ test('效果作用域：旧调用链与无作用域任务不能借用新 apply �
   assert.deepEqual(writes, ['first', 'second']);
 });
 
-// 失败、时限与取消
+// 验证读取失败、超时和取消
 test('效果作用域：失败后撤销许可并允许下一次运行', async () => {
   const writes = [];
   const scope = createEffectScope({ removeTree: async file => writes.push(file) });
@@ -402,7 +402,7 @@ test('效果作用域取消后拒绝同一操作中的后续写入', async () =>
   assert.deepEqual(writes, ['first']);
 });
 
-// 核验作用域：读取可以继续，写入没有资格
+// 验证核验阶段的只读限制
 const VERIFICATION_SCOPE = { denyWrites: true };
 const scopedEffects = writes => {
   const readScope = new AsyncLocalStorage();
@@ -512,7 +512,7 @@ for (const [label, scope, expectedBudgets] of [
   });
 }
 
-test('Skills 发现能力只允许固定版本的 list，部署必须经效果能力', async () => {
+test('Skills 发现和安装均不通过 npm exec 访问用户环境', async () => {
   const { reading } = commandFixture();
   const prefix = [
     'exec',
@@ -523,7 +523,7 @@ test('Skills 发现能力只允许固定版本的 list，部署必须经效果�
     'a',
     'https://github.com/example/skills/tree/' + 'a'.repeat(40) + '/skills',
   ];
-  await assert.doesNotReject(reading.npm([...prefix, '--list']));
+  await assert.rejects(reading.npm([...prefix, '--list']), /read-command-not-allowed/);
   await assert.rejects(reading.npm([...prefix, '--yes', '--copy']), /read-command-not-allowed/);
   await assert.rejects(
     reading.npm([...prefix.slice(0, 2), '--package=skills@latest', ...prefix.slice(3), '--list']),

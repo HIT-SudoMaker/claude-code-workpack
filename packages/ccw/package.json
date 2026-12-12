@@ -1,17 +1,17 @@
 {
   "name": "@hit-sudomaker/ccw",
-  "version": "0.5.5",
+  "version": "0.6.0",
   "description": "Claude Code lifecycle management terminal",
   "license": "MIT",
   "type": "module",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/HIT-SudoMaker/ccw.git",
+    "url": "git+https://github.com/HIT-SudoMaker/claude-code-workpack.git",
     "directory": "packages/ccw"
   },
-  "homepage": "https://github.com/HIT-SudoMaker/ccw#readme",
+  "homepage": "https://github.com/HIT-SudoMaker/claude-code-workpack#readme",
   "bugs": {
-    "url": "https://github.com/HIT-SudoMaker/ccw/issues"
+    "url": "https://github.com/HIT-SudoMaker/claude-code-workpack/issues"
   },
   "files": [
     "dist/",

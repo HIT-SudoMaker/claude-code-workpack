@@ -5,33 +5,18 @@ import { transition } from './transition.js';
 import type { EffectWord } from './transition.js';
 import type { Work } from './work.js';
 
-/** 字段路径、原值摘要和待写入值，undefined 表示删除 */
+/** JSON 字段变更 */
 interface FrozenJsonField {
   readonly path: readonly string[];
   readonly before: string;
   readonly value: unknown;
 }
 
-/**
- * 计算区分 undefined 与 null 的 JSON 摘要
- *
- * @param value - 可序列化配置值，undefined 表示缺失
- * @returns SHA-256 十六进制摘要，保留键顺序
- * @throws TypeError - 循环引用或 bigint 等不可序列化内容；访问器及 toJSON 异常原样传播
- */
+/** 计算区分 undefined 与 null 的 JSON 摘要 */
 export const jsonFingerprint = (value: unknown): string =>
   createHash('sha256').update(JSON.stringify({ value })).digest('hex');
 
-/**
- * 冻结字段并准备原子 JSON 编辑
- *
- * @param options - 文件、冻结字段、预览、效果和可选写前守卫
- * @returns 不公开字段值的延迟编辑步骤
- * @throws 无法克隆目标值或计算摘要时同步抛出
- * @remarks 复制字段路径和值，undefined 表示删除
- * 需要写入时才执行 beforeWrite，守卫拒绝时停止派发
- * 原子编辑回调内再次核对原值
- */
+/** 准备原子 JSON 编辑 */
 export function frozenJsonWork(
   ctx: Context,
   options: {
@@ -64,15 +49,7 @@ export function frozenJsonWork(
   });
 }
 
-/**
- * 核对冻结摘要后原地修改指定 JSON 字段
- *
- * @param document - 原子编辑回调内的可变配置对象
- * @param fields - 字段路径、原值摘要及目标值；undefined 表示删除
- * @param problem - 原值漂移时抛出的问题码
- * @throws Error - 原值漂移、路径经过非对象值或字段路径为空；属性访问或摘要计算异常原样传播
- * @remarks 所有摘要先核对再赋值；文件持久化及原子性由调用方负责
- */
+/** 核对摘要并更新 JSON 字段 */
 export function applyFrozenJson(
   document: Record<string, unknown>,
   fields: readonly FrozenJsonField[],
@@ -95,14 +72,7 @@ export function applyFrozenJson(
   }
 }
 
-/**
- * 沿自有属性路径读取 JSON 字段
- *
- * @param document - 待读取的 JSON 对象
- * @param parts - 字段路径；空路径返回整个对象
- * @returns 字段值；路径缺失时返回 undefined
- * @throws Error - 已存在的中间值不是对象时抛出 invalid-settings
- */
+/** 按自有属性路径读取 JSON 字段 */
 export function jsonField(document: Readonly<Record<string, unknown>>, parts: readonly string[]): unknown {
   let current: unknown = document;
   for (const part of parts) {

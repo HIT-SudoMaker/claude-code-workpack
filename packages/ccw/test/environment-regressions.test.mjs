@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { createMachine } from '../dist/machine.js';
 import { createTemporaryDirectory } from './test-environment.mjs';
 
-// 命令与环境的正常读取
+// 验证命令和环境读取
 test('读取命令输出：保留分块中文', async () => {
   const script =
     "const bytes=Buffer.from('中文路径');process.stdout.write(bytes.subarray(0,1));setTimeout(()=>process.stdout.write(bytes.subarray(1,5)),50);setTimeout(()=>process.stdout.write(bytes.subarray(5)),100);";
@@ -50,7 +50,7 @@ for (const name of ['PATH', 'Path', 'path'])
     assert.deepEqual(result, process.platform === 'win32' || name === 'PATH' ? [binary] : []);
   });
 
-// 环境与配置的更新
+// 验证环境和配置更新
 test('合并命令环境：遵守系统键规则', async () => {
   const machine = createMachine({ CCW_TEST_VALUE: 'base' });
   const result = await machine.execute(
@@ -85,7 +85,7 @@ for (const value of ['', '   ', '  custom-config  '])
     const render = new URL('../dist/render.js', import.meta.url).href;
     const instance = new URL('../dist/instance.js', import.meta.url).href;
     const replacements = {
-      // 验证配置根解析，避开真实用户的单实例端口
+      // 验证配置根解析
       [instance]: 'export const acquireInstance=async()=>({release:async()=>{}});',
       [core]:
         'export const createCcw = options => ({ inspect: async () => { console.log(JSON.stringify({home:options.home,claudeRoot:options.claudeRoot,claudeState:options.claudeState}));return {items:[],problems:[]}; } });',
@@ -144,7 +144,7 @@ for (const shell of ['zsh', 'fish'])
     });
   });
 
-// 外部变化与输出限制
+// 验证外部变化与输出上限
 test('本进程追加 PATH 不掩盖持久配置被移除', async testContext => {
   const root = await createTemporaryDirectory(testContext);
   const binaryRoot = path.join(root, 'bin');

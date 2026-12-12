@@ -1,24 +1,28 @@
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+
 import { step, sequence } from './work.js';
 import type { Check } from './work.js';
 import { confirmation, transition } from './transition.js';
-import path from 'node:path';
-import { randomUUID } from 'node:crypto';
 import { treeFilesStamp, isObject, errorCode } from './machine.js';
 import type { FileEntry, TreeFile } from './machine.js';
 import { SKILL_ENTRY } from './management-catalog.js';
-import { isReadStop, json, unchanged } from './model.js';
+import { isReadStop, json, normalizePath, unchanged } from './model.js';
 import type { Context, Prepared } from './model.js';
 import { jsonFingerprint } from './frozen-json.js';
 import { disableEntry } from './local-entries.js';
+
 const REVISION_DISPLAY_LENGTH = 12;
-/** 准备时冻结的技能目录及来源记录，用于执行前比较 */
+
+/** 技能目录与来源快照 */
 interface SkillTarget {
   readonly name: string;
   readonly directory: string;
   readonly stamp: string | null;
   readonly sourceRecord: unknown;
 }
-/** 待部署的固定来源版本与载荷，stamp 须对应 files 的完整树摘要 */
+
+/** 待部署的技能版本、文件和摘要 */
 interface SkillSource {
   readonly repository: string;
   readonly revision: string;
@@ -26,14 +30,34 @@ interface SkillSource {
   readonly stamp: string;
 }
 
-/** 返回技能来源记录路径，不读取或创建文件 */
+/** 核对技能、登记和备份目录 */
+export async function verifySkillRoots(ctx: Context, backupRoot?: string) {
+  const root = path.join(ctx.claudeRoot, 'skills');
+  const shared = normalizePath(ctx.platform, path.join(ctx.home, '.agents', 'skills'));
+  const target = normalizePath(ctx.platform, root);
+  if (target === shared || target.startsWith(shared + path.sep) || shared.startsWith(target + path.sep))
+    throw new Error('invalid-config-root');
+  const roots = new Set([root, ctx.storage, path.join(ctx.storage, 'skills')]);
+  if (backupRoot) roots.add(backupRoot);
+  for (const directory of roots) {
+    let parent = directory;
+    while (true) {
+      const real = await ctx.machine.realpath(parent);
+      if (real !== null) {
+        if (normalizePath(ctx.platform, real) !== normalizePath(ctx.platform, parent)) throw new Error('linked-parent');
+        break;
+      }
+      const ancestor = path.dirname(parent);
+      if (ancestor === parent) throw new Error('invalid-config-root');
+      parent = ancestor;
+    }
+  }
+}
+
+/** 获取来源登记路径 */
 const sourcesFile = (ctx: Context) => path.join(ctx.storage, 'sources.json');
-/**
- * 读取当前来源登记
- *
- * @returns 目录路径到来源记录的只读映射；文件缺失时为空对象
- * @throws Error - 保留取消与读作用域超时，其余格式或读取失败收敛为 source-metadata-unavailable
- */
+
+/** 读取技能来源登记 */
 export async function readSkillSources(ctx: Context): Promise<Readonly<Record<string, unknown>>> {
   try {
     return await json(ctx.machine, sourcesFile(ctx));
@@ -44,25 +68,18 @@ export async function readSkillSources(ctx: Context): Promise<Readonly<Record<st
 }
 
 const replacedDirectory = (ctx: Context) => path.join(ctx.storage, 'replaced');
-/** 仅在仓库匹配且现存目录摘要等于记录摘要时确认受管归属 */
+
+/** 按仓库和目录摘要核验技能归属 */
 export function ownsSkill(record: unknown, repository: string | undefined, stamp: string | null) {
   return repository !== undefined && stamp !== null && skillSourceMatches(record, repository) && record.stamp === stamp;
 }
-/**
- * 校验已有来源记录与目标仓库一致，允许尚无记录
- *
- * @throws Error - 已有记录无法证明属于该仓库时抛出 integration-source-conflict
- */
+
+/** 核对已登记的来源仓库 */
 export function checkSkillSource(record: unknown, repository: string) {
   if (record !== undefined && !skillSourceMatches(record, repository)) throw new Error('integration-source-conflict');
 }
 
-/**
- * 复核并保留已有技能目录
- *
- * @param before - 执行及最终核验时须匹配的目录摘要
- * @remarks 不写文件或查询更新，目录变化记为执行问题
- */
+/** 复核并保留现有技能目录 */
 export function currentSkill(ctx: Context, name: string, directory: string, before: string): Prepared {
   const installed = confirmation([{ code: 'skill-current', detail: name }], async () => {
     unchanged(await ctx.machine.treeStamp(directory), before);
@@ -70,15 +87,8 @@ export function currentSkill(ctx: Context, name: string, directory: string, befo
   });
   return { ...installed, skillDirectories: [directory] };
 }
-/**
- * 准备替换技能树、保留旧目录并登记来源
- *
- * @param target - 已获替换许可的目录、原摘要和来源记录
- * @param source - 含非空根级 SKILL.md 的文件树，派发前须匹配摘要
- * @returns 延迟流程及覆盖目录，准备时只生成保留路径
- * @remarks 执行时复核目标、来源记录和保留副本；登记失败仅报告元数据问题
- * 取消不回滚目录或副本
- */
+
+/** 准备替换技能目录并登记来源 */
 export function prepareSkillFiles(ctx: Context, target: SkillTarget, source: SkillSource): Prepared {
   const { name, directory, stamp: before } = target;
   const destination = before === null ? null : path.join(replacedDirectory(ctx), randomUUID() + '-' + name);
@@ -96,8 +106,8 @@ export function prepareSkillFiles(ctx: Context, target: SkillTarget, source: Ski
     },
     intact: ({ stamp }) => stamp === before,
     satisfied: ({ stamp, preserved }) => stamp === expectedStamp && before !== expectedStamp && preserved === before,
-    done: ({ stamp, preserved }, clean) =>
-      stamp === expectedStamp && (before !== expectedStamp || clean) && preserved === before,
+    done: ({ stamp, preserved }, hasSuccessReceipt) =>
+      stamp === expectedStamp && (before !== expectedStamp || hasSuccessReceipt) && preserved === before,
     diagnose: ({ stamp, preserved }) =>
       stamp !== before || (stamp === expectedStamp && preserved !== before)
         ? 'target-changed'
@@ -113,17 +123,14 @@ export function prepareSkillFiles(ctx: Context, target: SkillTarget, source: Ski
   const recorded = recordSource(ctx, target, source);
   return { ...sequence([installed, recorded]), skillDirectories: [directory] };
 }
-/**
- * 为内容匹配的目录补记来源，不替换文件
- *
- * @remarks 目录摘要不匹配时阻止补记
- * 登记漂移或读写失败时报告 source-metadata-unavailable
- */
+
+/** 为内容匹配的目录补记来源 */
 export function repairSkillSource(ctx: Context, target: SkillTarget, source: SkillSource): Prepared {
   const recorded = recordSource(ctx, target, source);
   return { ...recorded, skillDirectories: [target.directory] };
 }
-/** 按预览的摘要、入口类型和来源登记复核并移出技能，移出成功后清理原登记 */
+
+/** 复核并移出技能，清除对应登记 */
 export async function disableSkillEntry(
   ctx: Context,
   directory: string,
@@ -141,31 +148,22 @@ export async function disableSkillEntry(
     skillDirectories: [directory],
   };
 }
-/**
- * 校验技能入口存在并计算完整载荷的树摘要
- *
- * @throws Error - 根目录缺少 SKILL.md 或入口只有空白时抛出 skill-payload-missing
- * 路径无效时沿用树摘要校验错误
- */
+
+/** 校验技能入口并计算文件树摘要 */
 export function skillFilesStamp(files: readonly TreeFile[]): string {
   if (!files.some(file => file.path === SKILL_ENTRY && Buffer.from(file.data).toString('utf8').trim()))
     throw new Error('skill-payload-missing');
   return treeFilesStamp(files);
 }
-/** 技能来源登记的冻结摘要和拟提交的来源 */
+
+/** 来源登记快照与待写入记录 */
 interface SkillSourceChange {
   readonly directory: string;
   readonly expectedDigest: string;
   readonly source: Pick<SkillSource, 'repository' | 'revision' | 'stamp'> | undefined;
 }
 
-/**
- * 在一次 JSON 写入中按冻结摘要更新技能来源
- *
- * @param changes - 包含缺失记录的预期摘要；来源为 undefined 时删除对应登记
- * @throws Error - 任一来源记录漂移时以 target-changed 拒绝整笔更新，底层读写失败原样传播
- * @remarks 受写入作用域约束，取消后停止派发登记操作
- */
+/** 按冻结摘要批量更新技能来源 */
 export async function writeSkillSources(ctx: Context, changes: readonly SkillSourceChange[]) {
   await ctx.effects.editJson(sourcesFile(ctx), current => {
     for (const { directory, expectedDigest, source } of changes) {
@@ -175,9 +173,10 @@ export async function writeSkillSources(ctx: Context, changes: readonly SkillSou
     }
   });
 }
-/** 更新可恢复的来源元数据，失败时不撤销已核验的内容变更 */
+
+/** 更新技能来源登记 */
 function recordSource(ctx: Context, target: SkillTarget, source?: SkillSource) {
-  let metadataUnavailable = false;
+  let isMetadataUnavailable = false;
   const recordChange: SkillSourceChange = {
     directory: target.directory,
     expectedDigest: jsonFingerprint(target.sourceRecord),
@@ -185,7 +184,7 @@ function recordSource(ctx: Context, target: SkillTarget, source?: SkillSource) {
   };
   const unavailableEffects = [{ state: 'kept', code: 'source-metadata-unavailable' }] as const;
   const unavailable = (): Check => {
-    metadataUnavailable = true;
+    isMetadataUnavailable = true;
     return { state: 'complete', effects: unavailableEffects };
   };
   return step(
@@ -193,7 +192,7 @@ function recordSource(ctx: Context, target: SkillTarget, source?: SkillSource) {
     async () => {
       if (recordChange.source)
         unchanged(await ctx.machine.treeStamp(recordChange.directory), recordChange.source.stamp);
-      if (metadataUnavailable) return unavailable();
+      if (isMetadataUnavailable) return unavailable();
       let current: unknown;
       try {
         current = (await readSkillSources(ctx))[recordChange.directory];
@@ -211,21 +210,22 @@ function recordSource(ctx: Context, target: SkillTarget, source?: SkillSource) {
       try {
         await writeSkillSources(ctx, [recordChange]);
       } catch {
-        metadataUnavailable = true;
+        isMetadataUnavailable = true;
       }
       return {
         receipt: { kind: 'returned', failure: null },
-        ...(metadataUnavailable && source ? { effects: unavailableEffects } : {}),
+        ...(isMetadataUnavailable && source ? { effects: unavailableEffects } : {}),
       };
     },
   );
 }
-/** 对照冻结记录，拒绝覆盖预览后发生变化的来源登记 */
+
+/** 复核来源登记快照 */
 async function unchangedSource(ctx: Context, directory: string, record: unknown) {
   unchanged(jsonFingerprint((await json(ctx.machine, sourcesFile(ctx)))[directory]), jsonFingerprint(record));
 }
 
-/** 按仓库身份匹配登记，文件摘要由调用方另行核对 */
+/** 匹配来源仓库 */
 function skillSourceMatches(record: unknown, repository: string): record is Record<string, unknown> {
   return isObject(record) && record.repository === repository;
 }

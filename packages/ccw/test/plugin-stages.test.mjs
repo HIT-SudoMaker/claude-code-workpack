@@ -2,13 +2,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import { createRunPresentation, describeRun } from '../dist/render.js';
+import { createRunPresentation, describePlan, describeRun } from '../dist/render.js';
 import { createTestEnvironment, fail, npmConfig, ok } from './test-environment.mjs';
 
 const github = 'github@claude-plugins-official';
 const serena = 'serena@claude-plugins-official';
 
-/** 固定 Claude 入口，并允许分别注入市场、安装及核验阶段的变化 */
+/** 模拟插件市场、安装和核验状态 */
 async function pluginScenario(testContext, execute, { onIdentityCheck, onRead } = {}) {
   const workspace = await createTestEnvironment(testContext, { seed: { settings: {} } });
   const binary = path.join(workspace.home, 'bound', 'claude.exe');
@@ -22,11 +22,14 @@ async function pluginScenario(testContext, execute, { onIdentityCheck, onRead } 
       marketFile,
       JSON.stringify({ 'claude-plugins-official': { source: { repo: 'anthropics/claude-plugins-official' } } }),
     );
+  const setEnabled = (name, enabled) =>
+    fs.writeFileSync(workspace.settingsFile, JSON.stringify({ enabledPlugins: { [name]: enabled } }));
   const install = (name, enabled = true) => {
     const installPath = path.join(root, 'cache', name);
     fs.mkdirSync(installPath, { recursive: true });
     fs.writeFileSync(recordsFile, JSON.stringify({ plugins: { [name]: [{ scope: 'user', installPath }] } }));
-    fs.writeFileSync(workspace.settingsFile, JSON.stringify({ enabledPlugins: { [name]: enabled } }));
+    setEnabled(name, enabled);
+    return installPath;
   };
   const commands = [];
   const machine = workspace.machine({
@@ -50,7 +53,7 @@ async function pluginScenario(testContext, execute, { onIdentityCheck, onRead } 
     },
   });
   const plan = (...names) => ccw.plan({ task: 'install', selected: names.map(name => ({ id: 'plugin:' + name })) });
-  return { ccw, plan, commands, addMarket, install, marketFile, settingsFile: workspace.settingsFile };
+  return { ccw, plan, commands, addMarket, install, setEnabled, marketFile, settingsFile: workspace.settingsFile };
 }
 
 test('写前目标被外部装好时保留现场，不归为本次安装', async testContext => {
@@ -194,10 +197,10 @@ test('安装记录和文件已确认，启用设置不可读时保留安装效�
 });
 
 for (const verb of ['install', 'update'])
-  test(verb + ' 已写入安装与启用状态时取消，仍确认插件完成', async testContext => {
+  test(verb + ' 已派发后取消，仍核实首次安装启用或更新保留停用', async testContext => {
     const abort = new AbortController();
     const scenario = await pluginScenario(testContext, (_command, fixture) => {
-      fixture.install(github);
+      if (verb === 'install') fixture.install(github);
       abort.abort();
       return ok();
     });
@@ -208,24 +211,113 @@ for (const verb of ['install', 'update'])
     assert.equal(result.items[0].state, 'done');
   });
 
-test('更新完成后启用失败保留更新，更新回执丢失则不能凭旧文件确认', async testContext => {
-  for (const lost of [false, true]) {
-    const scenario = await pluginScenario(testContext, verb => {
-      if (verb === 'enable') return fail();
-      if (lost) throw new Error('receipt-lost');
+test('首次安装已登记但未启用时只确认安装效果', async testContext => {
+  const scenario = await pluginScenario(testContext, (_verb, fixture) => {
+    fixture.install(github, false);
+    return ok();
+  });
+  scenario.addMarket();
+  const result = await scenario.ccw.apply((await scenario.plan(github)).id);
+  assert.deepEqual(scenario.commands, ['install']);
+  assert.equal(result.state, 'partial');
+  assert.deepEqual(
+    result.items[0].effects.map(effect => effect.code),
+    ['plugin-installed', 'plugin-not-ready'],
+  );
+});
+
+const declarations = { enabled: true, disabled: false, unset: undefined };
+for (const [from, initial] of Object.entries(declarations))
+  for (const [to, current] of Object.entries(declarations))
+    test(`更新插件 ${from} → ${to}，核对声明且不另发启停命令`, async testContext => {
+      const scenario = await pluginScenario(testContext, () => {
+        if (initial !== current) scenario.setEnabled(github, current);
+        return ok();
+      });
+      scenario.addMarket();
+      scenario.install(github);
+      scenario.setEnabled(github, initial);
+      const plan = await scenario.plan(github);
+      const result = await scenario.ccw.apply(plan.id);
+      assert.deepEqual(scenario.commands, ['update']);
+      assert.equal(JSON.parse(fs.readFileSync(scenario.settingsFile, 'utf8')).enabledPlugins[github], current);
+      assert.ok(plan.items[0].changes.some(change => change.code === 'plugin-preserve-' + from));
+      const labels = { enabled: '启用', disabled: '停用', unset: '未声明' };
+      const preview = describePlan(plan);
+      const text = describeRun(createRunPresentation(plan).result(result));
+      assert.ok(preview.includes(labels[from]), preview);
+      assert.ok(text.includes(labels[from]) && text.includes(labels[to]), text);
+      if (initial !== current) assert.match(text, /部分完成.*恢复/s);
+      assert.doesNotMatch(preview + text, /原因未知/);
+      assert.equal(result.state, initial === current ? 'done' : 'partial');
+      assert.deepEqual(result.items[0].effects, [
+        { state: 'done', code: 'plugin-updated', detail: github },
+        initial === current
+          ? { state: 'done', code: 'plugin-preserved-' + from, detail: github }
+          : { state: 'failed', code: `plugin-activation-${from}-to-${to}` },
+      ]);
+    });
+
+test('插件声明在派发前改变时不更新', async testContext => {
+  const scenario = await pluginScenario(testContext, () => fail());
+  scenario.addMarket();
+  scenario.install(github, false);
+  const plan = await scenario.plan(github);
+  scenario.setEnabled(github, undefined);
+  const result = await scenario.ccw.apply(plan.id);
+  assert.deepEqual(scenario.commands, []);
+  assert.deepEqual(result.items[0].effects, [{ state: 'failed', code: 'target-changed' }]);
+});
+
+test('更新已核实后声明发生变化，批末改记部分完成并保留现场', async testContext => {
+  const scenario = await pluginScenario(testContext, () => ok());
+  scenario.addMarket();
+  scenario.install(github, false);
+  const result = await scenario.ccw.apply((await scenario.plan(github)).id, undefined, event => {
+    if (event.kind === 'checked' && event.result.state === 'done') scenario.setEnabled(github, true);
+  });
+  assert.deepEqual(scenario.commands, ['update']);
+  assert.equal(JSON.parse(fs.readFileSync(scenario.settingsFile, 'utf8')).enabledPlugins[github], true);
+  assert.equal(result.state, 'partial');
+  assert.deepEqual(result.items[0].effects.at(-1), { state: 'failed', code: 'plugin-activation-disabled-to-enabled' });
+});
+
+test('非法声明在计划时阻止更新，更新后出现时保留已核实的更新效果', async testContext => {
+  const scenario = await pluginScenario(testContext, () => {
+    scenario.setEnabled(github, null);
+    return ok();
+  });
+  scenario.addMarket();
+  scenario.install(github, 'false');
+  const inspected = (await scenario.ccw.inspect()).items.find(item => item.id === 'plugin:' + github);
+  assert.equal(inspected.problem, 'invalid-plugin-activation');
+  assert.ok(!inspected.facts.some(fact => fact.code === 'declared-disabled'));
+  assert.equal((await scenario.plan(github)).items[0].problem, 'invalid-plugin-activation');
+  scenario.setEnabled(github, false);
+  const result = await scenario.ccw.apply((await scenario.plan(github)).id);
+  assert.deepEqual(scenario.commands, ['update']);
+  assert.equal(result.state, 'partial');
+  assert.deepEqual(
+    result.items[0].effects.map(effect => effect.code),
+    ['plugin-updated', 'invalid-plugin-activation'],
+  );
+});
+
+for (const failure of ['receipt-lost', 'plugin-command-failed', 'plugin-not-ready'])
+  test(`更新插件缺少成功证据时不凭旧文件报告完成 ${failure}`, async testContext => {
+    const scenario = await pluginScenario(testContext, () => {
+      if (failure === 'receipt-lost') throw new Error(failure);
+      if (failure === 'plugin-command-failed') return fail();
+      fs.rmdirSync(installPath);
       return ok();
     });
     scenario.addMarket();
-    scenario.install(github, false);
+    const installPath = scenario.install(github, false);
     const result = await scenario.ccw.apply((await scenario.plan(github)).id);
-    assert.deepEqual(scenario.commands, lost ? ['update'] : ['update', 'enable']);
-    assert.equal(result.items[0].state, lost ? 'failed' : 'partial');
-    assert.deepEqual(
-      result.items[0].effects.filter(effect => effect.state === 'done').map(effect => effect.code),
-      lost ? [] : ['plugin-updated'],
-    );
-  }
-});
+    assert.deepEqual(scenario.commands, ['update']);
+    assert.equal(result.state, 'failed');
+    assert.deepEqual(result.items[0].effects, [{ state: 'failed', code: failure }]);
+  });
 
 test('Claude 身份核验期间插件被外部装好时保留现场', async testContext => {
   let applying = false;

@@ -44,7 +44,7 @@ internal static class ConPtyTest
         int written;
         Check(WriteFile(input, bytes, bytes.Length, out written, IntPtr.Zero) && written == bytes.Length, "write input");
     }
-    // conhost 重绘会在文本之间插入 SGR 颜色码；匹配前剥离，位置按剥离后的缓冲计
+    // 匹配前移除 SGR 颜色码
     private static string Buffer()
     {
         lock (Sync) return Regex.Replace(Output.ToString(), "\x1B\\[[0-9;]*m", "");
@@ -83,7 +83,9 @@ internal static class ConPtyTest
             if (args.Length != 3) throw new ArgumentException("Expected node executable, fixture path and scenario");
             Check(CreatePipe(out inRead, out inWrite, IntPtr.Zero, 0), "create input pipe");
             Check(CreatePipe(out outRead, out outWrite, IntPtr.Zero, 0), "create output pipe");
-            int result = CreatePseudoConsole(new Coord { X = (short)(args[2] == "narrow" ? 40 : 120), Y = (short)(args[2] == "narrow" ? 16 : 30) }, inRead, outWrite, 0, out console);
+            bool narrow = args[2] == "narrow" || args[2] == "groups" || args[2] == "notes" || args[2] == "progress";
+            Coord dimensions = narrow ? new Coord { X = 40, Y = 16 } : new Coord { X = 120, Y = 30 };
+            int result = CreatePseudoConsole(dimensions, inRead, outWrite, 0, out console);
             if (result != 0) Marshal.ThrowExceptionForHR(result);
             CloseHandle(inRead); inRead = IntPtr.Zero;
             CloseHandle(outWrite); outWrite = IntPtr.Zero;
@@ -104,11 +106,16 @@ internal static class ConPtyTest
 
 
             if(args[2]=="home") {
-              WaitFor("██████",5000);
-              WaitFor("Designed By AMIRC",5000);
-              WaitFor("当前环境状态",5000);
+              WaitFor("CCW",5000);
+              WaitFor("Claude Code Workpack",5000);
               WaitFor("安装配置",5000);
+              WaitFor("只读查看安装与配置",5000);
+              WaitFor("Esc 退出",5000);
+              if(!Regex.IsMatch(Buffer(), @"v\d+\.\d+\.\d+")) throw new Exception("Missing package version");
+              foreach(string hidden in new [] { "██████", "Designed By", "当前环境状态", "主目录", "Node ", "══", "╔" })
+                if(Buffer().Contains(hidden)) throw new Exception("Unexpected home content: " + hidden);
               Send(inWrite,"\x1b[B\r");
+              WaitFor("系统 Windows",5000);
               WaitFor("返回主菜单",5000);
               Send(inWrite,"\r");
               WaitFor("安装配置",5000);
@@ -117,29 +124,74 @@ internal static class ConPtyTest
             } else if(args[2]=="narrow") {
               WaitFor("Claude Code Workpack",5000);
               WaitFor("安装配置",5000);
+              WaitFor("退出程序",5000);
+              WaitFor("Esc 退出",5000);
+              Send(inWrite,"\x1b[F"); WaitFor("› 退出程序",5000);
               Send(inWrite,"\x1b"); WaitFor("NARROW_DONE",5000);
             } else if(args[2]=="inspection") {
               WaitFor("FIRST_ENTRY",5000);
               if(Buffer().Contains("LAST_ENTRY")) throw new Exception("Inspection did not paginate");
               Send(inWrite,"\x1b[6~\x1b[6~\x1b[6~\x1b[6~"); WaitFor("LAST_ENTRY",5000);
-              Send(inWrite,"\x1b[5~\x1b[5~\x1b[5~\x1b[5~"); WaitFor("FIRST_ENTRY",5000);
+              Send(inWrite,"\x1b[5~"); WaitFor("FIRST_ENTRY",5000);
               Send(inWrite,"\r"); WaitFor("INSPECTION_DONE",5000);
             } else if(args[2]=="selection") {
-              foreach(string group in new [] { "── 基础配置", "── Plugins", "── Skills", "── 附加工具" }) WaitFor(group,5000);
+              foreach(string group in new [] { "基础配置", "Plugins", "Skills", "附加工具" }) WaitFor(group,5000);
               WaitFor("EMPTY",5000);
+              WaitFor("返回主菜单",5000);
+              WaitFor("P 预览",5000);
+              if(Buffer().Contains("╔") || Buffer().Contains("────")) throw new Exception("Decorative frame in selection");
               Send(inWrite," "); WaitFor("SINGLE",5000);
               Send(inWrite,"a"); WaitFor("ALL",5000);
+              WaitFor("取消全选",5000);
               for(int i=0;i<7;i++) Send(inWrite,"\x1b[B");
               Send(inWrite,"\r"); WaitFor("SELECTION_DONE",5000);
             } else if(args[2]=="settings") {
               WaitFor("安装配置",5000); Send(inWrite,"\r");
               WaitFor("默认语言",5000); WaitFor("输出风格",5000);
               Send(inWrite,"\x1b[B\r"); WaitFor("英文",5000);
-              Send(inWrite,"\x1b[B\r"); Thread.Sleep(150);
-              Send(inWrite,"\x1b[B\x1b[B\r"); WaitFor("确认安装",5000);
+              Send(inWrite,"\x1b[B\r"); WaitFor("查看变更 · 1 项",5000);
+              Send(inWrite,"p"); WaitFor("确认应用",5000);
               Send(inWrite,"\x1b"); WaitFor("输出风格",5000);
               Send(inWrite,"\x1b"); WaitFor("退出程序",5000);
               Send(inWrite,"\x1b"); WaitFor("SETTINGS_DONE",5000);
+            } else if(args[2]=="groups") {
+              WaitFor("安装配置",5000); Send(inWrite,"\r");
+              WaitFor("Enter 编辑",5000); Send(inWrite,"\r");
+              WaitFor("技能分组",5000); Send(inWrite,"\x1b[B");
+              WaitFor("Enter 展开",5000); Send(inWrite," ");
+              WaitFor("extra-1",5000); WaitFor("PgUp/PgDn",5000);
+              WaitFor("确认其他技能 · 1 项",5000); WaitFor("放弃修改，返回分组",5000);
+              WaitFor("P 确认",5000); WaitFor("Esc 放弃",5000);
+              if(Buffer().Contains("extra-36")) throw new Exception("Long menu did not paginate");
+              Send(inWrite,"\x1b[6~"); WaitFor("› [ ] extra-",5000);
+              Send(inWrite,"\x1b[5~"); WaitFor("extra-1 ",5000);
+              Send(inWrite,"\x1b[F"); WaitFor("–36/36",5000);
+              Send(inWrite,"\x1b[H"); WaitFor("extra-1 ",5000);
+              Send(inWrite,"\r"); WaitFor("0 项",5000);
+              Send(inWrite,"\x1b"); WaitFor("技能分组",5000);
+              Send(inWrite,"\r"); WaitFor("确认其他技能 · 1 项",5000);
+              Send(inWrite," "); WaitFor("0 项",5000);
+              Send(inWrite,"P"); WaitFor("确认选择 · 1 个技能",5000);
+              Send(inWrite,"p"); WaitFor("查看变更 · 1 项",5000);
+              Send(inWrite,"P"); WaitFor("确认应用",5000);
+              Send(inWrite,"p\x1b"); WaitFor("查看变更",5000);
+              Send(inWrite,"\x1b"); WaitFor("退出程序",5000);
+              Send(inWrite,"\x1b"); WaitFor("GROUPS_DONE",5000);
+            } else if(args[2]=="notes") {
+              WaitFor("FIRST_NOTE",5000); WaitFor("←→",5000);
+              WaitFor("PgUp/PgDn",5000); WaitFor("查看变更",5000); WaitFor("返回主菜单",5000);
+              Send(inWrite,"\x1b[C"); WaitFor("SECOND_NOTE",5000);
+              Send(inWrite,"\x1b[D"); WaitFor("FIRST_NOTE",5000);
+              Send(inWrite,"\x1b[6~ "); WaitFor("ITEM_SELECTED",5000);
+              Send(inWrite,"\x1b[F\r"); WaitFor("NOTES_DONE",5000);
+            } else if(args[2]=="progress") {
+              WaitFor("执行进度",5000); WaitFor("FIRST_ITEM",5000);
+              WaitFor("PgUp/PgDn",5000); WaitFor("Ctrl+C",5000);
+              Send(inWrite,"\x1b[F"); WaitFor("LAST_ITEM",5000); WaitFor("安装失败",5000);
+              Send(inWrite,"\x1b[H"); WaitFor("FIRST_ITEM",5000);
+              Send(inWrite,"\x03"); WaitFor("运行结果 · 部分完成",5000);
+              Send(inWrite,"\x1b[F"); WaitFor("LAST_ITEM",5000);
+              Send(inWrite,"\r"); WaitFor("PROGRESS_DONE",5000);
             } else if(args[2]=="form") {
               WaitFor("FORM_INPUT",5000);
               WaitFor("默认模型：",5000); WaitFor("Fable   ：",5000);

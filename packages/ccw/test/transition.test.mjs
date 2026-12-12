@@ -2,12 +2,12 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { confirmation, transition } from '../dist/transition.js';
 
-// 内存闭包矩阵：Module 独占派发、回执、漂移与效果归属的分支，不经过文件系统
+// 验证状态转换规则
 const DRIFT = 'program-changed';
 const UNCONFIRMED = 'operation-unconfirmed';
 const CAPTURE_FAILED = 'program-installation-unconfirmed';
 
-/** 记录写入次数、取证和观察顺序，便于核对步骤效果 */
+/** 记录写入次数与核验顺序 */
 function harness() {
   const log = { started: 0, reported: [], writes: 0, captures: 0, observations: [] };
   const execution = signal => ({
@@ -22,7 +22,7 @@ function harness() {
   return { log, execution };
 }
 
-/** 按调用顺序给出观察结果；用尽后重复最后一项 */
+/** 依次返回预设的观察结果 */
 function world({ observations, write, preflight, captureProof, codes, effects, satisfied, omitKeptEffect }) {
   const { log, execution } = harness();
   let index = 0;
@@ -61,13 +61,13 @@ const run = async (scenario, signal) => {
   await scenario.work.run(scenario.execution(signal));
   return { ...scenario.work.result(), log: scenario.log };
 };
-/** 执行并读取步骤结果；run 本身不返回结果 */
+/** 执行步骤并读取结果 */
 const runWork = async (work, execution) => {
   await work.run(execution);
   return work.result();
 };
 
-// 未派发：已满足与漂移
+// 验证写入前的状态判断
 test('已满足：不派发，以 kept 效果完成', async () => {
   const scenario = world({ observations: ['target'], satisfied: true });
   const { complete, effects, problems, log } = await run(scenario);
@@ -144,7 +144,7 @@ test('两个执行请求同时读到可派发时只写入一次', async () => {
   assert.deepEqual(work.result(), { complete: true, effects: [effect], problems: [] });
 });
 
-// 派发后：事实、回执与漂移
+// 核对写入后的状态和回执
 test('派发后事实达标：以 done 效果完成，进度只报一次', async () => {
   const scenario = world({ observations: ['before', 'target'] });
   const { complete, effects, problems, log } = await run(scenario);
@@ -224,7 +224,7 @@ test('写入抛错且事实未达标：问题码取抛出的码', async () => {
   assert.deepEqual(problems, ['lost-receipt']);
 });
 
-// 捕获证明
+// 验证独立取证
 test('写入后的捕获正常返回 undefined，仍可确认目标事实', async () => {
   const scenario = world({ observations: ['before', 'target'], captureProof: () => undefined });
   const { complete, log } = await run(scenario);
@@ -302,7 +302,7 @@ test('捕获证明超时后观察也报错，保留取证超时', async () => {
   assert.equal(log.writes, 1);
 });
 
-// 回退与复核
+// 验证回退与复核
 for (const [label, observations, satisfied, codes, problems, writes] of [
   ['免写后回退使用指定码', ['target', 'before'], true, { reverted: 'target-changed' }, ['target-changed'], 0],
   ['免写后回退沿用漂移码', ['target', 'before'], true, {}, [DRIFT], 0],
@@ -335,7 +335,7 @@ test('派发前检查抛出的问题码原样成为阻止原因', async () => {
   assert.deepEqual({ complete, problems }, { complete: false, problems: ['invalid-settings'] });
 });
 
-// 只核验的步骤
+// 验证只读步骤
 for (const effects of [undefined, [{ state: 'done', code: 'program-ready' }]])
   test(`确认步骤通过后不派发 · ${effects ? '报告效果' : '无效果可报告'}`, async () => {
     const { log, execution } = harness();

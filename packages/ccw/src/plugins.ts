@@ -7,13 +7,7 @@ import { jsonFingerprint, frozenJsonWork, jsonField } from './frozen-json.js';
 import { transition } from './transition.js';
 import { sequence, step, diagnoseVerificationException } from './work.js';
 const names = Object.keys(PLUGIN_SPECS);
-/**
- * 管理目录内插件的安装，以及本机用户级插件的启用声明
- *
- * @remarks 安装使用绑定的 Claude 命令，拒绝同名市场来源冲突，不管理访问令牌
- * 完成须确认文件和启用声明；更新还须命令成功退出
- * 停用只写设置并保留文件，不依赖 Claude 命令
- */
+/** 管理插件安装和用户启用状态 */
 export function createPluginsDomain(ctx: Context): Domain {
   return {
     async inspect() {
@@ -37,13 +31,14 @@ export function createPluginsDomain(ctx: Context): Domain {
         };
         try {
           if (settings.status === 'rejected') throw settings.reason;
-          const enabled = jsonField(declarations, [name]);
-          item.canUninstall = enabled === true;
-          if (enabled !== undefined) facts.push({ code: enabled === true ? 'declared-enabled' : 'declared-disabled' });
+          const isEnabled = enabledDeclaration(declarations, name);
+          item.canUninstall = isEnabled === true;
+          if (isEnabled !== undefined)
+            facts.push({ code: isEnabled === true ? 'declared-enabled' : 'declared-disabled' });
           if (installed.status === 'rejected') throw installed.reason;
           const records = userPluginRecords(registrations, name);
-          if (!item.canInstall && enabled === undefined && !records.length) continue;
-          item.canUninstall ||= enabled === undefined && records.length > 0;
+          if (!item.canInstall && isEnabled === undefined && !records.length) continue;
+          item.canUninstall ||= isEnabled === undefined && records.length > 0;
           if (item.canInstall) {
             const current = await installationStatus(ctx, records);
             facts.unshift({ code: current.ready ? 'plugin-installed' : 'plugin-not-installed' });
@@ -66,14 +61,14 @@ export function createPluginsDomain(ctx: Context): Domain {
     },
   };
 }
-/** 停用只修改启用声明，保留插件文件与市场 */
+/** 停用插件并保留文件和市场 */
 async function disablePlugin(ctx: Context, name: string) {
-  const enabled = await readEnabled(ctx, name);
-  const records = enabled === undefined ? userPluginRecords(await installedPlugins(ctx), name) : undefined;
-  if (enabled !== true && !records?.length) throw new Error('no-connection');
+  const isEnabled = await readEnabled(ctx, name);
+  const records = isEnabled === undefined ? userPluginRecords(await installedPlugins(ctx), name) : undefined;
+  if (isEnabled !== true && !records?.length) throw new Error('no-connection');
   return frozenJsonWork(ctx, {
     file: ctx.settingsFile,
-    fields: [{ path: ['enabledPlugins', name], before: jsonFingerprint(enabled), value: false }],
+    fields: [{ path: ['enabledPlugins', name], before: jsonFingerprint(isEnabled), value: false }],
     changes: [{ code: 'plugin-disable', detail: name }, { code: 'keep-plugin-files' }],
     effect: { code: 'plugin-disabled' },
     ...(records
@@ -82,15 +77,15 @@ async function disablePlugin(ctx: Context, name: string) {
   });
 }
 
-/** 只给实际发出添加命令且已确认来源的条目记录共享市场效果 */
+/** 记录已核验的市场添加操作 */
 async function prepareMarketplace(ctx: Context, claude: ClaudeCommand, checkTarget: () => Promise<void>) {
-  const hadMarket = await marketplace(ctx);
+  const wasMarketplacePresent = await marketplace(ctx);
   return transition({
-    changes: hadMarket ? [] : [{ code: 'marketplace-add' }],
+    changes: wasMarketplacePresent ? [] : [{ code: 'marketplace-add' }],
     observe: () => marketplace(ctx),
-    satisfied: present => present,
-    intact: () => !hadMarket,
-    done: present => present,
+    satisfied: isPresent => isPresent,
+    intact: () => !wasMarketplacePresent,
+    done: isPresent => isPresent,
     codes: { drift: 'marketplace-source-conflict', unconfirmed: 'marketplace-add-failed' },
     effects: { done: { code: 'marketplace-added' } },
     write: () =>
@@ -107,7 +102,7 @@ async function prepareMarketplace(ctx: Context, claude: ClaudeCommand, checkTarg
   });
 }
 
-/** 核实安装或更新后才允许启用，保留前一条命令已确认的效果 */
+/** 首次安装时启用插件，更新时核对原状态 */
 async function prepareInstall(ctx: Context, name: string, claude: ClaudeCommand): Promise<Prepared> {
   const before = await observe(ctx, name);
   const verb = before.installation.ready ? 'update' : 'install';
@@ -119,15 +114,12 @@ async function prepareInstall(ctx: Context, name: string, claude: ClaudeCommand)
     detail: name,
   } as const;
   let installationProof: { readonly stamp: string } | { readonly problem: string } | undefined;
-  const sendPluginCommand = (command: string, guard: () => Promise<void>) =>
-    claude.write(['plugin', command, name, '--scope', 'user'], 'plugin-command-failed', {
-      guard: async () => {
-        if (!(await marketplace(ctx))) throw new Error('marketplace-source-conflict');
-        await guard();
-      },
-    });
   const install = step(
-    [{ code: verb === 'update' ? 'plugin-update' : 'plugin-install', detail: name }, { code: 'new-session-required' }],
+    [
+      { code: verb === 'update' ? 'plugin-update' : 'plugin-install', detail: name },
+      ...(verb === 'update' ? [{ code: `plugin-preserve-${before.activation}` }] : []),
+      { code: 'new-session-required' },
+    ],
     async attempt => {
       if (attempt.phase === 'pending') {
         await checkTarget();
@@ -140,11 +132,20 @@ async function prepareInstall(ctx: Context, name: string, claude: ClaudeCommand)
       const current = await observe(ctx, name);
       if (current.installation.stamp !== installationProof.stamp)
         return { state: 'blocked', problem: 'target-changed' };
-      if (current.enabled !== true) return { state: 'blocked', problem: receipt.failure ?? 'plugin-not-ready' };
-      return { state: 'complete', effects: [installed, { state: 'done', code: 'plugin-ready', detail: name }] };
+      if (verb === 'install' && current.activation !== 'enabled')
+        return { state: 'blocked', problem: receipt.failure ?? 'plugin-not-ready' };
+      if (verb === 'update' && current.activation !== before.activation)
+        return { state: 'blocked', problem: `plugin-activation-${before.activation}-to-${current.activation}` };
+      const code = verb === 'install' ? 'plugin-ready' : `plugin-preserved-${before.activation}`;
+      return { state: 'complete', effects: [installed, { state: 'done', code, detail: name }] };
     },
     async (_signal, verify) => {
-      const receipt = await sendPluginCommand(verb, checkTarget);
+      const receipt = await claude.write(['plugin', verb, name, '--scope', 'user'], 'plugin-command-failed', {
+        guard: async () => {
+          if (!(await marketplace(ctx))) throw new Error('marketplace-source-conflict');
+          await checkTarget();
+        },
+      });
       if (receipt.kind === 'not-sent') return { receipt };
       let installation;
       try {
@@ -153,41 +154,36 @@ async function prepareInstall(ctx: Context, name: string, claude: ClaudeCommand)
         installationProof = { problem: diagnoseVerificationException(receipt, error) };
         return { receipt };
       }
-      // 旧文件本来就存在，更新还需本次命令的正常回执
+      // 核对本次更新回执
       if (!installation.ready || (verb === 'update' && receipt.failure !== null)) return { receipt };
       installationProof = { stamp: installation.stamp };
-      const effects = [installed];
-      if (verb === 'update' && before.enabled !== true) {
-        try {
-          const enabled = await verify(() => readEnabled(ctx, name));
-          if (enabled !== true) {
-            const enableReceipt = await sendPluginCommand('enable', async () =>
-              unchanged(await observe(ctx, name), { enabled, installation }),
-            );
-            return { receipt: enableReceipt, effects };
-          }
-        } catch (error) {
-          return { receipt: { kind: 'not-sent', failure: errorCode(error) }, effects };
-        }
-      }
-      return { receipt, effects };
+      return { receipt, effects: [installed] };
     },
   );
   return { ...sequence([market, install]), action: verb };
 }
-/** 同时观察用户启用声明与实际安装，供转换核对漂移 */
+/** 读取启用声明和安装状态 */
 async function observe(ctx: Context, name: string) {
-  return { enabled: await readEnabled(ctx, name), installation: await observeInstallation(ctx, name) };
+  const isEnabled = await readEnabled(ctx, name);
+  const activation = isEnabled === undefined ? 'unset' : isEnabled ? 'enabled' : 'disabled';
+  return { activation, installation: await observeInstallation(ctx, name) };
 }
-/** 读取单个插件的启用声明，保留未设置与 false 的区别 */
+/** 区分未声明与明确停用 */
+function enabledDeclaration(declarations: Readonly<Record<string, unknown>>, name: string) {
+  const value = jsonField(declarations, [name]);
+  if (value !== undefined && typeof value !== 'boolean') throw new Error('invalid-plugin-activation');
+  return value;
+}
+/** 读取当前插件的用户级声明 */
 async function readEnabled(ctx: Context, name: string) {
-  return jsonField(await json(ctx.machine, ctx.settingsFile), ['enabledPlugins', name]);
+  const settings = await json(ctx.machine, ctx.settingsFile);
+  return enabledDeclaration(object(settings.enabledPlugins), name);
 }
-/** 读取安装登记，缺失文件按空登记处理 */
+/** 读取插件安装登记 */
 async function installedPlugins(ctx: Context) {
   return object((await json(ctx.machine, path.join(ctx.claudeRoot, 'plugins/installed_plugins.json'))).plugins);
 }
-/** 验证安装记录的形状并保留用户级记录 */
+/** 校验并筛选用户级安装记录 */
 function userPluginRecords(registrations: Readonly<Record<string, unknown>>, name: string): readonly unknown[] {
   const value = jsonField(registrations, [name]);
   if (value !== undefined && !Array.isArray(value)) throw new Error('invalid-plugin-record');
@@ -195,11 +191,11 @@ function userPluginRecords(registrations: Readonly<Record<string, unknown>>, nam
     throw new Error('invalid-plugin-record');
   return (value ?? []).filter((record: unknown) => isObject(record) && record.scope === 'user');
 }
-/** 用当前用户级记录及其实际目录核验安装状态 */
+/** 核对安装记录与实际目录 */
 async function observeInstallation(ctx: Context, name: string) {
   return installationStatus(ctx, userPluginRecords(await installedPlugins(ctx), name));
 }
-/** 将安装记录与实际文件树共同纳入状态摘要 */
+/** 计算安装记录和文件树的合并摘要 */
 async function installationStatus(ctx: Context, records: readonly unknown[]) {
   const files = [];
   for (const record of records) {
@@ -211,7 +207,7 @@ async function installationStatus(ctx: Context, records: readonly unknown[]) {
     ready: records.length > 0 && files.every(stamp => stamp !== null),
   };
 }
-/** 核对已知市场的仓库身份，缺失时返回 false */
+/** 核验插件市场的仓库身份 */
 async function marketplace(ctx: Context) {
   const value = (await json(ctx.machine, path.join(ctx.claudeRoot, 'plugins/known_marketplaces.json')))[
     PLUGIN_MARKETPLACE.market

@@ -1,48 +1,79 @@
 # 开发与验证
 
-本文记录 CCW 的本地构建、检查、打包和验证方式。产品行为见[产品与执行合同](specs/operation-state-machine.md)，接入来源见[接入说明](integrations.md)，TypeScript 写法见 [CSU 规范](standards/typescript-csu.md)。
+[文档索引](README.md) · [选择测试](#按改动选择测试) · [准备发布](#发布候选检查)
 
 ## 环境
 
-CCW 需要 Node.js 22.20 或更高版本。仓库使用 npm workspaces；首次检出后在仓库根目录安装锁定依赖：
-
-```bash
-npm ci
-```
-
-## 常用命令
-
-| 命令 | 作用 |
-| --- | --- |
-| `npm run build` | 编译全部 workspace，并清空旧的 `dist` |
-| `npm start` | 从当前 `dist` 启动 CCW；修改源码后先构建 |
-| `npm run typecheck` | 检查 TypeScript 类型，不生成文件 |
-| `npm run lint` | 执行 ESLint，并将 warning 视为失败 |
-| `npm run format:check` | 检查 Prettier 格式，不修改文件 |
-| `npm test` | 重新构建并运行包内行为测试 |
-| `npm run check` | 依次执行类型、Lint、格式和全部包内测试 |
-| `npm run package:runtime` | 重新编译并在 `.scratch` 组装独立运行目录 |
-| `npm run test:runtime` | 使用已编译的 `dist` 验证独立运行包的依赖、资源、许可和真实启动场景 |
-
-普通改动至少运行 `npm run check`。修改打包、资源、依赖、入口或平台行为时，再运行：
-
-```bash
-npm run package:runtime
-npm run test:runtime
-```
-
-组装独立运行目录时，脚本从本地 npm 缓存离线安装生产依赖。首次验证前先在仓库根目录运行 `npm ci`。
+在仓库根目录使用 Node.js 22.20 及以上版本。[远程技能](integrations.md#安装路径与隔离)需要 Git。
 
 ## 使用当前源码
 
-开发时可以直接运行：
+```bash
+npm ci          # 首次安装锁定依赖
+npm run build   # 清空 dist 并重新编译
+npm start       # 运行当前构建
+```
+
+修改源码后重新构建。
+
+## 常用命令
+
+运行 `npm run check` 完成前四项。改动打包、资源、依赖、入口或平台行为时，追加后两项。
+
+| 命令 | 用途 |
+| --- | --- |
+| `npm run typecheck` | 检查类型，不生成文件 |
+| `npm run lint` | 检查代码，警告也算失败 |
+| `npm run format:check` | 检查格式，不改写文件 |
+| `npm test` | 重建并运行全部包内测试 |
+| `npm run package:runtime` | 重建并在 `.scratch` 组装独立运行包 |
+| `npm run test:runtime` | 核对版本，用现有 `dist` 另建运行包，移动后验证 |
+
+两项运行包命令均从本地 npm 缓存离线安装生产依赖。
+
+## 按改动选择测试
+
+先跑专项测试，再做[完整检查](#常用命令)。验证插件更新和整批操作可运行以下命令。
 
 ```bash
 npm run build
-npm start
+node --test --test-timeout=120000 packages/ccw/test/plugin-stages.test.mjs packages/ccw/test/full-flow.test.mjs
 ```
 
-需要验证全局安装行为时，可在 PowerShell 中打包当前源码并安装生成的归档：
+| 改动 | 测试 |
+| --- | --- |
+| 设置 | [字段写入](../packages/ccw/test/settings-order.test.mjs) · [确认与取消](../packages/ccw/test/terminal-flow.test.mjs) · [预览脱敏](../packages/ccw/test/feedback.test.mjs) |
+| 插件与接入 | [启用状态](../packages/ccw/test/plugin-stages.test.mjs) · [文件保留](../packages/ccw/test/local-detach.test.mjs) |
+| 技能与 OfficeCLI | [分组预选](../packages/ccw/test/suite-menu.test.mjs) · [来源与目录冲突](../packages/ccw/test/skills.test.mjs) |
+| 技能重装 | [暂存与取消](../packages/ccw/test/skills-staging.test.mjs) · [链接、登记与恢复](../packages/ccw/test/skills-recovery.test.mjs) |
+| [执行流程](specs/operation-state-machine.md#执行架构) | [准备](../packages/ccw/test/preparation.test.mjs) · [计划失效](../packages/ccw/test/state-lifecycle.test.mjs) · [回执丢失](../packages/ccw/test/transition.test.mjs) · [结果判定](../packages/ccw/test/settle.test.mjs) |
+| 数据清理 | [删除范围与链接保护](../packages/ccw/test/cleanup.test.mjs) |
+| 组合与平台 | [同批依赖与失败隔离](../packages/ccw/test/full-flow.test.mjs) · [终端交互](../packages/ccw/test/terminal-conpty.test.mjs) |
+
+## 测试边界
+
+- **行为测试** 通过 `Ccw` 操作临时文件，模拟外部命令。外部服务需另行验证。
+- **终端测试** 在 Windows 上用 ConPTY 验证交互。
+- **运行包测试** 移动到含中文和空格的目录，核对入口、依赖和许可证。验证启动、设置、全部随包技能、CCometixLine 和 OfficeCLI。
+
+**macOS 和 Linux 尚未原生验证技能重装与恢复。** 原生验收时检查真实挂载点、链接和跨卷操作。
+
+1. 隔离用户主目录、Claude 配置根和共享目录。
+2. 比对预览名单和实际写入的成员。
+3. 模拟第二个成员移出后失败或取消，再单独模拟登记未落盘。
+4. 核对恢复位置，确认未选成员、共享文件和锁保持原样。
+
+## 验证文档
+
+[Prettier](../.prettierignore) 排除 Markdown，需单独检查。
+
+- 从[根 README](../README.md) 打开新页面，检查路径大小写、锚点、表格和代码块。
+- 用“动作＋对象”写步骤，同一规则只写全一次。核对命令、路径和状态，同步[执行规则](specs/operation-state-machine.md)与测试。
+- 维护当前行为和可复现的验证步骤。将旧版研究资料、发布记录和测试日志单独归档。
+
+## 验证全局安装
+
+**以下命令会替换全局 CCW，不发布版本。**
 
 ```powershell
 New-Item -ItemType Directory -Force .scratch | Out-Null
@@ -50,33 +81,12 @@ $archive = npm pack ./packages/ccw --pack-destination .scratch | Select-Object -
 pnpm add --global --force (Join-Path .scratch $archive)
 ```
 
-使用 npm 全局安装时，将最后一行替换为：
-
-```powershell
-npm install --global --force (Join-Path .scratch $archive)
-```
-
-打包和本地安装不会发布版本。重新安装后关闭旧 CCW 窗口，再运行 `ccw`。
-
-## 测试边界
-
-- 行为测试通过 `Ccw` Interface、Machine 测试 Adapter 和少量纯 Module 测试覆盖正常流程、取消、漂移、回执丢失与失败隔离
-- Windows 终端交互使用 ConPTY 做原生验证
-- macOS 和 Linux 的程序路径与安装流程目前主要通过平台模拟覆盖，不能代替原生环境验收
-- 独立运行包测试排除开发依赖，核对生产资源与许可证，并运行 CCometixLine、设置、随包 Skill 和 OfficeCLI 场景
-- 测试通过证明相应场景与断言成立，不自动证明第三方服务可用、所有平台等价或上游行为未变化
+使用 npm 时，最后一行换成 `npm install --global --force (Join-Path .scratch $archive)`。关闭旧窗口，重新运行 `ccw`。
 
 ## 发布候选检查
 
-准备新版本时按以下顺序核对：
-
-1. 根包、CCW 包和 `package-lock.json` 中的版本一致
-2. 核对运行产物的 `ccw --version` 和 `ccw --help`。版本应与产物的包清单一致
-3. `npm run check` 通过，且没有被忽略的失败或意外跳过
-4. `npm run package:runtime` 与 `npm run test:runtime` 通过
-5. 从干净提交运行 `npm pack --workspace @hit-sudomaker/ccw --pack-destination <产物目录>`，核对实际归档中只有预期的 `dist`、`assets`、README、LICENSE 和包清单，记录提交与 SHA-512 SRI
-6. 将该归档安装到独立目录，通过安装后的 `ccw --version` 和 `ccw --help` 核对入口与版本。发布这份通过验证的归档，再回读固定版本的 `dist.integrity` 并比对
-7. 文档中的仓库内链接保持相对，来源事实和产品行为各自更新在权威页面
-8. 平台或外部接入缺少真实验收时，在发布说明中明确限制
-
-本地检查通过不等于上游 CSU 已对 TypeScript 给出 `Clean`。作者仍需按 [TypeScript CSU 规范](standards/typescript-csu.md)人工核对名称含义、注释、Interface 合同和证据边界。
+1. 同步根包、CCW 包和 `package-lock.json` 的版本。
+2. 完成[代码与运行包检查](#常用命令)、[作者核验](standards/typescript-csu.md#7-作者核验)和[文档检查](#验证文档)。排查失败与意外跳过，列明未实测的平台和接入。
+3. 从干净提交运行 `npm pack --workspace @hit-sudomaker/ccw --pack-destination <产物目录>`。核对 `dist`、`assets`、README、LICENSE 和包清单，记录提交与 SHA-512 SRI。
+4. 在独立目录安装该归档，核对 `ccw --version` 和 `ccw --help`。检查包内 README 的文档链接是否指向 GitHub。
+5. 发布已验证的同一归档。比对固定版本的 `dist.integrity` 和记录的 SRI，确认 `latest` 指向预期版本。

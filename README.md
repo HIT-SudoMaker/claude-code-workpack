@@ -1,90 +1,83 @@
 # CCW
 
-CCW 集中管理 Claude Code 及其常用接入。安装、更新、移除或清理前先展示变更，确认后执行，再根据实际目标核验结果。
+在终端管理 Claude Code、插件、技能和本地接入。每次变更先预览，确认后执行并核验。
 
 ## 安装与启动
 
-CCW 需要 Node.js 22.20 或更高版本，支持 Windows、macOS 和 Linux。安装程序与扩展时需要网络连接。
+支持 Windows、macOS 和 Linux，需 Node.js 22.20 及以上版本。安装程序和扩展需联网，远程技能还需 Git。
 
 ```bash
 npm install -g @hit-sudomaker/ccw
 ccw
 ```
 
-运行 `ccw --version` 查看当前版本。使用源码时请参阅[开发与验证](docs/development.md#使用当前源码)。
-
-## 工作方式
-
-```text
-检查当前状态 → 准备变更 → 用户确认 → 执行一次 → 根据实际状态核验
-                               Ctrl+C 只停止后续写入，不回滚已发生效果
-```
-
-检查和计划准备只读取受管目标。CCW 根据目标状态核验结果。目标在预览后发生变化时，对应步骤会停止，已经发生的变更会保留。
+首次运行可选 **检查状态**，只读查看工具、模型和配置路径。
 
 ## 使用菜单
 
-| 菜单     | 用途                                   |
-| -------- | -------------------------------------- |
-| 安装配置 | 安装或更新所选项目，编辑模型和偏好设置 |
-| 检查状态 | 查看安装状态、模型字段和配置路径       |
-| 移除程序 | 移除受管程序或解除所选接入             |
-| 清理数据 | 按类别清理 Claude 数据                 |
-| 退出程序 | 关闭 CCW                               |
+| 任务 | 操作 |
+| --- | --- |
+| 安装或更新 | “安装配置”中按空格勾选，按 `P` 预览，核对后选“确认应用” |
+| 修改模型、语言或输出风格 | “安装配置”中按 `Enter` 编辑，`Tab` 切换字段 |
+| 卸载程序或停用接入 | 在“移除程序”中勾选项目 |
+| 永久删除数据 | 关闭 Claude Code，进入“清理数据”，核对[删除范围](#移除与数据清理) |
 
-在“安装配置”中勾选需要更新的程序或扩展，再查看实际变更。已有的有效模型连接、语言和输出风格会直接复用，需要修改时可进入对应设置项。“检查状态”会显示默认模型、Fable、Opus、Sonnet 和 Haiku，未设置的字段标为“未配置”。
+`↑↓` 移动，`A` 全选或取消全选，`Esc` 返回。长预览用 `PgUp` 和 `PgDn` 翻页。预览默认选中“返回修改”。
 
-方向键移动，空格勾选，`A` 全选或取消全选，`Enter` 确认，`Esc` 返回。长页面可用 `PgUp` 和 `PgDn` 翻页。
+**只改语言或输出风格也可能改变权限。** 安装、更新 Claude Code 或编辑设置时，CCW 会切换到 `stable` 通道，保留已有权限值。若权限字段缺失，补入的默认值会跳过大多数权限询问和危险模式确认。请核对预览顶部的[权限影响](docs/integrations.md#设置与默认值)。
 
 ## 管理内容
 
-- **Claude Code**通过 npm 安装当次 `stable` 版本，即使已装版本更高。可配置模型连接、语言和输出风格。
-- **Plugins**包括 Code Simplifier、Frontend Design、GitHub、Context7、MCP Server Dev、Skill Creator 和 Serena。
-- **Skills**包括 Matt Pocock 主组、HIT-SudoMaker/SSRE2 和随包的 AMIRC Research Skill。
-- **额外工具**包括 OfficeCLI 与配套 Skill，以及 CCometixLine 与主状态栏。
+- **Claude Code** 安装 npm 的 `stable` 版本，可能覆盖本机更高版本。
+- **插件** Code Simplifier、Frontend Design、GitHub、Context7、MCP Server Dev、Skill Creator、Serena。
+- **技能** Matt Pocock、HIT-SudoMaker/SSRE2、随包的 AMIRC Research。
+- **附加工具** OfficeCLI 及配套技能、CCometixLine 及主状态栏。
 
-GitHub、Context7 和 Serena 通过 Claude 插件接入。服务连接与登录请在 Claude 中检查。上游来源、安装方式和配置位置见[接入说明](docs/integrations.md)。
+## 选择技能
 
-安装或更新 Claude Code 后，CCW 将自动更新通道设为 `stable`，保留已有权限设置。缺失时会补入 `bypassPermissions` 和 `skipDangerousModePermissionPrompt`，分别绕过权限检查和跳过危险模式确认。API 密钥确认及其他首次使用提示由 Claude 处理。
+**SSRE2** 整套安装 Design 和 Review。**Matt Pocock** 默认只装主组。安装页全选也不会加入其他成员。
+
+1. 选中 Matt Pocock，按 `Enter` 打开分组。
+2. 展开“其他技能”，按空格调整成员。首次只预选已登记且在用的成员。只装其他技能时，取消主组。
+3. 按 `P` 逐层确认，`Esc` 放弃当前页修改。清空后确认会取消勾选 Matt。
+4. 回到安装页，按 `P` 核对套件数、成员名单和每项操作。
+
+已核实归属的入口即使版本相同，也会先移出再安装。保留未选成员、手写技能、本地改动和共享目录。遇到问题时可[恢复旧版或补登记](docs/integrations.md#套件选择与失败恢复)。
+
+## 工作方式
+
+- **保护凭据** 预览只显示操作。首次登录和 API 密钥确认由 Claude 处理。
+- **更新插件** 保留原启用状态。若状态改变，显示“部分完成”和前后状态，由你决定是否恢复。登录和服务连接请在 Claude 中检查。
+- **停止操作** 遇到冲突时停止相关步骤。执行中按 `Ctrl+C` 停止后续写入，已完成的变更不会回滚。
 
 ## 移除与数据清理
 
-“移除程序”可逐项解除当前用户的 Claude 接入，包括手写或通过其他工具安装的内容。
+**移除程序** 保留会话和个人文件，也可单独解除接入。
 
-| 选中的接入 | 确认后的变化 |
+| 选中项 | 确认后 |
 | --- | --- |
-| Skill 或自定义命令 | 将所选入口原样移至预览中的保留位置。默认在 `~/.ccw/disabled`，跨盘时使用配置所在磁盘的 `.ccw-disabled`，链接只移动链接本身 |
-| 用户级 MCP | 删除用户配置中该名称的 `mcpServers` 注册，保留项目级配置和服务程序 |
-| 用户级插件 | 在 `enabledPlugins` 中停用所选插件，保留安装文件和市场记录 |
+| 技能或自定义命令 | 移到预览中的[保留位置](docs/integrations.md#本地接入)，通常为 `~/.ccw/disabled/`。链接只移动入口 |
+| 用户级 MCP | 删除整条注册，保留项目级注册和服务程序 |
+| 插件 | 停用，保留文件和市场记录 |
+| 模型连接 | 删除连接字段、凭据和凭据助手 |
 
-解除模型连接时，相关的 API 凭据和凭据助手也会被移除。
-
-更新 Skill 来源时，CCW 会先核对归属和内容，再替换该来源的旧入口。手写 Skills、其他来源和本地修改会保留。
-
-“清理数据”可以选择缓存与日志、会话与历史记录、项目记忆、备份文件或运行数据。预览会列出路径、文件数、目录数和大小。**确认后，所选数据会被永久删除**；程序、配置、凭据、插件和 Skills 不在清理范围内。清理前请先关闭 Claude Code。
+**清理数据会永久删除所选内容。** 确认前核对路径、数量和大小。可清理缓存与日志、会话与历史记录、项目记忆、备份文件和运行数据。保留程序、配置、凭据、插件和技能。
 
 ## 命令行
 
 ```bash
 ccw                     # 打开菜单
-ccw --inspect           # 检查状态
-ccw --details           # 在菜单中显示诊断代码
-ccw --inspect --details # 显示检查详情
-ccw --version           # 查看 CCW 版本
+ccw --inspect           # 只读检查
+ccw --details           # 显示诊断码和检查页主目录
+ccw --inspect --details # 显示检查明细
+ccw --version           # 查看版本
 ccw --help              # 查看帮助
 ```
 
 ## 开发与文档
 
-在仓库根目录执行完整检查：
+[文档索引](docs/README.md) · [设计原则](docs/README.md#设计原则) · [运行源码](docs/development.md#使用当前源码) · [执行架构](docs/specs/operation-state-machine.md#执行架构) · [新增接入](docs/integrations.md#选择接入方式)
 
-```bash
-npm ci
-npm run check
-```
-
-本地运行、打包与平台测试范围见[开发与验证](docs/development.md)。其他维护资料按任务收录于[文档索引](docs/README.md)。
-
-交互设计参考了 [ZCF](https://github.com/UfoMiao/zcf)。本项目集成的工具与扩展归各自作者所有。
+交互设计参考 [ZCF](https://github.com/UfoMiao/zcf)。集成的工具与扩展归各自作者所有。
 
 [MIT](LICENSE) © HIT-SudoMaker

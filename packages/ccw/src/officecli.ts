@@ -2,6 +2,7 @@ import path from 'node:path';
 import { knownTitle, OFFICECLI_REPO_SLUG, OFFICE_INTEGRATION } from './management-catalog.js';
 import {
   readSkillSources,
+  verifySkillRoots,
   currentSkill,
   prepareSkillFiles,
   skillFilesStamp,
@@ -29,13 +30,7 @@ interface OfficeProgram {
   readonly channel: 'native' | 'manual';
   readonly binary: string;
 }
-/**
- * 管理 OfficeCLI 原生程序和配套技能
- *
- * @remarks 仅管理固定用户目录；按发布摘要及技能提交安装，摘要匹配时复用程序
- * 拒绝降级、来源不明或覆盖本地技能改动
- * 卸载移除程序并保留自有技能副本，不动其他技能和用户数据
- */
+/** 管理 OfficeCLI 程序和配套技能 */
 export function createOfficecli(ctx: Context): Domain {
   const directory = path.join(ctx.claudeRoot, 'skills', 'officecli');
   return {
@@ -65,18 +60,21 @@ export function createOfficecli(ctx: Context): Domain {
       const metadata = await readSkillSources(ctx);
       const before = await ctx.machine.treeStamp(directory);
       const record = metadata[directory];
-      const owned = ownsSkill(record, OFFICE_INTEGRATION.skill.repository, before);
+      const isOwned = ownsSkill(record, OFFICE_INTEGRATION.skill.repository, before);
+      if (selection.action !== 'uninstall' || isOwned) await verifySkillRoots(ctx);
       if (selection.action !== 'uninstall' && before !== null)
         checkSkillSource(record, OFFICE_INTEGRATION.skill.repository);
       if (selection.action === 'uninstall') {
         const operation = await prepareOfficeRemoval(ctx, program);
-        const detach = owned && before !== null ? await disableSkillEntry(ctx, directory, before, record) : work([]);
+        const detach = isOwned && before !== null ? await disableSkillEntry(ctx, directory, before, record) : work([]);
         const kept = confirmation([], () =>
           Promise.resolve(
-            before !== null && !owned ? [{ state: 'kept', code: 'unmatched-integration-kept', detail: directory }] : [],
+            before !== null && !isOwned
+              ? [{ state: 'kept', code: 'unmatched-integration-kept', detail: directory }]
+              : [],
           ),
         );
-        return { ...work([sequence([detach, operation]), kept]), skillDirectories: owned ? [directory] : [] };
+        return { ...work([sequence([detach, operation]), kept]), skillDirectories: isOwned ? [directory] : [] };
       }
       const operation = await prepareOfficeNative(ctx, program);
       const revision = await officeRevision(ctx, operation.targetVersion);
@@ -92,21 +90,22 @@ export function createOfficecli(ctx: Context): Domain {
         stamp: skillFilesStamp(files),
       };
       const target = { name: 'officecli', directory, stamp: before, sourceRecord: record };
-      if (before !== null && !owned && before !== source.stamp) throw new Error('local-edits-preserved');
+      if (before !== null && !isOwned && before !== source.stamp) throw new Error('local-edits-preserved');
       const skill =
         before === source.stamp
-          ? owned
+          ? isOwned
             ? currentSkill(ctx, 'officecli', directory, before)
             : repairSkillSource(ctx, target, source)
           : prepareSkillFiles(ctx, target, source);
       return {
         ...sequence([operation, skill]),
         action: operation.action ?? 'install',
+        skillDirectories: skill.skillDirectories ?? [directory],
       };
     },
   };
 }
-/** 验证受管原生程序的身份，冻结程序及已知更新残留 */
+/** 核验原生程序并记录更新残留 */
 async function prepareOfficeRemoval(ctx: Context, program?: OfficeProgram): Promise<Prepared> {
   if (program?.channel === 'manual') throw new Error('channel-not-supported');
   if (!program || program.channel !== 'native') throw new Error('program-not-installed');
@@ -124,7 +123,7 @@ async function prepareOfficeRemoval(ctx: Context, program?: OfficeProgram): Prom
   );
 }
 
-/** 固定原生程序的目标、发布版本和资产摘要供执行时核验 */
+/** 固定程序路径、发布版本和文件摘要 */
 async function prepareOfficeNative(
   ctx: Context,
   program?: OfficeProgram,
@@ -172,7 +171,7 @@ async function prepareOfficeNative(
       return await read(`${baseUrl}${name}`, options);
     } catch (error) {
       if (isReadStop(errorCode(error))) throw error;
-      // 上游官方镜像只作为传输备选，标签、文件名与摘要仍由 GitHub 发布约束
+      // 从备用镜像下载发布文件
       return read(`${OFFICE_INTEGRATION.releaseMirror}/releases/download/${tag}/${name}`, options);
     }
   };
@@ -197,7 +196,7 @@ async function prepareOfficeNative(
     if (currentVersion === null) throw new Error('program-version-unconfirmed');
     if (compareVersions(currentVersion, targetVersion) > 0) throw new Error('newer-version-preserved');
   }
-  // 完整摘要与发布原件一致才复用，版本号相同但内容不同仍需下载校验
+  // 仅复用摘要匹配的程序
   const shouldKeepBinary = action === 'update' && before === digest;
   const bytes = shouldKeepBinary
     ? null
@@ -237,7 +236,7 @@ async function prepareOfficeNative(
     targetVersion,
   };
 }
-/** 将对应程序版本的发布标签解析为 Skill 使用的 Git 提交 */
+/** 解析发布标签对应的技能提交 */
 async function officeRevision(ctx: Context, version: string): Promise<string> {
   if (!isExactVersion(version)) throw new Error('source-version-unavailable');
   const reference: unknown = JSON.parse(
@@ -246,7 +245,7 @@ async function officeRevision(ctx: Context, version: string): Promise<string> {
   if (!isObject(reference) || reference.ref !== 'refs/tags/v' + version || !isObject(reference.object))
     throw new Error('source-version-unavailable');
   let object = reference.object;
-  // 技能固定到对应程序版本的提交，最多解引用四层附注标签
+  // 最多解析四层附注标签
   for (let depth = 0; depth < MAX_TAG_DEREFERENCES; depth++) {
     if (typeof object.sha !== 'string' || !isGitRevision(object.sha)) throw new Error('source-version-unavailable');
     if (object.type === 'commit') return object.sha;
@@ -261,7 +260,7 @@ async function officeRevision(ctx: Context, version: string): Promise<string> {
   throw new Error('source-version-unavailable');
 }
 
-/** 查找受管更新残留，遇到同名目录时拒绝自动处理 */
+/** 查找受管更新残留 */
 async function officeUpdates(ctx: Context, binary: string) {
   const files = ['.update', '.update.partial', '.old'].map(suffix => binary + suffix);
   const entries = await ctx.machine.entries(path.dirname(binary));
@@ -273,7 +272,7 @@ async function officeUpdates(ctx: Context, binary: string) {
     }),
   );
 }
-/** 按平台、架构与 Linux libc 选择发布资产名称 */
+/** 按平台、架构和 libc 选择发布文件 */
 function officeAsset(ctx: Context) {
   const arch = ctx.arch ?? process.arch;
   if (arch !== 'x64' && arch !== 'arm64') throw new Error('unsupported-architecture');
@@ -282,7 +281,7 @@ function officeAsset(ctx: Context) {
   return `officecli-linux-${ctx.libc === 'musl' ? 'alpine-' : ''}${arch}`;
 }
 
-/** OfficeCLI 自行发现受管原生安装和只读的外部入口，不参与 npm 发现 */
+/** 查找受管和外部 OfficeCLI 入口 */
 async function officePrograms(ctx: Context): Promise<{ items: Item[]; values: Map<string, OfficeProgram> }> {
   const values = new Map<string, OfficeProgram>();
   const native = officeBinary(ctx);
@@ -315,11 +314,7 @@ async function officePrograms(ctx: Context): Promise<{ items: Item[]; values: Ma
   };
 }
 
-/**
- * 计算 OfficeCLI 固定入口：Windows 本地应用目录，其他平台用户 bin 目录
- *
- * @throws Error - 目录不是绝对路径或指向文件系统根时抛出 invalid-config-root
- */
+/** 解析 OfficeCLI 默认安装路径 */
 function officeBinary(ctx: Context) {
   const root =
     ctx.platform === 'win32'
@@ -329,12 +324,7 @@ function officeBinary(ctx: Context) {
     throw new Error('invalid-config-root');
   return path.join(root, ctx.platform === 'win32' ? 'officecli.exe' : 'officecli');
 }
-/**
- * 禁用自更新后探测 OfficeCLI 身份和版本
- *
- * @returns 经确认的版本与可选后缀，无法确认时为 null；命令调用拒绝仍向外传播
- * @remarks 版本与帮助探测共用当前读取作用域的一次命令预算，核验阶段因此继承三十秒；版本输出缺少程序名时再查帮助
- */
+/** 禁用自更新并探测 OfficeCLI 版本 */
 async function officeVersion(ctx: Context, binary: string) {
   return ctx.machine.share(async () => {
     const probe = (argument: string) =>

@@ -1,6 +1,8 @@
 import { createRequire } from 'node:module';
+import path from 'node:path';
 import stringWidth from 'string-width';
 import { MESSAGES } from './messages.js';
+import { skillSuiteFor } from './management-catalog.js';
 import { isObject } from './machine.js';
 import { MODEL_FIELDS } from './settings.js';
 import type {
@@ -22,7 +24,7 @@ import type {
 const FIRST_PRINTABLE_ASCII_CODE = 0x20;
 const ASCII_DELETE_CODE = 0x7f;
 
-/** 菜单行的标签与可选补充说明 */
+/** 菜单标签与补充说明 */
 export interface MenuRow {
   readonly label: string;
   readonly detail?: string;
@@ -36,11 +38,11 @@ interface RunRow {
   readonly status: string;
   readonly title: string;
   readonly titleWidth?: number;
-  /** 不改变项目状态的附加提示 */
+  /** 附加提示 */
   readonly notice?: string;
 }
 
-/** 执行进度与最终结果共用的终端视图 */
+/** 执行进度与结果视图 */
 export interface RunView {
   readonly title: string;
   readonly summary: string;
@@ -53,34 +55,27 @@ interface ExecutionItem {
   readonly action?: Action;
   readonly state: ItemResult['state'] | 'waiting' | 'running';
   readonly effects: readonly Effect[];
+  readonly skillNames?: readonly string[];
 }
 
 const manifest: unknown = createRequire(import.meta.url)('../package.json');
 
 const packageVersion = isObject(manifest) && typeof manifest.version === 'string' ? manifest.version : '';
 
-/** 从包清单取得的终端品牌与版本 */
+/** 终端品牌与版本 */
 export const BRAND = {
   title: 'Claude Code Workpack',
   versionNumber: packageVersion,
   credit: 'Designed By AMIRC',
-  logo: [
-    ' ██████╗  ██████╗  ██╗    ██╗',
-    '██╔════╝ ██╔════╝ ██║    ██║',
-    '██║      ██║      ██║ █╗ ██║',
-    '██║      ██║      ██║███╗██║',
-    '╚██████╗ ╚██████╗ ╚███╔███╔╝',
-    ' ╚═════╝  ╚═════╝  ╚══╝╚══╝',
-  ],
 };
 
-/** 命令行帮助正文 */
-export const HELP_TEXT = `CCW ${BRAND.versionNumber}\n无参数：打开菜单\n--inspect：检查状态\n--version：查看版本\n--help：查看帮助\n--details：显示诊断代码与检查明细\n安装配置、移除程序、清理数据：选择后预览确认\n检查状态：只读查看\n`;
+/** 命令行帮助 */
+export const HELP_TEXT = `CCW ${BRAND.versionNumber} · ${BRAND.credit}\n无参数：打开菜单\n--inspect：检查状态\n--version：查看版本\n--help：查看帮助\n--details：显示诊断代码与检查明细\n安装配置、移除程序、清理数据：选择后预览确认\n检查状态：只读查看\n`;
 
-/** 主菜单显示标题 */
+/** 主菜单标题 */
 export const HOME_TITLE = 'CCW ' + BRAND.versionNumber;
 
-/** 返回主菜单的共用选项文案 */
+/** 返回主菜单的提示 */
 export const BACK_TO_HOME = '返回主菜单';
 
 const ACTION_NAMES: Readonly<Record<Action, string>> = {
@@ -92,12 +87,12 @@ const ACTION_NAMES: Readonly<Record<Action, string>> = {
   clean: '清理',
 };
 
-/** 设置列表中独立编辑器的显示顺序 */
+/** 设置编辑器顺序 */
 export const SETTINGS_EDITORS = ['connection', 'language', 'outputStyle'] as const;
-/** 可独立打开的设置编辑器标识 */
+/** 设置编辑器标识 */
 export type SettingsEditor = (typeof SETTINGS_EDITORS)[number];
 
-/** 选择菜单、表单与检查页共用的偏好名称、缺省值及选项 */
+/** 偏好名称、默认值与选项 */
 export const PREFERENCE_EDITORS = {
   language: {
     label: '默认语言',
@@ -142,12 +137,19 @@ const GROUPS: Readonly<Record<Kind, string>> = {
   data: '清理数据',
 };
 
-/** 生成包含名称与简短状态的菜单行 */
-export function contentRow(item: Item): MenuRow {
+/** 生成内容菜单行 */
+export function contentRow(item: Item, task: Request['task'] = 'install'): MenuRow {
+  if (task === 'install' && !item.problem) {
+    const suite = skillSuiteFor(item.id);
+    if (suite) {
+      const detail = suite.members ? suite.contents + ' · 整套' : '主组 · Enter 选分组';
+      return { label: suite.label, detail, group: GROUPS.skill };
+    }
+  }
   return { label: contentName(item), detail: shortStatus(item), group: GROUPS[item.kind] };
 }
 
-/** 根据当前值和表单草稿生成设置菜单行 */
+/** 生成设置菜单行 */
 export function settingsRow(item: Item, editor: SettingsEditor, fields?: Readonly<Record<string, string>>): MenuRow {
   const values = { ...item.values, ...fields };
   if (editor === 'connection')
@@ -171,12 +173,7 @@ export function settingsRow(item: Item, editor: SettingsEditor, fields?: Readonl
   };
 }
 
-/**
- * 生成检查报告文本
- *
- * @param details - 为 true 时附带事实诊断码
- * @remarks 调用方须先对输入详情脱敏
- */
+/** 生成检查报告 */
 export function describeInspection(view: Inspection, details = false) {
   const lines: string[] = [];
   const groups = new Map<string, Item[]>();
@@ -208,19 +205,66 @@ export function describeInspection(view: Inspection, details = false) {
   return lines.join('\n');
 }
 
-/** 解析表单连接模式，显式选项优先于已有配置 */
+/** 解析当前连接模式 */
 export function effectiveConnection(values: Readonly<Record<string, string>>, facts: readonly Change[]) {
   return values.mode === 'api' || (values.mode !== 'official' && facts.some(fact => fact.code === 'api-configured'))
     ? 'api'
     : 'official';
 }
 
-/** 生成当前准备对象的进度文案 */
+/** 生成准备进度提示 */
 export function describePreparation(event: PreparationProgress) {
   return '准备：' + contentName(event);
 }
 
-/** 按产品类别生成计划预览，详细模式展开执行步骤 */
+/** 统计待安装的套件和成员 */
+function planGroupHeading(group: string, items: readonly PlanItem[]) {
+  const suites = items.filter(item => item.id.startsWith('skill-set:') && !item.problem && item.action !== 'detach');
+  const memberCount = suites.reduce(
+    (total, item) => total + item.changes.filter(change => change.code.startsWith('skill-preview-')).length,
+    0,
+  );
+  const scope = memberCount ? ' · ' + suites.length + ' 套 · ' + memberCount + ' 个技能' : '';
+  return '── ' + group + scope;
+}
+
+/** 对齐操作、名称和版本 */
+function planItemLine(item: PlanItem, actionWidth: number, nameWidth: number) {
+  const action = planVerb(item);
+  const name = contentName(item).replaceAll('\n', ' ');
+  const version =
+    item.id === 'claude'
+      ? item.changes.find(change => ['program-install', 'program-update'].includes(change.code))?.detail
+      : undefined;
+  const suffix = item.problem
+    ? '无法执行：' + reason(item.problem)
+    : version && /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(version)
+      ? version
+      : '';
+  return (
+    '  ' +
+    action +
+    ' '.repeat(actionWidth - stringWidth(action) + 2) +
+    name +
+    (suffix ? ' '.repeat(nameWidth - stringWidth(name) + 2) + suffix : '')
+  );
+}
+
+/** 提取简洁预览中的关键变更 */
+function summarizeChange(change: Change, action: Action) {
+  const { code } = change;
+  if (code === 'skills-refresh') return reason(code);
+  if (code === 'login-browser') return '打开浏览器完成登录';
+  if (
+    code.startsWith('settings-field-') ||
+    code.startsWith('plugin-preserve-') ||
+    ['settings-current', 'skills-group-refresh', 'data-delete', 'data-links-kept'].includes(code) ||
+    (action === 'detach' && ['preserved-at', 'mcp-remove-registration', 'keep-plugin-files'].includes(code))
+  )
+    return describeChange(change);
+}
+
+/** 按类别生成预览并置顶权限提示 */
 export function describePlan(plan: Plan, details = false) {
   const counts = new Map<string, number>();
   for (const item of plan.items) {
@@ -231,6 +275,8 @@ export function describePlan(plan: Plan, details = false) {
     '共 ' + plan.items.length + ' 项' + [...counts].map(([label, count]) => ` · ${label} ${count}`).join(''),
   ];
   const groups = new Map<string, PlanItem[]>();
+  const warnings: string[] = [];
+  const sharedDefaults = new Set<string>();
   for (const item of plan.items) {
     const kind = item.id.split(':')[0];
     const group =
@@ -240,65 +286,67 @@ export function describePlan(plan: Plan, details = false) {
   const actionWidth = Math.max(0, ...plan.items.map(item => stringWidth(planVerb(item))));
   const nameWidth = Math.max(0, ...plan.items.map(item => stringWidth(contentName(item))));
   for (const [group, items] of groups) {
-    lines.push('', '── ' + group);
+    lines.push('', planGroupHeading(group, items));
     const settingsPaths = new Set<string>();
     const dataPaths = new Set<string>();
+    const recoveryPaths: string[] = [];
+    const defaults: string[] = [];
     for (const item of items) {
-      const action = planVerb(item);
-      const name = contentName(item).replaceAll('\n', ' ');
-      const version =
-        item.id === 'claude'
-          ? item.changes.find(change => ['program-install', 'program-update'].includes(change.code))?.detail
-          : undefined;
-      const suffix = item.problem
-        ? '无法执行：' + reason(item.problem)
-        : version && /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(version)
-          ? version
-          : '';
-      lines.push(
-        '  ' +
-          action +
-          ' '.repeat(actionWidth - stringWidth(action) + 2) +
-          name +
-          (suffix ? ' '.repeat(nameWidth - stringWidth(name) + 2) + suffix : ''),
-      );
-      if (details) {
-        if (item.problem) lines.push('    ' + describeChange({ code: item.problem }, true).replaceAll('\n', '\n    '));
-        else
-          for (const change of item.changes)
-            lines.push('    ' + describeChange(change, true).replaceAll('\n', '\n    '));
-      } else if (!item.problem) {
-        for (const change of item.changes) {
-          if (change.code === 'settings-edit' && change.detail) settingsPaths.add(change.detail);
-          if (change.code === 'skills-refresh') lines.push('    ' + reason(change.code));
-          if (change.code === 'skills-group-refresh') lines.push('    ' + reason(change.code));
-          if (
-            [
-              'skill-preview-install',
-              'skill-preview-confirm',
-              'skill-preview-replace',
-              'skill-preview-remove',
-              'skill-recovery-location',
-            ].includes(change.code)
-          )
-            lines.push('    ' + describeChange(change));
-          if (
-            item.action === 'detach' &&
-            ['preserved-at', 'mcp-remove-registration', 'keep-plugin-files'].includes(change.code)
-          )
-            lines.push('    ' + describeChange(change));
-          if (change.code === 'login-browser') lines.push('    打开浏览器完成登录');
-          if (change.code === 'data-delete') lines.push('    ' + describeChange(change));
-          if (change.code === 'data-links-kept') lines.push('    ' + describeChange(change));
-          if (change.code === 'data-root' && change.detail) dataPaths.add(change.detail);
+      lines.push(planItemLine(item, actionWidth, nameWidth));
+      if (item.problem) {
+        if (details) lines.push('    ' + describeChange({ code: item.problem }, true).replaceAll('\n', '\n    '));
+        continue;
+      }
+      const skillActions = new Map<string, string[]>();
+      const file = item.changes.find(change => change.code === 'settings-edit')?.detail;
+      for (const change of item.changes) {
+        const { code, detail } = change;
+        const isPermission = code === 'settings-field-mode' || code === 'settings-field-prompt';
+        // 合并同一配置文件的重复默认项
+        if (file && (isPermission || code === 'settings-field-default' || code === 'settings-field-channel')) {
+          const key = JSON.stringify([file, code, detail]);
+          if (sharedDefaults.has(key)) continue;
+          sharedDefaults.add(key);
+        }
+        if (isPermission) {
+          warnings.push('  ' + describeChange(change, details).replaceAll('\n', '\n  '));
+          continue;
+        }
+        if (details) {
+          lines.push('    ' + describeChange(change, true).replaceAll('\n', '\n    '));
+          continue;
+        }
+        if (code.startsWith('skill-preview-') && detail) {
+          const names = skillActions.get(code) ?? [];
+          names.push(detail);
+          skillActions.set(code, names);
+        } else if (code === 'skill-recovery-location' && detail) recoveryPaths.push(detail);
+        else if (code === 'data-root' && detail) dataPaths.add(detail);
+        else if ((code === 'settings-edit' || code === 'settings-disconnect') && detail) settingsPaths.add(detail);
+        else if (code === 'settings-field-default' && detail) defaults.push('      ' + safeText(detail));
+        else {
+          const summary = summarizeChange(change, item.action);
+          if (summary) lines.push('    ' + summary);
         }
       }
+      for (const [code, names] of skillActions) lines.push('    ' + describeChange({ code, detail: names.join('、') }));
     }
     if (!details) {
+      const locations =
+        recoveryPaths.length > 1 ? new Set(recoveryPaths.map(file => path.dirname(file))) : recoveryPaths;
+      for (const location of locations)
+        lines.push(
+          '  ' +
+            describeChange({ code: 'skill-recovery-location', detail: location }) +
+            (recoveryPaths.length > 1 ? ' · 逐项路径见 --details' : ''),
+        );
+      if (defaults.length) lines.push('    缺失时同时补齐', ...defaults);
       for (const directory of dataPaths) lines.push('  清理目录：' + safeText(directory));
       if (items.some(item => item.changes.some(change => change.code === 'data-permanent')))
         lines.push('  永久删除所选数据，保留程序、配置与凭据');
       for (const file of settingsPaths) lines.push('  配置文件：' + safeText(file));
+      if (items.some(item => !item.problem && item.changes.some(change => change.code === 'marketplace-add')))
+        lines.push('  ' + reason('marketplace-add'));
       if (items.some(item => !item.problem && item.changes.some(change => change.code === 'new-session-required')))
         lines.push('  新会话或重新加载后生效');
       if (
@@ -307,17 +355,12 @@ export function describePlan(plan: Plan, details = false) {
         lines.push('  保留会话记录和个人文件');
     }
   }
+  if (warnings.length) lines.splice(1, 0, '', '── 权限影响', ...warnings);
   if (plan.problem) lines.push('', describeChange({ code: plan.problem }, details));
   return lines.join('\n');
 }
 
-/**
- * 创建执行视图生成器
- *
- * @param task - 整批失败时的任务名称，省略时显示通用失败文案
- * @param details - 是否显示原因码
- * @returns 接收进度和最终结果的视图生成器，保留计划中的条目标题
- */
+/** 生成进度与结果视图 */
 export function createRunPresentation(
   plan: { readonly items: readonly PlanItem[] },
   task?: Request['task'],
@@ -326,7 +369,16 @@ export function createRunPresentation(
   const execution = new Map<string, ExecutionItem>(
     plan.items.map(item => [
       item.id,
-      { id: item.id, title: item.title, action: item.action, state: 'waiting', effects: [] },
+      {
+        id: item.id,
+        title: item.title,
+        action: item.action,
+        state: 'waiting',
+        effects: [],
+        skillNames: item.changes.flatMap(change =>
+          change.code.startsWith('skill-preview-') && change.detail ? [change.detail] : [],
+        ),
+      },
     ]),
   );
   const items = () => [...execution.values()];
@@ -341,7 +393,7 @@ export function createRunPresentation(
     }
   };
   return {
-    /** 更新已知条目的进度，省略事件时仅返回当前视图 */
+    /** 更新执行进度 */
     progress(event?: Progress): RunView {
       if (event) {
         const previous = execution.get(event.id);
@@ -358,7 +410,7 @@ export function createRunPresentation(
       }
       return progressView(items(), details);
     },
-    /** 合并最终条目结果，返回结果视图 */
+    /** 合并执行结果 */
     result(result: RunResult): RunView {
       recordResult(result);
       return resultView(result, items(), details, task);
@@ -366,17 +418,17 @@ export function createRunPresentation(
   };
 }
 
-/** 生成包含标题、汇总和状态行的执行文本 */
+/** 生成执行报告 */
 export function describeRun(view: RunView) {
   return [view.title, view.summary, ...view.rows.map(statusLine)].filter(Boolean).join('\n');
 }
 
-/** 生成启动失败文案，details 决定是否附带诊断码 */
+/** 生成启动失败提示 */
 export function startupFailure(code: string, details: boolean) {
   return 'CCW 启动失败：' + describeChange({ code }, details);
 }
 
-/** 生成单项检查结果，省略组内已展示的路径，详细模式下附上诊断事实 */
+/** 格式化单项检查结果 */
 function describeItem(item: Item, nameWidth: number, details: boolean, commonPath?: string) {
   const facts = item.facts;
   const values = item.values ?? {};
@@ -405,7 +457,7 @@ function describeItem(item: Item, nameWidth: number, details: boolean, commonPat
   ].join('\n');
 }
 
-/** 按对象类别选择检查页短状态，已有问题优先展示 */
+/** 提取条目状态 */
 function shortStatus(item: Item) {
   if (item.problem) return reason(item.problem);
   if (item.launcherFor) return 'npm 启动脚本';
@@ -416,7 +468,7 @@ function shortStatus(item: Item) {
   if (has('mcp-registered')) return '已注册';
   if (has('entry-link')) return '链接入口';
   if (item.kind === 'plugin') {
-    if (has('plugin-installed')) return has('declared-disabled') ? '已停用' : '已安装';
+    if (has('plugin-installed')) return has('declared-disabled') ? '已安装 · 已停用' : '已安装';
     if (item.canInstall === false && has('declared-disabled')) return '已停用';
     if (has('plugin-user-record')) return '已登记安装';
     return has('declared-enabled') ? '已声明启用' : '未安装';
@@ -427,7 +479,7 @@ function shortStatus(item: Item) {
   return has('skill-members-present') ? '已安装' : '未安装';
 }
 
-/** 将中间执行状态投影为进度页 */
+/** 生成进度视图 */
 function progressView(items: readonly ExecutionItem[], details: boolean): RunView {
   return {
     title: '执行进度',
@@ -436,7 +488,7 @@ function progressView(items: readonly ExecutionItem[], details: boolean): RunVie
   };
 }
 
-/** 展示核心给出的批次结果与各项最终状态 */
+/** 生成结果视图 */
 function resultView(
   result: RunResult,
   items: readonly ExecutionItem[],
@@ -446,19 +498,24 @@ function resultView(
   return {
     title: '运行结果 · ' + (result.state === 'failed' ? failureLabel(task) : INDICATORS[result.state].status),
     summary: executionSummary(items),
-    rows: executionRows(items, details),
+    rows: executionRows(
+      [...items].sort((left, right) => Number(left.state === 'done') - Number(right.state === 'done')),
+      details,
+    ),
   };
 }
 
-/** 汇总已处理项目，部分完成计入失败统计 */
+/** 汇总执行状态 */
 function executionSummary(items: readonly ExecutionItem[]) {
   const states = items.map(item => item.state);
   const count = (state: RunState) => states.filter(value => value === state).length;
   const processed = states.length - count('waiting') - count('running');
-  return `处理 ${processed}/${items.length} · 完成 ${count('done')} · 失败 ${count('failed') + count('partial')} · 跳过 ${count('skipped')}${count('cancelled') ? ` · 已停止 ${count('cancelled')}` : ''}`;
+  const partial = count('partial');
+  const stopped = count('cancelled');
+  return `处理 ${processed}/${items.length} · 完成 ${count('done')}${partial ? ` · 部分完成 ${partial}` : ''} · 失败 ${count('failed')} · 跳过 ${count('skipped')}${stopped ? ` · 已停止 ${stopped}` : ''}`;
 }
 
-/** 对齐执行条目，优先呈现最近一次失败原因 */
+/** 对齐执行条目并显示失败原因 */
 function executionRows(items: readonly ExecutionItem[], details: boolean): RunRow[] {
   const titleWidth = Math.max(0, ...items.map(item => stringWidth(contentName(item))));
   return items.map(item => {
@@ -468,66 +525,90 @@ function executionRows(items: readonly ExecutionItem[], details: boolean): RunRo
       ? ([...item.effects].reverse().find(effect => effect.state === 'failed') ??
         item.effects.find(effect => effect.state === 'skipped'))
       : undefined;
-    const status = state === 'failed' ? failureLabel(item.action) : indicator.status;
-    const notices = item.effects.filter(
-      effect =>
-        (effect.state === 'kept' && effect.code === 'source-metadata-unavailable') ||
+    const status =
+      state === 'failed'
+        ? failureLabel(item.action)
+        : state === 'done' && item.id === 'settings' && !item.effects.length
+          ? '已符合'
+          : indicator.status;
+    const notices: string[] = [];
+    if ((state === 'failed' || state === 'partial') && item.skillNames?.length) {
+      const confirmed = new Set(
+        item.effects.flatMap(effect =>
+          ((effect.state === 'done' && effect.code === 'skill-installed') ||
+            (effect.state === 'kept' && effect.code === 'skill-current')) &&
+          effect.detail
+            ? [effect.detail]
+            : [],
+        ),
+      );
+      const pending = item.skillNames.filter(name => !confirmed.has(name));
+      if (confirmed.size) notices.push('已核验入口：' + safeText([...confirmed].join('、')));
+      if (pending.length) notices.push('未确认完成：' + safeText(pending.join('、')));
+    }
+    for (const effect of item.effects) {
+      if (
+        effect.state === 'kept' &&
+        [
+          'source-metadata-unavailable',
+          'skill-link-preserved-at',
+          'preserved-at',
+          'skill-recovery-unconfirmed',
+        ].includes(effect.code)
+      )
+        notices.push(describeChange(effect, details));
+      else if (
+        (state === 'done' && effect.state === 'done' && effect.code.startsWith('plugin-preserved-')) ||
+        (effect !== problem && effect.state === 'failed' && effect.code.startsWith('plugin-activation-')) ||
         (state === 'partial' &&
           effect.state === 'done' &&
-          ['marketplace-added', 'plugin-installed', 'plugin-updated'].includes(effect.code)),
-    );
+          ['marketplace-added', 'plugin-installed', 'plugin-updated'].includes(effect.code))
+      )
+        notices.push(describeChange({ code: effect.code }, details));
+    }
     return {
       title: contentName(item),
       titleWidth,
       ...indicator,
       status: problem ? `${status}：${describeChange({ code: problem.code }, details)}` : status,
-      ...(notices.length ? { notice: notices.map(({ code }) => describeChange({ code }, details)).join('，') } : {}),
+      ...(notices.length ? { notice: notices.join('\n') } : {}),
     };
   });
 }
 
-/** 交互执行视图与纯文本输出共用的状态行格式 */
+/** 格式化执行状态行 */
 export const statusLine = (row: RunRow) =>
   `${row.symbol} ${safeText(row.title).replaceAll('\n', ' ')}${' '.repeat(Math.max(0, (row.titleWidth ?? stringWidth(row.title)) - stringWidth(row.title)) + 2)}${row.status.replaceAll('\n', '\n  ')}` +
   (row.notice ? '\n  提示：' + row.notice.replaceAll('\n', '\n  ') : '');
 
-/**
- * 拼接变更说明与可选详情
- *
- * @param change - 详情必须已适合公开显示，不得携带凭据
- * @param details - 为 true 时附带原因码；非法原因码使用通用失败码
- */
+/** 格式化变更说明和诊断码 */
 export function describeChange(change: Change, details = false) {
   const code = /^[a-zA-Z][a-zA-Z0-9-]{0,79}$/.test(change.code) ? change.code : 'operation-failed';
   const text = reason(code) + (change.detail ? '：' + safeText(change.detail) : '');
   return text + (details ? '\n代码：' + code : '');
 }
 
-/** 清理条目标题中的显示控制字符 */
+/** 清理标题中的控制字符 */
 function contentName(item: { readonly title: string }) {
   return safeText(item.title);
 }
 
-/** 返回计划动作的中文名称 */
+/** 获取操作名称 */
 function planVerb(item: { readonly action: Action }) {
   return ACTION_NAMES[item.action];
 }
 
-/** 操作已知时沿用其菜单名称生成失败标题 */
+/** 生成操作失败标题 */
 function failureLabel(action?: Action) {
   return action ? ACTION_NAMES[action] + '失败' : '操作失败';
 }
 
-/** 将原因码映射为中文说明，未知码返回统一兜底文案 */
+/** 解析原因码文案 */
 export function reason(code: string): string {
   return (Object.hasOwn(MESSAGES, code) ? MESSAGES[code] : undefined) ?? '原因未知';
 }
 
-/**
- * 移除换行以外的 ASCII 控制字符
- *
- * @remarks 仅清理显示控制字符，不承担凭据脱敏
- */
+/** 移除换行以外的 ASCII 控制字符 */
 export function safeText(text: string) {
   return Array.from(text)
     .filter(

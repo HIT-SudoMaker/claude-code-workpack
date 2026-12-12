@@ -1,4 +1,3 @@
-import os from 'node:os';
 import { Box, Text, render, useInput, usePaste, useWindowSize, useApp } from 'ink';
 import type { Instance, SuspendTerminal } from 'ink';
 import { useState, useRef, useLayoutEffect } from 'react';
@@ -14,45 +13,26 @@ type SelectionResult = Awaited<ReturnType<Terminal['select']>>;
 type MenuResult = { readonly kind: 'confirm' | 'cancel' | 'edit'; readonly index: number };
 
 const ACCENT = '#D97757';
-const BANNER_WIDTH = 62;
 const MAX_RENDER_FPS = 30;
-const LAYOUT = {
-  minimumColumns: 8,
-  minimumRows: 10,
-  defaultContentRows: 8,
-  menuPageOverheadRows: 10,
-  labelMinimumColumns: 10,
-  formDecorationColumns: 5,
-  groupHeadingPaddingColumns: 3,
-  headerRows: 3,
-  footerRows: 3,
-  sectionGapRows: 1,
-  homeCreditRows: 18,
-  homeExpandedRows: 24,
-  homeLogoColumns: 32,
-  homeFixedRows: 5,
-  homeEnvironmentRows: 5,
-} as const;
+const MINIMUM_DETAIL_COLUMNS = 8;
+const MINIMUM_LIST_ROWS = 8;
+const TITLE_PREFIX = 'CCW  ';
+const FORM_DECORATION_COLUMNS = 5;
 
-/**
- * 装配复用单个 Ink 实例的终端适配器，首次显示页面时才接管终端
- *
- * @param interrupt - 用户按 Ctrl+C 时调用的中断通知，不由适配器直接退出进程
- * @returns Terminal 实现及关闭方法；输入、取消与交接合同见 Terminal
- */
+/** 创建 Ink 终端接口 */
 export function createTerminal(interrupt: () => void = () => {}): Terminal & { close(): Promise<void> } {
   let instance: Instance | undefined;
   let suspension: SuspendTerminal | undefined;
   let rejectPending: ((error: Error) => void) | undefined;
   let isSuspended = false;
   let progressView: RunView | undefined;
-  let closed = false;
+  let isClosed = false;
   let sequence = 0;
   const ready = (suspend: SuspendTerminal) => {
     suspension = suspend;
   };
   const display = (view: ReactNode) => {
-    if (closed) throw new Error('terminal-closed');
+    if (isClosed) throw new Error('terminal-closed');
     const tree = <Host ready={ready}>{view}</Host>;
     if (instance) instance.rerender(tree);
     else {
@@ -65,11 +45,11 @@ export function createTerminal(interrupt: () => void = () => {}): Terminal & { c
       });
       void instance.waitUntilExit().then(
         () => {
-          closed = true;
+          isClosed = true;
           rejectPending?.(new Error('terminal-closed'));
         },
         (error: unknown) => {
-          closed = true;
+          isClosed = true;
           rejectPending?.(asError(error, 'terminal-failed'));
         },
       );
@@ -78,17 +58,17 @@ export function createTerminal(interrupt: () => void = () => {}): Terminal & { c
   const prompt = <T,>(view: (done: (result: T) => void) => ReactNode): Promise<T> => {
     if (rejectPending) return Promise.reject(new Error('terminal-prompt-in-progress'));
     return new Promise((resolve, reject) => {
-      let settled = false;
+      let isSettled = false;
       rejectPending = error => {
-        if (!settled) {
-          settled = true;
+        if (!isSettled) {
+          isSettled = true;
           rejectPending = undefined;
           reject(error);
         }
       };
       const done = (result: T) => {
-        if (!settled) {
-          settled = true;
+        if (!isSettled) {
+          isSettled = true;
           rejectPending = undefined;
           resolve(result);
         }
@@ -193,9 +173,9 @@ export function createTerminal(interrupt: () => void = () => {}): Terminal & { c
       } finally {
         isSuspended = false;
         await ownership.resume();
-        // 恢复终端时重放最近的执行视图
+        // 恢复最近的执行视图
         if (progressView !== undefined) display(<RunScreen view={progressView} interrupt={interrupt} />);
-        // 快速任务可能在 readable 监听恢复前结束；重新启动读取但不消费输入
+        // 恢复终端输入监听
         process.stdin.read(0);
       }
     },
@@ -203,9 +183,9 @@ export function createTerminal(interrupt: () => void = () => {}): Terminal & { c
       progressView = view;
       if (!isSuspended) display(<RunScreen view={view} interrupt={interrupt} />);
     },
-    /** 终止待决输入并卸载界面；等待 Ink 退出和清理，失败时拒绝 Promise */
+    /** 终止输入并卸载界面 */
     async close() {
-      closed = true;
+      isClosed = true;
       rejectPending?.(new Error('terminal-closed'));
       await pauseReading();
       if (instance) {
@@ -217,7 +197,7 @@ export function createTerminal(interrupt: () => void = () => {}): Terminal & { c
   };
 }
 
-/** 向终端宿主交付 Ink 的暂停能力，供执行命令时交接控制权 */
+/** 传递终端暂停接口 */
 function Host({
   children,
   ready,
@@ -232,7 +212,7 @@ function Host({
   return children;
 }
 
-/** 处理菜单与多选页面的输入和分页 */
+/** 处理菜单输入和分页 */
 function Menu({
   title,
   choices,
@@ -253,128 +233,180 @@ function Menu({
   done: (result: MenuResult) => void;
 }>) {
   const [page, setPage] = useState(selection);
-  const rows = page ? [...page.rows, { label: page.submitLabel }, { label: BACK_TO_HOME }] : choices;
-  const size = useWindowSize();
-  const labelWidth = Math.max(0, ...rows.map(row => (typeof row === 'string' ? 0 : stringWidth(row.label))));
-  const displayRows: { readonly row: MenuRow; readonly index: number | null }[] = [];
-  let previousGroup: string | undefined;
-  for (const [index, choice] of rows.entries()) {
-    const row = typeof choice === 'string' ? { label: choice } : choice;
-    if (row.group && row.group !== previousGroup) displayRows.push({ row: { label: '── ' + row.group }, index: null });
-    displayRows.push({ row, index });
-    previousGroup = row.group;
-  }
-  const [active, setActive] = useState(Math.max(0, Math.min(focus, rows.length - 1)));
+  const rows: readonly MenuRow[] = page?.rows ?? choices.map(row => (typeof row === 'string' ? { label: row } : row));
+  const count = rows.length + (page ? 2 : 0);
+  const [active, setActive] = useState(Math.max(0, Math.min(focus, count - 1)));
   const activeRef = useRef(active);
   const move = (index: number) => {
     activeRef.current = index;
     setActive(index);
   };
   const [offset, setOffset] = useState(0);
+  const layout = useLayout();
+  const { width, height, gap } = layout;
+  const [heading = '', ...body] = safeText(page?.title ?? title).split('\n');
+  const [name = '', ...continuation] = wrapAnsi(heading, Math.max(1, width - TITLE_PREFIX.length), {
+    hard: true,
+  }).split('\n');
+  const details = [...continuation, ...body].flatMap(line => wrapLine(line, width));
+  const entries: { row: MenuRow; index: number | null }[] = [];
+  for (const [index, row] of rows.entries()) {
+    if (row.group && row.group !== rows[index - 1]?.group) entries.push({ row: { label: row.group }, index: null });
+    entries.push({ row, index });
+  }
+
+  // 预留固定操作区
+  const actionHeight = page ? 2 + gap : 0;
+  const available = Math.max(1, height - actionHeight);
+  const detailRoom = Math.max(2, available - Math.min(entries.length, MINIMUM_LIST_ROWS) - gap);
+  const detailPages = paginate(details.length, detailRoom, offset);
+  const listRoom = Math.max(1, available - (details.length ? detailPages.height + gap : 0));
+  const isListPaged = entries.length > listRoom;
+  const visible = Math.max(1, listRoom - (isListPaged ? 1 : 0));
+  const current = active < rows.length ? entries.findIndex(entry => entry.index === active) : entries.length - 1;
+  const start = Math.max(0, Math.min(current - Math.floor(visible / 2), entries.length - visible));
+  const shown = entries.slice(start, start + visible);
+  const indices = shown.flatMap(entry => (entry.index === null ? [] : [entry.index]));
+  const groupCount = entries.length - rows.length;
+  const groupGap = entries.length + groupCount - 1 <= visible ? gap : 0;
+  const labelWidth = Math.min(
+    Math.max(MINIMUM_DETAIL_COLUMNS, ...rows.map(row => stringWidth(row.label))),
+    width - (page ? 6 : 2) - 2 - MINIMUM_DETAIL_COLUMNS,
+  );
+  const shouldScrollList = isListPaged || !detailPages.hasOverflow;
   const toggle = (event: SelectionChange) => {
     if (change) setPage(change(event));
   };
+
   useInput((input, key) => {
     const index = activeRef.current;
+    const row = page?.rows[index];
     if (key.ctrl && input === 'c') {
       interrupt();
       done({ kind: 'cancel', index });
     } else if (key.escape) done({ kind: 'cancel', index });
+    else if (key.ctrl || key.meta) return;
+    else if (detailPages.hasOverflow && (key.leftArrow || key.rightArrow))
+      setOffset(previous => detailPages.move(previous, key.leftArrow ? -1 : 1));
     else if (key.pageDown || key.pageUp) {
-      if (title.includes('\n')) setOffset(previous => Math.max(0, previous + (key.pageUp ? -1 : 1)));
-      else
-        move(
-          Math.max(
-            0,
-            Math.min(
-              rows.length - 1,
-              index + (key.pageUp ? -1 : 1) * Math.max(1, size.rows - LAYOUT.menuPageOverheadRows),
-            ),
-          ),
-        );
-    } else if (key.home) move(0);
-    else if (key.end) move(rows.length - 1);
-    else if (key.upArrow) move((index + rows.length - 1) % rows.length);
-    else if (key.downArrow) move((index + 1) % rows.length);
+      const direction = key.pageUp ? -1 : 1;
+      if (shouldScrollList) move(Math.max(0, Math.min(count - 1, index + direction * Math.max(1, indices.length))));
+      else setOffset(previous => detailPages.move(previous, direction));
+    } else if (key.home || key.end) {
+      if (!page && detailPages.hasOverflow) setOffset(key.home ? 0 : detailPages.last);
+      else move(key.home ? 0 : count - 1);
+    } else if (key.upArrow) move((index + count - 1) % count);
+    else if (key.downArrow) move((index + 1) % count);
+    else if (page && input.toLowerCase() === 'p') done({ kind: 'confirm', index: rows.length });
     else if (page && input.toLowerCase() === 'a') toggle({ kind: 'all' });
-    else if (page && input === ' ' && index < page.rows.length) toggle({ kind: 'toggle', index });
-    else if (key.return) {
-      if (page && index === page.rows.length + 1) done({ kind: 'cancel', index });
-      else if (page?.rows[index]?.editable) done({ kind: 'edit', index });
-      else if (page && index < page.rows.length) toggle({ kind: 'toggle', index });
-      else done({ kind: 'confirm', index });
-    }
+    else if (row && (input === ' ' || key.return)) {
+      if (row.openOnToggle || (key.return && row.editable)) done({ kind: 'edit', index });
+      else toggle({ kind: 'toggle', index });
+    } else if (key.return) done({ kind: page && index === count - 1 ? 'cancel' : 'confirm', index });
   });
+
   return (
-    <Frame
-      title={title}
-      home={home}
-      page={offset}
-      reserveRows={Math.min(rows.length, LAYOUT.defaultContentRows) + 1}
-      footer={page ? '↑↓ 移动 · 空格勾选 · A 全选 · Enter 编辑/确认 · Esc 返回' : '↑↓ 移动 · Enter 确认 · Esc 返回'}
-    >
-      {(height, width) => {
-        const visible = Math.max(1, height - 1);
-        const activeRow = displayRows.findIndex(row => row.index === active);
-        const start = Math.max(0, Math.min(activeRow - Math.floor(visible / 2), displayRows.length - visible));
-        return (
-          <>
-            {displayRows.slice(start, start + visible).map(({ row, index }, offset) => {
-              if (index === null)
-                return (
-                  <Text key={'group-' + (start + offset)} color={ACCENT} dimColor wrap="truncate-end">
-                    {'  ' + safeText(row.label) + ' '}
-                    {'─'.repeat(
-                      Math.max(
-                        0,
-                        Math.min(BANNER_WIDTH, width) - stringWidth(row.label) - LAYOUT.groupHeadingPaddingColumns,
-                      ),
-                    )}
-                  </Text>
-                );
-              return (
-                <Box key={index} flexShrink={0}>
-                  <Text bold={index === active} {...(index === active ? { color: ACCENT } : {})}>
-                    {index === active ? '› ' : '  '}
-                    {page && index < page.rows.length ? (page.rows[index]?.checked ? '[x] ' : '[ ] ') : ''}
-                  </Text>
-                  <Box
-                    width={
-                      row.detail
-                        ? Math.min(labelWidth + 2, Math.max(LAYOUT.labelMinimumColumns, Math.floor(width / 2)))
-                        : undefined
-                    }
-                    flexShrink={row.detail ? 0 : 1}
-                  >
-                    <Text bold={index === active} wrap="truncate-end" {...(index === active ? { color: ACCENT } : {})}>
-                      {safeText(row.label)}
-                    </Text>
-                  </Box>
-                  {row.detail && (
-                    <Text
-                      dimColor={index !== active}
-                      wrap="truncate-end"
-                      {...(index === active ? { color: ACCENT } : {})}
-                    >
-                      {safeText(row.detail)}
-                    </Text>
-                  )}
-                </Box>
-              );
-            })}
-            {displayRows.length > visible && (
-              <Text dimColor>
-                {start + 1}–{Math.min(displayRows.length, start + visible)}/{displayRows.length}
-              </Text>
-            )}
-          </>
-        );
-      }}
+    <Frame layout={layout} title={name} home={home} footer={menuHints(width, page, active, count, home)}>
+      {details.length > 0 && (
+        <Box flexDirection="column" height={page ? detailPages.height : undefined} marginBottom={gap}>
+          <Report lines={details} pages={detailPages} width={width} keys={isListPaged ? '←→' : 'PgUp/PgDn'} />
+        </Box>
+      )}
+      {shown.map(({ row, index }, position) =>
+        index === null ? (
+          <Box key={'group-' + position} marginTop={position ? groupGap : 0}>
+            <Text bold dimColor wrap="truncate-end">
+              {position === shown.length - 1 ? ' ' : '  ' + safeText(row.label)}
+            </Text>
+          </Box>
+        ) : (
+          <MenuLine
+            key={index}
+            row={row}
+            choice={page?.rows[index]}
+            active={active === index}
+            labelWidth={labelWidth}
+          />
+        ),
+      )}
+      {isListPaged && listRoom > 1 && (
+        <PageHint width={width} range={`${(indices[0] ?? 0) + 1}–${(indices.at(-1) ?? 0) + 1}/${rows.length}`} />
+      )}
+      {page && (
+        <Box flexDirection="column" marginTop={gap}>
+          <MenuLine row={{ label: page.submitLabel }} active={active === rows.length} />
+          <MenuLine row={{ label: page.backLabel ?? BACK_TO_HOME }} active={active === rows.length + 1} />
+        </Box>
+      )}
     </Frame>
   );
 }
 
-/** 管理表单草稿、字段编辑及提交验证 */
+/** 按列宽排列菜单名称和说明 */
+function MenuLine({
+  row,
+  choice,
+  active,
+  labelWidth = 0,
+}: Readonly<{
+  row: MenuRow;
+  choice?: SelectionPage['rows'][number] | undefined;
+  active: boolean;
+  labelWidth?: number;
+}>) {
+  const marker = !choice ? '' : choice.openOnToggle ? ' ↳  ' : choice.checked ? '[x] ' : '[ ] ';
+  const label = safeText(row.label).replaceAll('\n', ' ');
+  const detail = labelWidth >= MINIMUM_DETAIL_COLUMNS && stringWidth(label) <= labelWidth ? row.detail : undefined;
+  const emphasis = active ? { color: ACCENT, bold: true } : {};
+  return (
+    <Box height={1}>
+      <Text {...emphasis}>
+        {active ? '› ' : '  '}
+        {marker}
+      </Text>
+      <Box width={detail ? labelWidth : undefined} flexShrink={detail ? 0 : 1} marginRight={detail ? 2 : 0}>
+        <Text wrap="truncate-middle" {...emphasis}>
+          {label}
+        </Text>
+      </Box>
+      {detail && (
+        <Text dimColor={!active} wrap="truncate-end">
+          {safeText(detail).replaceAll('\n', ' ')}
+        </Text>
+      )}
+    </Box>
+  );
+}
+
+/** 生成当前菜单的按键提示 */
+function menuHints(width: number, page: SelectionPage | undefined, active: number, count: number, home: boolean) {
+  const isLastChoice = active === count - 1;
+  if (!page) {
+    const back = home ? '退出' : '返回';
+    const keys = isLastChoice ? 'Enter / Esc ' + back : `Enter ${home ? '进入' : '确认'}  Esc ${back}`;
+    if (count === 1) return keys;
+    return fitHint(width, '↑↓ 移动  ' + keys, '↑↓  ' + keys, keys);
+  }
+  const row = page.rows[active];
+  const submit = page.backLabel === undefined ? '预览' : '确认';
+  const back = page.backLabel === undefined ? '返回' : '放弃';
+  if (!row) {
+    const keys = isLastChoice ? `P ${submit}  Enter / Esc ${back}` : `Enter / P ${submit}  Esc ${back}`;
+    return fitHint(width, '↑↓ 移动  ' + keys, keys, `P ${submit}  Esc ${back}`);
+  }
+  const toggle = row.checked ? '取消勾选' : '勾选';
+  const action = row.openOnToggle
+    ? '空格/Enter 展开'
+    : row.editable
+      ? `空格 ${toggle}  Enter 编辑`
+      : '空格/Enter ' + toggle;
+  const all = page.rows.every(row => row.checked || row.openOnToggle) ? 'A 取消全选' : 'A 全选';
+  const keys = `P ${submit}  Esc ${back}`;
+  const compact = row.editable && !row.openOnToggle ? '空格切换 Enter 编辑' : action;
+  return fitHint(width, `↑↓ 移动  ${action}  ${all}  ${keys}`, `${action}  ${keys}`, `${compact}  ${keys}`, keys);
+}
+
+/** 编辑并校验表单 */
 function InlineForm({
   title,
   fields,
@@ -412,7 +444,7 @@ function InlineForm({
     position(Array.from(valuesRef.current[fields[index]?.key ?? ''] ?? '').length);
   };
   const [problem, setProblem] = useState<FormProblem>(null);
-  const size = useWindowSize();
+  const layout = useLayout();
   const labelWidth = Math.max(0, ...fields.map(field => stringWidth(field.label)));
   const append = (text: string) => {
     const field = fields[activeRef.current];
@@ -463,52 +495,49 @@ function InlineForm({
       }
     } else if (!key.ctrl && !key.meta && input) append(input);
   });
+  const problemLines = problem
+    ? wrapAnsi(problem.message, layout.width, { hard: true })
+        .split('\n')
+        .slice(0, Math.max(1, layout.height - 3))
+    : [];
+  const visible = Math.max(1, layout.height - 2 - problemLines.length);
+  const start = Math.max(0, Math.min(active - Math.floor(visible / 2), fields.length - visible));
+  const action = active > fields.length ? '返回' : active >= fields.length - 1 ? '保存' : '继续';
+  const keys = `Enter ${action}  Esc 取消`;
+  const footer = fitHint(layout.width, 'Tab 切换  ←→ 编辑  Ctrl+U 清空  ' + keys, 'Tab 切换  ' + keys, keys);
   return (
-    <Frame title={title} footer="Tab 切换 · ←→ 编辑 · Ctrl+U 清空 · Enter 继续 · Esc 取消">
-      {height => {
-        const visible = Math.max(1, height - 2 - (problem ? 1 : 0));
-        const start = Math.max(0, Math.min(active - Math.floor(visible / 2), fields.length - visible));
+    <Frame layout={layout} title={title} footer={footer}>
+      {fields.slice(start, start + visible).map((field, offset) => {
+        const index = start + offset;
+        const text = field.secret ? '•'.repeat(Array.from(values[field.key] ?? '').length) : (values[field.key] ?? '');
+        const characters = Array.from(text);
+        const caret = index === active ? cursor : characters.length;
+        const available = Math.max(1, layout.width - labelWidth - FORM_DECORATION_COLUMNS);
+        let from = caret;
+        while (from > 0 && stringWidth(characters.slice(from - 1, caret).join('')) < available) from--;
+        let to = caret;
+        while (to < characters.length && stringWidth(characters.slice(from, to + 1).join('')) < available) to++;
         return (
-          <>
-            {fields.slice(start, start + visible).map((field, offset) => {
-              const index = start + offset;
-              const text = field.secret
-                ? '•'.repeat(Array.from(values[field.key] ?? '').length)
-                : (values[field.key] ?? '');
-              const characters = Array.from(text);
-              const caret = index === active ? cursor : characters.length;
-              const available = Math.max(1, size.columns - labelWidth - LAYOUT.formDecorationColumns);
-              let from = caret;
-              while (from > 0 && stringWidth(characters.slice(from - 1, caret).join('')) < available) from--;
-              let to = caret;
-              while (to < characters.length && stringWidth(characters.slice(from, to + 1).join('')) < available) to++;
-              return (
-                <Text key={field.key} wrap="truncate-end" {...(index === active ? { color: ACCENT } : {})}>
-                  {index === active ? '› ' : '  '}
-                  {field.label}
-                  {' '.repeat(labelWidth - stringWidth(field.label))}：
-                  {safeText(characters.slice(from, caret).join(''))}
-                  {index === active && <Text inverse>{characters[caret] ?? ' '}</Text>}
-                  {safeText(characters.slice(caret + (index === active ? 1 : 0), to).join(''))}
-                  {!values[field.key] && field.placeholder ? ' ' + field.placeholder : ''}
-                </Text>
-              );
-            })}
-            <Text {...(active === fields.length ? { color: ACCENT } : {})}>
-              {active === fields.length ? '› ' : '  '}保存
-            </Text>
-            <Text {...(active === fields.length + 1 ? { color: ACCENT } : {})}>
-              {active === fields.length + 1 ? '› ' : '  '}返回
-            </Text>
-            {problem && <Text color="red">{problem.message}</Text>}
-          </>
+          <Text key={field.key} wrap="truncate-end" {...(index === active ? { color: ACCENT } : {})}>
+            {index === active ? '› ' : '  '}
+            {field.label}
+            {' '.repeat(labelWidth - stringWidth(field.label))}：{safeText(characters.slice(from, caret).join(''))}
+            {index === active && <Text inverse>{characters[caret] ?? ' '}</Text>}
+            {safeText(characters.slice(caret + (index === active ? 1 : 0), to).join(''))}
+            {!values[field.key] && field.placeholder ? ' ' + field.placeholder : ''}
+          </Text>
         );
-      }}
+      })}
+      <Text {...(active === fields.length ? { color: ACCENT } : {})}>{active === fields.length ? '› ' : '  '}保存</Text>
+      <Text {...(active === fields.length + 1 ? { color: ACCENT } : {})}>
+        {active === fields.length + 1 ? '› ' : '  '}返回
+      </Text>
+      {problem && <Text color="red">{problemLines.join('\n')}</Text>}
     </Frame>
   );
 }
 
-/** 展示等待阶段的消息，并响应当前任务的取消 */
+/** 显示等待进度并响应取消 */
 function Waiting({
   title,
   message,
@@ -526,186 +555,165 @@ function Waiting({
       cancel();
     } else if (key.escape) cancel();
   });
+  const layout = useLayout();
   return (
-    <Frame title={title} footer="Esc 取消">
-      {() => <Text>{message ?? '请稍候…'}</Text>}
+    <Frame layout={layout} title={title} footer="Esc 取消">
+      <Text>{message ?? '请稍候…'}</Text>
     </Frame>
   );
 }
 
-/** 展示执行快照，由 Ctrl+C 请求停止后续操作 */
+/** 显示执行进度并响应 Ctrl+C */
 function RunScreen({ view, interrupt }: Readonly<{ view: RunView; interrupt: () => void }>) {
   const [page, setPage] = useState(0);
+  const layout = useLayout();
+  const { width, height } = layout;
+  const summary = wrapAnsi(view.summary, width, { hard: true })
+    .split('\n')
+    .slice(0, Math.max(1, height - 2));
+  const lines = view.rows.flatMap(row => wrapLine(statusLine(row), width));
+  const pages = paginate(lines.length, height - summary.length, page);
   useInput((input, key) => {
     if (key.ctrl && input === 'c') interrupt();
-    else if (key.pageDown) setPage(previous => previous + 1);
-    else if (key.pageUp) setPage(previous => Math.max(0, previous - 1));
+    else if (key.home || key.end) setPage(key.home ? 0 : pages.last);
+    else if (key.pageDown || key.pageUp) setPage(previous => pages.move(previous, key.pageUp ? -1 : 1));
   });
   return (
-    <Frame title={view.title} footer="PgUp/PgDn 查看进度 · Ctrl+C 停止后续操作">
-      {(height, width) => {
-        const lines = wrapAnsi(view.rows.map(statusLine).join('\n'), width, { hard: true }).split('\n');
-        const visible = Math.max(1, height - 2);
-        const start = Math.min(page * visible, Math.max(0, lines.length - visible));
-        return (
-          <>
-            <Text dimColor>{view.summary}</Text>
-            <Text>{lines.slice(start, start + visible).join('\n')}</Text>
-            {lines.length > visible && (
-              <Text dimColor>
-                {start + 1}–{Math.min(lines.length, start + visible)}/{lines.length}
-              </Text>
-            )}
-          </>
-        );
-      }}
+    <Frame layout={layout} title={view.title} footer="Ctrl+C 停止后续操作">
+      <Text dimColor>{summary.join('\n')}</Text>
+      <Report lines={lines} pages={pages} width={width} />
     </Frame>
   );
 }
 
-/** 根据可用行列决定环境信息、署名和标志是否能显示 */
-function homeLayout(width: number, height: number) {
-  const showEnvironment = height >= LAYOUT.homeExpandedRows;
-  const showCredit = height >= LAYOUT.homeCreditRows;
-  const showLogo = showEnvironment && width >= LAYOUT.homeLogoColumns;
+/** 计算终端页面布局 */
+function useLayout() {
+  const { columns, rows } = useWindowSize();
+  const gap = rows >= 14 ? 1 : 0;
+  return { width: Math.max(1, columns - 2), height: Math.max(1, rows - 3 - 2 * gap), gap };
+}
+
+/** 按可用宽度选择按键提示 */
+function fitHint(width: number, ...hints: string[]) {
+  return hints.find(hint => stringWidth(hint) <= width) ?? hints.at(-1) ?? '';
+}
+
+/** 计算分页范围和提示行数 */
+function paginate(length: number, room: number, page: number) {
+  const hasOverflow = length > room;
+  const shouldShowRange = hasOverflow && room > 1;
+  const visible = Math.max(1, room - (shouldShowRange ? 1 : 0));
+  const last = Math.max(0, Math.ceil(length / visible) - 1);
+  const start = Math.min(page, last) * visible;
   return {
-    showEnvironment,
-    showCredit,
-    showLogo,
-    rows:
-      LAYOUT.homeFixedRows +
-      (showLogo ? BRAND.logo.length : 1) +
-      (showCredit ? 1 : 0) +
-      (showEnvironment ? LAYOUT.homeEnvironmentRows : showCredit ? 1 : 0),
+    hasOverflow,
+    shouldShowRange,
+    last,
+    start,
+    end: Math.min(length, start + visible),
+    height: Math.min(visible, length) + (shouldShowRange ? 1 : 0),
+    move: (previous: number, direction: number) => Math.max(0, Math.min(last, Math.min(last, previous) + direction)),
   };
 }
 
-/** 按当前终端空间显示首页标题与环境信息 */
-function HomeHeader({ width, height }: Readonly<{ width: number; height: number }>) {
-  const platform = process.platform === 'win32' ? 'Windows' : process.platform === 'darwin' ? 'macOS' : 'Linux';
-  const { showLogo, showCredit, showEnvironment } = homeLayout(width, height);
+/** 折行并保留状态高亮 */
+function wrapLine(line: string, width: number) {
+  const color = line.startsWith('✕ ')
+    ? 'red'
+    : line.startsWith('! ')
+      ? 'yellow'
+      : line.startsWith('── ')
+        ? ACCENT
+        : undefined;
+  return wrapAnsi(line, width, { hard: true })
+    .split('\n')
+    .map(text => ({ text, color }));
+}
+
+/** 显示当前页和翻页键 */
+function Report({
+  lines,
+  pages,
+  width,
+  keys = 'PgUp/PgDn',
+}: Readonly<{
+  lines: ReturnType<typeof wrapLine>;
+  pages: ReturnType<typeof paginate>;
+  width: number;
+  keys?: string;
+}>) {
   return (
-    <Box flexDirection="column">
-      <Text color={ACCENT}>{'═'.repeat(Math.min(BANNER_WIDTH, width))}</Text>
-      {showLogo ? (
-        BRAND.logo.map((line, index) => (
-          <Text key={index} color={ACCENT} bold>
-            {'  ' + line}
-          </Text>
-        ))
-      ) : (
-        <Text bold color={ACCENT}>
-          {' '}
-          CCW
+    <>
+      {lines.slice(pages.start, pages.end).map(({ text, color }, index) => (
+        <Text key={index} wrap="truncate-end" {...(color ? { color, bold: true } : {})}>
+          {text || ' '}
         </Text>
+      ))}
+      {pages.shouldShowRange && (
+        <PageHint width={width} keys={keys} range={`${pages.start + 1}–${pages.end}/${lines.length}`} />
       )}
-      <Text bold wrap="truncate-end">
-        {' '}
-        {BRAND.title} <Text dimColor>V{BRAND.versionNumber}</Text>
-      </Text>
-      {showCredit && <Text dimColor> {BRAND.credit}</Text>}
-      {showEnvironment ? (
-        <>
-          <Text color={ACCENT}>{'─'.repeat(Math.min(BANNER_WIDTH, width))}</Text>
-          <Text bold> 当前环境状态</Text>
-          <Text>
-            {' '}
-            1. 系统 {platform} ({os.arch()})
-          </Text>
-          <Text> 2. Node {process.version}</Text>
-          <Text wrap="truncate-end"> 3. 主目录 {safeText(os.homedir())}</Text>
-        </>
-      ) : (
-        showCredit && (
-          <Text dimColor wrap="truncate-end">
-            {' '}
-            {platform} ({os.arch()}) · Node {process.version}
-          </Text>
-        )
-      )}
-      <Text color={ACCENT}>{'═'.repeat(Math.min(BANNER_WIDTH, width))}</Text>
-      <Text bold>请选择：</Text>
-    </Box>
+    </>
   );
 }
 
-/** 为标题、页脚和滚动内容分配终端空间 */
+/** 显示可见条目范围 */
+function PageHint({ width, range, keys = 'PgUp/PgDn' }: Readonly<{ width: number; range: string; keys?: string }>) {
+  const hint = `${range}  ${keys} 翻页`;
+  return (
+    <Text dimColor wrap="truncate-end">
+      {keys === '←→' ? hint : fitHint(width, hint + '  Home/End 首尾', hint, range)}
+    </Text>
+  );
+}
+
+/** 渲染页面标题、正文和按键提示 */
 function Frame({
+  layout,
   title,
   footer,
-  page = 0,
-  reserveRows = LAYOUT.defaultContentRows,
   home = false,
   children,
 }: Readonly<{
+  layout: ReturnType<typeof useLayout>;
   title: string;
   footer: string;
-  page?: number;
-  reserveRows?: number;
   home?: boolean;
-  children: (height: number, width: number) => ReactNode;
+  children: ReactNode;
 }>) {
-  const size = useWindowSize();
-  const width = Math.max(LAYOUT.minimumColumns, size.columns - 1);
-  const height = Math.max(LAYOUT.minimumRows, size.rows - 1);
-  const [name = '', ...body] = safeText(title).split('\n');
-  const lines = wrapAnsi(body.join('\n'), width, { hard: true }).split('\n').filter(Boolean);
-  const detailHeight = Math.min(
-    Math.max(1, height - reserveRows - LAYOUT.headerRows - LAYOUT.footerRows - LAYOUT.sectionGapRows),
-    lines.length,
-  );
-  const start = Math.min(page * detailHeight, Math.max(0, lines.length - detailHeight));
-  const hasPages = lines.length > detailHeight;
-  const headerHeight = home ? homeLayout(width, height).rows : LAYOUT.headerRows + detailHeight + (hasPages ? 1 : 0);
-  const contentHeight = Math.max(1, height - headerHeight - LAYOUT.footerRows);
+  const { width, gap } = layout;
+  const canShowTitle = stringWidth(`${TITLE_PREFIX}${BRAND.title}  v${BRAND.versionNumber}`) <= width;
+  const color = title.includes('失败') ? 'red' : title.includes('部分完成') ? 'yellow' : ACCENT;
   return (
-    <Box flexDirection="column" width={width} height={height}>
-      {home ? (
-        <HomeHeader width={width} height={height} />
-      ) : (
-        <>
-          <Box
-            borderStyle="double"
-            borderColor={ACCENT}
-            paddingX={1}
-            width={Math.min(BANNER_WIDTH, width)}
-            flexShrink={0}
-          >
-            <Text bold color={ACCENT} wrap="truncate-end">
-              CCW · {name}
-            </Text>
-          </Box>
-          {lines.slice(start, start + detailHeight).map((line, index) => (
-            <Text key={index}>{line}</Text>
-          ))}
-          {hasPages && (
-            <Text dimColor>
-              PgUp/PgDn 阅读 · {start + 1}–{Math.min(lines.length, start + detailHeight)}/{lines.length}
-            </Text>
-          )}
-        </>
-      )}
-      <Box flexDirection="column" height={contentHeight} marginTop={1} flexShrink={0}>
-        {children(contentHeight, width)}
+    <Box flexDirection="column" width={width} marginLeft={1}>
+      <Text bold wrap="truncate-end">
+        <Text color={ACCENT}>{TITLE_PREFIX}</Text>
+        {home ? (
+          <>
+            {canShowTitle && BRAND.title + '  '}
+            <Text dimColor>v{BRAND.versionNumber}</Text>
+          </>
+        ) : (
+          <Text color={color}>{title}</Text>
+        )}
+      </Text>
+      <Box flexDirection="column" marginY={gap}>
+        {children}
       </Box>
-      <Box marginTop={1}>
-        <Text dimColor wrap="truncate-end">
-          {footer}
-        </Text>
-      </Box>
+      <Text dimColor wrap="truncate-end">
+        {footer}
+      </Text>
     </Box>
   );
 }
 
-/** 交接输入前通知 Node 暂停底层读取 */
+/** 暂停终端输入 */
 async function pauseReading() {
-  // Ink 使用 readable 模式，pause() 可能不发出暂停事件
   process.stdin.pause();
   process.stdin.emit('pause');
   await new Promise<void>(resolve => process.nextTick(resolve));
 }
 
-/** 保留 Error 实例，其他抛出值仅使用已知的问题码 */
+/** 规范化终端错误 */
 function asError(error: unknown, fallback: string) {
   return error instanceof Error ? error : new Error(fallback);
 }

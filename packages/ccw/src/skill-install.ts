@@ -1,23 +1,20 @@
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { stripVTControlCharacters } from 'node:util';
-import { SKILL_ENTRY, skillSourceFor, skillsCliArgs } from './management-catalog.js';
+import { SKILL_ENTRY, skillSourceFor } from './management-catalog.js';
 import type { SkillSuite } from './management-catalog.js';
-import { isVersion, resolveNpmView } from './npm-registry.js';
-import type { NpmResolution } from './npm-registry.js';
 import { isObject, isGitRevision, errorCode } from './machine.js';
-import type {
-  CommandResult,
-  FileEntry,
-  Machine,
-  SkillSourceRequest,
-  SkillSourceSnapshot,
-  TreeFile,
-} from './machine.js';
-import { json, object, success, normalizePath, unchanged, commandReceipt, cancelled, isReadStop } from './model.js';
-import type { Change, Context, Prepared, Effect } from './model.js';
-import { readSkillSources, ownsSkill, checkSkillSource, skillFilesStamp, writeSkillSources } from './skill-files.js';
+import type { FileEntry, SkillSourceRequest, SkillSourceSnapshot, TreeFile } from './machine.js';
+import { json, object, success, normalizePath, unchanged, cancelled, isReadStop } from './model.js';
+import type { Change, Context, Prepared, Effect, SkillSelection } from './model.js';
+import {
+  readSkillSources,
+  ownsSkill,
+  checkSkillSource,
+  skillFilesStamp,
+  writeSkillSources,
+  verifySkillRoots,
+} from './skill-files.js';
 import { step, diagnoseVerificationException } from './work.js';
 import type { Receipt, Work } from './work.js';
 import { jsonFingerprint } from './frozen-json.js';
@@ -25,470 +22,350 @@ import { jsonFingerprint } from './frozen-json.js';
 const ASSET_ROOT = fileURLToPath(new URL('../assets/', import.meta.url));
 const MAX_SKILL_DIRECTORY_LENGTH = 255;
 
-type SkillSelection = { readonly group: string } | { readonly member: string };
-type SkillAcquisition =
-  { readonly cli: NpmResolution<string> } | { readonly readSource: NonNullable<Machine['skillSource']> };
-
-/**
- * 准备单个技能或套件的安装
- *
- * @param ctx - 提供技能目录、来源存储及受限读写能力
- * @returns 按单个成员或套件准备延迟执行工作的安装器
- * @remarks 准备阶段冻结来源、成员和目标，确认后才写入受管目录
- * 结构化路径在发布前核验候选文件树，CLI 路径在同一计划内共用一次版本查询
- * 取消停止后续写入，已发生的文件变化仍须核验
- */
-export function createSkillInstaller(ctx: Context) {
-  let cliResolution: Promise<NpmResolution<string> | null> | undefined;
-  /** 按平台选择来源读取方式，CLI 版本及来源在同一计划中复用 */
-  async function prepare(source: SkillSource, records: Readonly<Record<string, unknown>>, selection?: SkillSelection) {
-    if (ctx.platform === 'win32' && ctx.machine.skillSource)
-      return prepareSkillRefresh(ctx, { readSource: ctx.machine.skillSource }, source, records, selection);
-    cliResolution ??= resolveNpmView(ctx.machine, 'skills@latest', 'version', value =>
-      isVersion(value) ? value : null,
-    );
-    const cli = await cliResolution;
-    if (!cli) throw new Error('source-version-unavailable');
-    return prepareSkillRefresh(ctx, { cli }, source, records, selection);
-  }
-  return {
-    /**
-     * 准备一个随包或已知套件成员
-     *
-     * @param name - Claude 技能目录名
-     * @throws Error - 名称无效、来源未知、列表缺少成员、读取取消或来源不可用时拒绝
-     */
-    async member(name: string) {
-      validateSkillName(name);
-      const directory = path.join(ctx.claudeRoot, 'skills', name);
-      const records = await readSkillSources(ctx);
-      const record = records[directory];
-      const origin = skillSourceFor(name, isObject(record) ? record.repository : undefined);
-      if (!origin) throw new Error('not-in-update-catalog');
-      if (origin.kind === 'bundled') {
-        const source = path.dirname(path.join(ASSET_ROOT, origin.asset));
-        return prepare({ ...origin, source, stamp: await ctx.machine.treeStamp(source) }, records, {
-          member: name,
-        });
-      }
-      return prepare(await remoteSource(ctx, origin.repository, origin.folder), records, { member: name });
-    },
-    /**
-     * 按套件声明准备指定组或整仓成员
-     *
-     * @param suite - 已登记的仓库、发现目录和可选分组
-     * @throws Error - 来源不可用、读取取消或缺少可选成员时拒绝
-     */
-    async suite(suite: SkillSuite) {
-      const records = await readSkillSources(ctx);
-      const source = await remoteSource(ctx, suite.repository, suite.folder);
-      return prepare(source, records, suite.group === undefined ? undefined : { group: suite.group });
-    },
-  };
-}
-
 interface SkillSource {
   readonly repository: string;
   readonly revision: string;
-  readonly source: string;
+  readonly address: string;
   readonly folder?: string;
   readonly stamp?: string | null;
 }
 
-/** 预览冻结的目标，供写前复核和结果核验 */
-interface RefreshTarget {
-  readonly name: string;
-  readonly directory: string;
-  /** 上游发现的成员名，缺失时只清理旧成员 */
-  readonly installName: string | undefined;
-  readonly record: unknown;
-  readonly before: string | null;
-  readonly kind: FileEntry['kind'] | undefined;
-  readonly isRegisteredSharedLink: boolean;
-  /** 归属尚未确认时只允许核对相同内容并登记来源 */
-  readonly mayOnlyConfirm?: boolean;
-  readonly backup?: string;
+type SkillMember = ReturnType<typeof normalizeMembers>[number];
+type RefreshSelection = { readonly member: string } | { readonly suite: SkillSuite; readonly choice?: SkillSelection };
+
+/** 划分主组与其他可选成员 */
+function groupMembers(available: readonly SkillMember[], group: string) {
+  const mainGroup = normalizeGroup(group);
+  const main = available.filter(member => normalizeGroup(member.group) === mainGroup);
+  if (!main.length) throw new Error('skill-group-missing');
+  const other = available.filter(member => !member.group || normalizeGroup(member.group) === 'general');
+  return { main, other };
 }
 
-/** 冻结刷新范围与来源证据，供结构化和 CLI 路径共用 */
-async function prepareSkillRefresh(
-  ctx: Context,
-  acquisition: SkillAcquisition,
-  source: SkillSource,
-  records: Readonly<Record<string, unknown>>,
-  selection?: SkillSelection,
-): Promise<Prepared> {
-  const root = path.join(ctx.claudeRoot, 'skills');
-  const readEntryKinds = async () => new Map((await ctx.machine.entries(root)).map(entry => [entry.name, entry.kind]));
-  await verifySkillRoots(ctx, root);
+/** 校验并筛选安装成员 */
+function selectMembers(available: readonly SkillMember[], selection: RefreshSelection): readonly SkillMember[] {
+  if ('member' in selection) return available.filter(member => member.directory === selection.member);
+  const { suite, choice } = selection;
+  if (suite.group !== undefined) {
+    const { main, other } = groupMembers(available, suite.group);
+    if (!choice) return main;
+    const requested = new Set(choice.other);
+    const extra = other.filter(member => requested.has(member.directory));
+    if (requested.size !== choice.other.length || extra.length !== requested.size)
+      throw new Error('skill-selection-invalid');
+    return [...(choice.main ? main : []), ...extra];
+  }
+  return Object.keys(suite.members).map(name => {
+    const match = available.find(member => member.directory === name && member.name === name);
+    if (!match) throw new SkillProblem('skill-required-missing', name);
+    return match;
+  });
+}
+
+/** 读取指定提交的技能分组 */
+export async function groupedSkillSource(ctx: Context, suite: SkillSuite) {
+  if (!suite.group) throw new Error('unknown-selection');
+  const source = await remoteSource(ctx, suite.repository, suite.folder);
+  const { available } = await discoverSkills(ctx, source);
+  const { main, other } = groupMembers(available, suite.group);
+  return {
+    revision: source.revision,
+    main: main.map(item => item.directory),
+    other: other.map(item => item.directory),
+  };
+}
+
+/** 发现技能并固定暂存来源 */
+async function discoverSkills(ctx: Context, source: SkillSource) {
+  const readSource = ctx.machine.skillSource;
+  if (!readSource) throw new Error('skill-source-unavailable');
   const request: SkillSourceRequest = {
-    address: source.source,
+    address: source.address,
     ...(source.stamp === undefined ? { revision: source.revision, folder: source.folder ?? '' } : {}),
   };
-  const usesStaging = 'readSource' in acquisition;
-  const prefix = usesStaging ? [] : skillsCliArgs(acquisition.cli.value);
-  const env = {
-    CLAUDE_CONFIG_DIR: ctx.claudeRoot,
-    XDG_STATE_HOME: ctx.storage,
-    NO_COLOR: '1',
-    FORCE_COLOR: undefined,
-    npm_config_registry: usesStaging ? undefined : acquisition.cli.registry,
+  const available = normalizeMembers(await readSource(request));
+  const snapshot = (members: readonly SkillMember[]) => new Map(members.map(member => [member.directory, member]));
+  return {
+    available,
+    load: async (selected: readonly string[], signal?: AbortSignal) => {
+      const candidate = await readSource({ ...request, selected }, signal ? { signal } : undefined);
+      unchanged(snapshot(normalizeMembers(candidate)), snapshot(available));
+      return candidate.payloads;
+    },
   };
-  const available = usesStaging
-    ? stagedMembers(await acquisition.readSource(request))
-    : listedSkills(
-        success(await ctx.machine.npm([...prefix, 'a', source.source, '--list'], { env }), 'skill-source-unavailable'),
-      );
-  const group = selection && 'group' in selection ? selection.group : undefined;
-  const members = selection
-    ? available.filter(skill =>
-        'group' in selection
-          ? normalizeGroup(skill.group) === normalizeGroup(selection.group)
-          : skill.directory === selection.member,
+}
+
+/** 创建技能安装器 */
+export function createSkillInstaller(ctx: Context) {
+  return {
+    /** 准备安装单个技能 */
+    async member(name: string) {
+      validateSkillName(name);
+      const records = await readSkillSources(ctx);
+      const record = records[path.join(ctx.claudeRoot, 'skills', name)];
+      const origin = skillSourceFor(name, isObject(record) ? record.repository : undefined);
+      if (!origin) throw new Error('not-in-update-catalog');
+      if (origin.kind === 'bundled') {
+        const address = path.dirname(path.join(ASSET_ROOT, origin.asset));
+        return prepareSkillRefresh(ctx, { ...origin, address, stamp: await ctx.machine.treeStamp(address) }, records, {
+          member: name,
+        });
+      }
+      if (!origin.canInstallSeparately) throw new Error('skill-suite-required');
+      return prepareSkillRefresh(ctx, await remoteSource(ctx, origin.repository, origin.folder), records, {
+        member: name,
+      });
+    },
+    /** 准备安装套件或选定分组 */
+    async suite(suite: SkillSuite, choice?: SkillSelection) {
+      if (
+        choice !== undefined &&
+        (!suite.group ||
+          !choice ||
+          typeof choice.main !== 'boolean' ||
+          !Array.isArray(choice.other) ||
+          typeof choice.revision !== 'string' ||
+          !isGitRevision(choice.revision))
       )
-    : available;
-  if (!members.length) throw new Error('skill-payload-missing');
-  if (members.some(member => 'hasDuplicates' in member && member.hasDuplicates)) throw new Error('skill-name-conflict');
-  if ((selection || usesStaging) && members.some(skill => skill.name.startsWith('-') || skill.name === '*'))
+        throw new Error('skill-selection-invalid');
+      const records = await readSkillSources(ctx);
+      const source = await remoteSource(ctx, suite.repository, suite.folder);
+      if (choice && choice.revision !== source.revision) throw new Error('skill-list-changed');
+      return prepareSkillRefresh(ctx, source, records, { suite, ...(choice ? { choice } : {}) });
+    },
+  };
+}
+
+/** 准备技能更新并复用暂存文件 */
+async function prepareSkillRefresh(
+  ctx: Context,
+  source: SkillSource,
+  records: Readonly<Record<string, unknown>>,
+  selection: RefreshSelection,
+): Promise<Prepared> {
+  const { available, load } = await discoverSkills(ctx, source);
+  const members = selectMembers(available, selection);
+  if (!members.length) throw new Error('skill-selection-invalid');
+  if (members.some(member => member.hasDuplicates)) throw new Error('skill-name-conflict');
+  if (members.some(skill => skill.name.startsWith('-') || skill.name === '*'))
     throw new Error('skill-cli-output-invalid');
   const installNames = new Map(members.map(skill => [skill.directory, skill.name]));
+  let staged: ReturnType<typeof load> | undefined;
+  const stage = (signal?: AbortSignal) => (staged ??= load([...installNames.values()], signal));
+
+  const { planned, verifyBefore, verifyRoot } = await freezeTargets(ctx, source, records, installNames);
+  // 判断预览是否需要候选文件
+  const needsCandidate = (target: RefreshTarget) =>
+    target.canOnlyConfirm ||
+    (target.link?.stamp !== undefined &&
+      target.record !== undefined &&
+      !ownsSkill(target.record, source.repository, target.link.stamp));
+  const stageCandidates = async (signal?: AbortSignal) => {
+    const payloads = await stage(signal);
+    const selected = planned.map(target => {
+      try {
+        const files = payloads.get(target.name);
+        if (!files) throw new Error('skill-payload-missing');
+        const stamp = skillFilesStamp(files);
+        return { target, files, record: { repository: source.repository, revision: source.revision, stamp } };
+      } catch (error) {
+        throw new SkillProblem(errorCode(error), target.name);
+      }
+    });
+    if (payloads.size !== selected.length) throw new Error('skill-payload-missing');
+    return selected;
+  };
+  const frozen = planned.some(needsCandidate) ? await stageCandidates() : undefined;
+  for (const { target, record } of frozen ?? [])
+    if (needsCandidate(target) && record.stamp !== (target.link?.stamp ?? target.before))
+      throw new SkillProblem('local-edits-preserved', target.name);
+  const operation = prepareStagedRefresh(ctx, {
+    changes: previewRefresh(source.repository, selection, planned),
+    verifyRoot,
+    verifyBefore,
+    async stage(signal) {
+      const selected = await stageCandidates(signal);
+      if (frozen)
+        unchanged(
+          selected.map(item => item.record),
+          frozen.map(item => item.record),
+        );
+      return selected;
+    },
+  });
+  return {
+    ...operation,
+    action: planned.some(target => target.before !== null) ? 'update' : 'install',
+    skillDirectories: planned.map(target => target.directory),
+  };
+}
+
+/** 固定技能入口、来源和锁记录 */
+async function freezeTargets(
+  ctx: Context,
+  source: SkillSource,
+  records: Readonly<Record<string, unknown>>,
+  installNames: ReadonlyMap<string, string>,
+) {
+  const root = path.join(ctx.claudeRoot, 'skills');
+  const readEntryKinds = async () => new Map((await ctx.machine.entries(root)).map(entry => [entry.name, entry.kind]));
   const sharedLockFile = path.join(ctx.home, '.agents/.skill-lock.json');
   const ccwLockFile = path.join(ctx.storage, 'skills/.skill-lock.json');
-  const readLock = async (file: string) => object((await json(ctx.machine, file)).skills);
-  const [sharedLock, ccwLock] = await Promise.all([readLock(sharedLockFile), readLock(ccwLockFile)]);
-  const locks = [
-    { file: sharedLockFile, skills: sharedLock },
-    { file: ccwLockFile, skills: ccwLock },
-  ];
-  const repositoryName = source.repository.replace('https://github.com/', '');
-  const isRepositoryLock = (record: unknown): record is Record<string, unknown> =>
-    isObject(record) && record.sourceType === 'github' && record.source === repositoryName;
-  const namesForRepository = (skills: Readonly<Record<string, unknown>>) =>
-    Object.entries(skills)
-      .filter(([, record]) => isRepositoryLock(record))
-      .map(([name]) => installedName(name));
-  const sharedSkillNames = new Set(namesForRepository(sharedLock));
-  // 共享锁的同名登记须与链接的实际目标一起核对
-  const pointsToSharedSkill = async (name: string, directory: string) => {
-    const actual = await ctx.machine.realpath(directory);
-    const expected = path.join(ctx.home, '.agents', 'skills', name);
-    return actual !== null && normalizePath(ctx.platform, actual) === normalizePath(ctx.platform, expected);
+  // 仅记录选中成员的锁信息
+  const readLocks = async () => {
+    const selectedLock = async (file: string) => {
+      const skills = object((await json(ctx.machine, file)).skills);
+      return Object.fromEntries(Object.entries(skills).filter(([name]) => installNames.has(installedName(name))));
+    };
+    return Promise.all([selectedLock(sharedLockFile), selectedLock(ccwLockFile)]);
   };
+  const locks = await readLocks();
   const entries = await readEntryKinds();
-  const backupRoot = usesStaging ? await skillBackupRoot(ctx, root) : undefined;
-  // 只有整仓刷新才清理本次列表以外的旧成员，旧来源记录不含分组
-  const oldNames = selection
-    ? []
-    : [
-        ...sharedSkillNames,
-        ...namesForRepository(ccwLock),
-        ...Object.entries(records)
-          .filter(
-            ([directory, record]) =>
-              path.dirname(directory) === root && isObject(record) && record.repository === source.repository,
-          )
-          .map(([directory]) => path.basename(directory)),
-      ];
-  const planned = await Promise.all(
-    [...new Set([...installNames.keys(), ...oldNames])].map(async (name): Promise<RefreshTarget> => {
+  const backupRoot = await skillBackupRoot(ctx, root);
+  const planned: RefreshTarget[] = [];
+  for (const name of installNames.keys()) {
+    try {
       validateSkillName(name);
       const directory = path.join(root, name);
       const record = records[directory];
-      const before = await ctx.machine.treeStamp(directory);
-      const kind = entries.get(name);
       const origin = skillSourceFor(name, source.repository);
       if (origin && origin.repository !== source.repository) throw new Error('integration-source-conflict');
       checkSkillSource(record, source.repository);
-      const isRegisteredSharedLink =
-        record === undefined &&
-        kind === 'link' &&
-        sharedSkillNames.has(name) &&
-        (await pointsToSharedSkill(name, directory));
-      let mayOnlyConfirm = false;
-      if (before !== null) {
-        const owned = (kind === 'directory' || kind === 'link') && ownsSkill(record, source.repository, before);
-        const empty =
-          record === undefined && kind === 'directory' && (await ctx.machine.entries(directory)).length === 0;
-        if (!owned && !isRegisteredSharedLink && !empty) {
-          mayOnlyConfirm = usesStaging && kind === 'directory' && installNames.has(name);
-          if (!mayOnlyConfirm) throw new Error('local-edits-preserved');
-        }
+      const before = await ctx.machine.treeStamp(directory);
+      const kind = entries.get(name);
+      const target = { name, directory, record, before, kind };
+      if (before === null && kind === undefined) {
+        planned.push(target);
+        continue;
       }
-      return {
-        name,
-        directory,
-        installName: installNames.get(name),
-        record,
-        before,
-        kind,
-        isRegisteredSharedLink,
-        ...(mayOnlyConfirm ? { mayOnlyConfirm } : {}),
-        ...(backupRoot && before !== null && !mayOnlyConfirm
-          ? { backup: path.join(backupRoot, '.ccw-skill-backup-' + randomUUID()) }
-          : {}),
-      };
-    }),
-  );
-  const targets = new Map(planned.map(target => [target.name, target]));
-  // 缺项表示未核实；null 表示已清空；字符串表示已核实安装后的目录摘要
-  const outcomes = new Map<RefreshTarget, string | null>();
-  const markCleared = (target: RefreshTarget, effects: Effect[]) => {
-    if (target.before !== null && !outcomes.has(target))
-      effects.push({ state: 'done', code: 'skill-removed', detail: target.name });
-    outcomes.set(target, null);
-  };
-  // 共享锁会被同批其他来源更新，只冻结当前来源及目标名称
-  const lockScope = (skills: Readonly<Record<string, unknown>>) =>
-    Object.fromEntries(
-      Object.entries(skills).filter(
-        ([name, record]) => targets.has(installedName(name)) || (!selection && isRepositoryLock(record)),
-      ),
-    );
-  const verifyTarget = async (
-    target: RefreshTarget,
-    current: Readonly<Record<string, unknown>>,
-    currentEntries: ReadonlyMap<string, FileEntry['kind']>,
-  ) => {
-    unchanged(currentEntries.get(target.name), target.kind);
-    unchanged(await ctx.machine.treeStamp(target.directory), target.before);
-    unchanged(jsonFingerprint(current[target.directory]), jsonFingerprint(target.record));
-    if (target.isRegisteredSharedLink) unchanged(await pointsToSharedSkill(target.name, target.directory), true);
-  };
-  const verifyBefore = async () => {
-    await verifySkillRoots(ctx, root);
+      if (before === null || (kind !== 'directory' && kind !== 'link')) throw new Error('local-edits-preserved');
+      const isOwned = ownsSkill(record, source.repository, before);
+      if (kind === 'directory' && !isOwned) {
+        // 仅允许补登记
+        planned.push({ ...target, canOnlyConfirm: true });
+        continue;
+      }
+      const backupName = ('.ccw-skill-backup-' + randomUUID() + '-' + name).slice(0, MAX_SKILL_DIRECTORY_LENGTH);
+      const backup = path.join(backupRoot, backupName);
+      if (kind === 'link') {
+        const link = await inspectSkillLink(ctx, name, directory, isOwned, locks[0], source.repository);
+        planned.push({ ...target, backup, link });
+      } else planned.push({ ...target, backup });
+    } catch (error) {
+      throw new SkillProblem(errorCode(error), name);
+    }
+  }
+
+  const verifyRoot = () => verifySkillRoots(ctx, backupRoot);
+  const verifyBefore = async (targets: readonly RefreshTarget[] = planned) => {
+    await verifyRoot();
+    if (targets.some(target => target.backup))
+      unchanged(await ctx.machine.volumeId(backupRoot), await ctx.machine.volumeId(root));
+    if (source.stamp !== undefined) unchanged(await ctx.machine.treeStamp(source.address), source.stamp);
+    unchanged(await readLocks(), locks);
     const current = await readSkillSources(ctx);
-    if (source.stamp !== undefined) unchanged(await ctx.machine.treeStamp(source.source), source.stamp);
-    for (const lock of locks) unchanged(lockScope(await readLock(lock.file)), lockScope(lock.skills));
     const currentEntries = await readEntryKinds();
-    for (const target of planned) await verifyTarget(target, current, currentEntries);
+    for (const target of targets) {
+      unchanged(currentEntries.get(target.name), target.kind);
+      unchanged(jsonFingerprint(current[target.directory]), jsonFingerprint(target.record));
+      if (target.backup) unchanged(await ctx.machine.treeStamp(target.backup), null);
+      if (target.link) {
+        unchanged(await ctx.machine.realpath(target.directory), target.link.actual);
+        if (target.link.stamp !== undefined)
+          unchanged(await sharedSkillStamp(ctx, target.link.actual), target.link.stamp);
+      }
+      unchanged(await ctx.machine.treeStamp(target.directory), target.before);
+    }
   };
-  const changes = [
-    {
-      code: group !== undefined ? 'skills-group-refresh' : selection ? 'skill-source' : 'skills-refresh',
-      detail: group === undefined ? source.repository : `${group} · ${source.repository}`,
-    },
-    ...planned.flatMap(previewTarget),
-  ];
-  const planResult = (operation: Work): Prepared => ({
-    ...operation,
-    action: planned.some(target => target.before !== null) ? 'update' : 'install',
-    skillDirectories: planned
-      .filter(target => target.installName !== undefined || target.before !== null || target.record !== undefined)
-      .map(target => target.directory),
-  });
-  if (usesStaging) {
-    const readSource = acquisition.readSource;
-    return planResult(
-      prepareStagedRefresh(ctx, {
-        changes,
-        planned,
-        source,
-        verifyBefore,
-        async verifyTarget(target) {
-          await verifySkillRoots(ctx, root);
-          await verifyTarget(target, await readSkillSources(ctx), await readEntryKinds());
-        },
-        verifyRoot: () => verifySkillRoots(ctx, root),
-        async stage(signal) {
-          const candidate = await readSource(
-            { ...request, selected: members.map(member => member.name) },
-            signal ? { signal } : undefined,
-          );
-          unchanged(
-            new Map(stagedMembers(candidate).map(member => [member.directory, member])),
-            new Map(available.map(member => [member.directory, member])),
-          );
-          return candidate.payloads;
-        },
-      }),
-    );
-  }
-  let refreshFailure: string | undefined;
-  const operation = step(
-    changes,
-    async attempt => {
-      if (attempt.phase === 'pending') {
-        await verifyBefore();
-        return { state: 'ready' };
-      }
-      const failure = refreshFailure ?? attempt.receipt.failure;
-      await verifySkillRoots(ctx, root);
-      for (const target of planned) {
-        const expected = outcomes.get(target) ?? null;
-        if ((await ctx.machine.treeStamp(target.directory)) !== expected)
-          return { state: 'blocked', problem: failure ?? 'skill-install-unconfirmed' };
-      }
-      if (planned.some(target => target.installName !== undefined && typeof outcomes.get(target) !== 'string'))
-        return { state: 'blocked', problem: failure ?? 'skill-install-unconfirmed' };
-      if (failure) return { state: 'blocked', problem: failure };
-      return { state: 'complete' };
-    },
-    async (signal, verify) => {
-      const effects: Effect[] = [];
-      /** 登记已核实的部分效果，再交回原回执 */
-      const finishRefresh = async (receipt: Receipt) => {
-        if ([...outcomes].some(([target, stamp]) => stamp !== null || target.record !== undefined)) {
-          try {
-            await writeSkillSources(
-              ctx,
-              [...outcomes].map(([target, stamp]) => ({
-                directory: target.directory,
-                expectedDigest: jsonFingerprint(target.record),
-                source:
-                  stamp === null ? undefined : { repository: source.repository, revision: source.revision, stamp },
-              })),
-            );
-          } catch {
-            effects.push({ state: 'kept', code: 'source-metadata-unavailable' });
-          }
-        }
-        return { receipt, effects };
-      };
-      let receipt: Receipt | undefined;
-      try {
-        await verifyBefore();
-        const existing = planned.filter(target => target.before !== null);
-        if (existing.length) {
-          const privateHome = path.join(ctx.storage, 'skills-cli');
-          const removal = await dispatchSkillsCommand(
-            () =>
-              ctx.effects.npm(
-                [
-                  ...prefix,
-                  'remove',
-                  ...existing.map(target => target.name),
-                  '--global',
-                  '--agent',
-                  'claude-code',
-                  '--yes',
-                ],
-                {
-                  env: { ...env, HOME: privateHome, USERPROFILE: privateHome },
-                  ...(signal ? { signal } : {}),
-                },
-              ),
-            'skill-remove-failed',
-          );
-          receipt = removal.receipt;
-          await verify(async () => {
-            await verifySkillRoots(ctx, root);
-            for (const target of existing)
-              if ((await ctx.machine.treeStamp(target.directory)) === null) markCleared(target, effects);
-          });
-          if (receipt.failure !== null) return finishRefresh(receipt);
-          receipt = undefined;
-        }
-        await verifySkillRoots(ctx, root);
-        for (const target of planned) {
-          let current = await ctx.machine.treeStamp(target.directory);
-          if (
-            current !== null &&
-            current === target.before &&
-            (await ctx.machine.entries(target.directory)).length === 0
-          ) {
-            await verifySkillRoots(ctx, root);
-            await ctx.effects.removeTree(target.directory, current);
-            current = null;
-          }
-          if (current !== null) throw new Error('skill-remove-failed');
-          markCleared(target, effects);
-        }
-        const lockBeforeAdd = await readLock(ccwLockFile);
-        await verifySkillRoots(ctx, root);
-        for (const target of planned)
-          if (target.installName !== undefined) unchanged(await ctx.machine.treeStamp(target.directory), null);
-        await verifySkillRoots(ctx, root);
-        cancelled(signal);
-        const { receipt: installReceipt, output } = await dispatchSkillsCommand(
-          () =>
-            ctx.effects.npm(
-              [
-                ...prefix,
-                'a',
-                source.source,
-                '--skill',
-                ...(selection
-                  ? planned.flatMap(({ installName }) => (installName === undefined ? [] : [installName]))
-                  : ['*']),
-                '--agent',
-                'claude-code',
-                '--global',
-                '--yes',
-                '--copy',
-                '--json',
-              ],
-              { env, ...(signal ? { signal } : {}) },
-            ),
-          'skill-command-failed',
-        );
-        receipt = installReceipt;
-        await verify(async () => {
-          await verifySkillRoots(ctx, root);
-          const present = await readEntryKinds();
-          const markInstalled = (target: RefreshTarget, stamp: string) => {
-            if (typeof outcomes.get(target) === 'string') return;
-            outcomes.set(target, stamp);
-            effects.push({ state: 'done', code: 'skill-installed', detail: target.name });
-          };
-          for (const entry of output === undefined ? [] : cliEntries(output, installReceipt.failure === null)) {
-            const member = await verifyInstalledMember(ctx, entry, targets, present);
-            if (member) markInstalled(member.target, member.stamp);
-          }
-          if (installReceipt.kind === 'unknown') {
-            const changedLock = await readLock(ccwLockFile).catch(error => {
-              if (isReadStop(errorCode(error))) throw error;
-              return {};
-            });
-            const verifiedNames = new Set(
-              Object.entries(changedLock)
-                .filter(
-                  ([name, record]) =>
-                    isRepositoryLock(record) &&
-                    jsonFingerprint(record) !== jsonFingerprint(lockBeforeAdd[name]) &&
-                    (record.sourceUrl === source.source ||
-                      record.ref === source.revision ||
-                      record.commit === source.revision),
-                )
-                .map(([name]) => installedName(name)),
-            );
-            for (const target of planned) {
-              const { name, directory, installName } = target;
-              const kind = present.get(name);
-              if (installName === undefined || typeof outcomes.get(target) === 'string' || kind === undefined) continue;
-              const stamp = await readInstalledSkillStamp(ctx, directory, kind);
-              if (stamp !== null && (verifiedNames.has(name) || stamp === source.stamp)) {
-                markInstalled(target, stamp);
-              } else {
-                effects.push({ state: 'kept', code: 'preserved-at', detail: directory });
-                if (installReceipt.failure !== 'cancelled')
-                  effects.push({ state: 'kept', code: 'skill-source-unconfirmed', detail: name });
-              }
-            }
-          }
-        });
-      } catch (error) {
-        refreshFailure = receipt?.failure === 'cancelled' ? 'cancelled' : diagnoseVerificationException(receipt, error);
-      }
-      return finishRefresh(receipt ?? { kind: 'unknown', failure: refreshFailure ?? 'skill-install-unconfirmed' });
-    },
-  );
-  return planResult(operation);
+  return { planned, verifyRoot, verifyBefore };
 }
 
-/** 保留 CLI 的实际回执和可核验输出；底层拒绝时回执未知 */
-async function dispatchSkillsCommand(
-  dispatch: () => Promise<CommandResult>,
-  failure: string,
-): Promise<{ readonly receipt: Receipt; readonly output?: string }> {
-  try {
-    const result = await dispatch();
-    return { receipt: commandReceipt(result, failure), output: result.stdout };
-  } catch (error) {
-    return { receipt: { kind: 'unknown', failure: errorCode(error) } };
+/** 生成技能更新预览 */
+function previewRefresh(repository: string, selection: RefreshSelection, planned: readonly RefreshTarget[]) {
+  const changes: Change[] = [];
+  const isGrouped = 'suite' in selection && Boolean(selection.suite.group);
+  if (isGrouped) {
+    const other = selection.choice?.other.length ?? 0;
+    const main = planned.length - other;
+    const counts = [main ? '主组 ' + main + ' 个' : '', other ? '其他 ' + other + ' 个' : ''];
+    changes.push({ code: 'skills-group-refresh', detail: counts.filter(Boolean).join(' · ') });
+  }
+  const code = 'suite' in selection && !isGrouped ? 'skills-refresh' : 'skill-source';
+  changes.push({ code, detail: repository });
+  changes.push(...planned.flatMap(previewTarget));
+  return changes;
+}
+
+/** 技能错误码与成员目录名 */
+export class SkillProblem extends Error {
+  constructor(
+    readonly code: string,
+    readonly member: string,
+  ) {
+    super(code);
   }
 }
 
-/** 优先在技能发现目录之外保留原件，同卷路径允许用移动保留旧入口 */
+/** 技能入口与共享目标快照 */
+interface RefreshTarget {
+  readonly name: string;
+  readonly directory: string;
+  readonly record: unknown;
+  readonly before: string | null;
+  readonly kind: FileEntry['kind'] | undefined;
+  readonly link?: { readonly actual: string; readonly stamp?: string };
+  readonly canOnlyConfirm?: boolean;
+  readonly backup?: string;
+}
+
+/** 核验链接指向和来源 */
+async function inspectSkillLink(
+  ctx: Context,
+  name: string,
+  directory: string,
+  isOwned: boolean,
+  sharedLock: Readonly<Record<string, unknown>>,
+  repository: string,
+) {
+  const actual = await ctx.machine.realpath(directory);
+  if (actual === null) throw new Error('local-edits-preserved');
+  if (isOwned) return { actual };
+  const expected = path.join(ctx.home, '.agents', 'skills', name);
+  const matches = Object.entries(sharedLock).filter(([key]) => installedName(key) === name);
+  const lock = matches[0]?.[1];
+  if (
+    normalizePath(ctx.platform, actual) !== normalizePath(ctx.platform, expected) ||
+    matches.length !== 1 ||
+    !isObject(lock) ||
+    lock.sourceType !== 'github' ||
+    lock.source !== repository.replace('https://github.com/', '')
+  )
+    throw new Error('local-edits-preserved');
+  return { actual, stamp: await sharedSkillStamp(ctx, actual) };
+}
+
+/** 逐层核验共享目录并拒绝内部链接 */
+async function sharedSkillStamp(ctx: Context, directory: string) {
+  const inspect = async (parent: string) => {
+    const real = await ctx.machine.realpath(parent);
+    if (real === null || normalizePath(ctx.platform, real) !== normalizePath(ctx.platform, parent))
+      throw new Error('local-edits-preserved');
+    const entries = await ctx.machine.entries(parent);
+    if (parent === directory && !entries.some(entry => entry.name === SKILL_ENTRY && entry.kind === 'file'))
+      throw new Error('local-edits-preserved');
+    for (const entry of entries) {
+      if (entry.kind === 'link') throw new Error('local-edits-preserved');
+      if (entry.kind === 'directory') await inspect(path.join(parent, entry.name));
+    }
+  };
+  await inspect(directory);
+  if (!(await ctx.machine.read(path.join(directory, SKILL_ENTRY)))?.trim()) throw new Error('local-edits-preserved');
+  const stamp = await ctx.machine.treeStamp(directory);
+  if (stamp === null) throw new Error('local-edits-preserved');
+  return stamp;
+}
+
+/** 选择同卷备份目录 */
 async function skillBackupRoot(ctx: Context, root: string) {
   const [volume, storageVolume] = await Promise.all([ctx.machine.volumeId(root), ctx.machine.volumeId(ctx.storage)]);
   if (volume === storageVolume) return ctx.storage;
@@ -496,39 +373,53 @@ async function skillBackupRoot(ctx: Context, root: string) {
   return path.join(root, '.ccw-replaced');
 }
 
-/** 从目标生成用户可见的动作，缺失的旧成员只需要更新来源记录 */
+/** 生成单个入口的替换和恢复预览 */
 function previewTarget(target: RefreshTarget): readonly Change[] {
   const detail = target.name;
-  if (target.mayOnlyConfirm) return [{ code: 'skill-preview-confirm', detail }];
-  const backup = target.backup ? [{ code: 'skill-recovery-location', detail: target.backup }] : [];
-  if (target.installName === undefined)
-    return target.before === null ? [] : [{ code: 'skill-preview-remove', detail }, ...backup];
-  return [{ code: target.before === null ? 'skill-preview-install' : 'skill-preview-replace', detail }, ...backup];
+  if (target.canOnlyConfirm) return [{ code: 'skill-preview-confirm', detail }];
+  if (!target.backup) return [{ code: 'skill-preview-install', detail }];
+  return [
+    { code: target.link ? 'skill-preview-copy' : 'skill-preview-replace', detail },
+    { code: 'skill-recovery-location', detail: target.backup },
+  ];
+}
+
+interface Candidate {
+  readonly target: RefreshTarget;
+  readonly files: readonly TreeFile[];
+  readonly record: { readonly repository: string; readonly revision: string; readonly stamp: string };
 }
 
 interface StagedRefresh {
   readonly changes: readonly Change[];
-  readonly planned: readonly RefreshTarget[];
-  readonly source: SkillSource;
-  readonly verifyBefore: () => Promise<void>;
+  readonly verifyBefore: (targets?: readonly RefreshTarget[]) => Promise<void>;
   readonly verifyRoot: () => Promise<void>;
-  readonly verifyTarget: (target: RefreshTarget) => Promise<void>;
-  readonly stage: (signal?: AbortSignal) => Promise<ReadonlyMap<string, readonly TreeFile[]>>;
+  readonly stage: (signal?: AbortSignal) => Promise<readonly Candidate[]>;
 }
 
-/** 候选全部核验后才开始写入，逐目标结算已完成的效果与恢复位置 */
+/** 核验整套文件和登记后清理备份 */
 function prepareStagedRefresh(ctx: Context, refresh: StagedRefresh): Work {
-  const { changes, planned, source, verifyBefore, verifyRoot, verifyTarget, stage } = refresh;
-  const outcome = new Map<RefreshTarget, string | null>();
-  const installs = planned.filter(target => target.installName !== undefined);
-  const obsolete = planned.filter(target => target.installName === undefined);
-  const matches = async (location: string, stamp: string | null, kind: FileEntry['kind'] | undefined) => {
+  const { changes, verifyBefore, verifyRoot, stage } = refresh;
+  const published: Candidate[] = [];
+  let isRegistered = false;
+  const matchesEntry = async (location: string, stamp: string, kind: FileEntry['kind'] | undefined) => {
     if ((await ctx.machine.treeStamp(location)) !== stamp) return false;
-    if (stamp === null) return true;
     const entry = (await ctx.machine.entries(path.dirname(location))).find(
       entry => entry.name === path.basename(location),
     );
     return entry?.kind === kind;
+  };
+  const hasBackup = async ({ backup, before, kind }: RefreshTarget) =>
+    backup !== undefined && before !== null && matchesEntry(backup, before, kind);
+  const verifyInstalled = async (items: readonly Candidate[] = published) => {
+    await verifyRoot();
+    for (const { target, record } of items) {
+      if (!(await matchesEntry(target.directory, record.stamp, 'directory'))) throw new Error('target-changed');
+    }
+  };
+  const pendingRecords = async (items: readonly Candidate[] = published) => {
+    const records = await readSkillSources(ctx);
+    return items.filter(({ target, record }) => jsonFingerprint(records[target.directory]) !== jsonFingerprint(record));
   };
   return step(
     changes,
@@ -538,209 +429,140 @@ function prepareStagedRefresh(ctx: Context, refresh: StagedRefresh): Work {
         return { state: 'ready' };
       }
       if (attempt.receipt.failure) return { state: 'blocked', problem: attempt.receipt.failure };
-      await verifyRoot();
-      if (outcome.size !== planned.length) return { state: 'blocked', problem: 'skill-install-unconfirmed' };
-      for (const [target, stamp] of outcome) {
-        if (!(await matches(target.directory, stamp, 'directory')))
-          return { state: 'blocked', problem: 'target-changed' };
-      }
+      await verifyInstalled();
+      if (isRegistered && (await pendingRecords()).length) return { state: 'blocked', problem: 'target-changed' };
       return { state: 'complete' };
     },
     async (signal, verify) => {
       const effects: Effect[] = [];
-      const failed = (failure: string) => ({ receipt: { kind: 'unknown' as const, failure }, effects });
-      const reportBackup = (target: RefreshTarget) => {
-        if (target.backup) effects.push({ state: 'kept', code: 'preserved-at', detail: target.backup });
+      // 跟踪待清理的备份
+      const recovery = new Set<Candidate>();
+      const reportPending = (pending: readonly Candidate[]) => {
+        if (pending.length)
+          effects.push({
+            state: 'kept',
+            code: 'source-metadata-unavailable',
+            detail: pending.map(({ target }) => target.name).join('、'),
+          });
       };
-      try {
-        const payloads = await stage(signal);
-        if (payloads.size !== installs.length) throw new Error('skill-payload-missing');
-        const candidates = new Map(
-          installs.map(target => {
-            const files = payloads.get(target.name);
-            if (!files) throw new Error('skill-payload-missing');
-            const stamp = skillFilesStamp(files);
-            if (target.mayOnlyConfirm && target.before !== stamp) throw new Error('local-edits-preserved');
-            return [target, { files, stamp }] as const;
-          }),
-        );
-        await verifyBefore();
-        for (const target of [...installs, ...obsolete]) {
-          cancelled(signal);
-          await verifyTarget(target);
-          const candidate = candidates.get(target);
-          const stamp = candidate?.stamp ?? null;
-          const backup = target.backup;
-          const alreadyCurrent = candidate !== undefined && target.kind === 'directory' && target.before === stamp;
-          if (!alreadyCurrent && (candidate || target.before !== null)) {
-            let receipt: Receipt;
-            try {
-              if (candidate)
-                await ctx.effects.replaceTree(target.directory, candidate.files, target.before, target.backup);
-              else if (target.before !== null)
-                await ctx.effects.removeTree(target.directory, target.before, target.backup);
-              receipt = { kind: 'returned', failure: null };
-            } catch (error) {
-              receipt = { kind: 'unknown', failure: errorCode(error) };
-            }
-            let retained = false;
-            let confirmed = false;
-            let verificationFailure: string | undefined;
-            try {
-              confirmed = await verify(async () => {
-                await verifyRoot();
-                retained = backup !== undefined && (await matches(backup, target.before, target.kind));
-                return (await matches(target.directory, stamp, 'directory')) && (!backup || retained);
-              });
-            } catch (error) {
-              verificationFailure = diagnoseVerificationException(receipt, error);
-            }
-            if (!confirmed) {
-              if (retained) reportBackup(target);
-              return failed(verificationFailure ?? receipt.failure ?? 'skill-install-unconfirmed');
-            }
-            effects.push({
-              state: 'done',
-              code: candidate ? 'skill-installed' : 'skill-removed',
-              detail: target.name,
-            });
-          }
-          if (alreadyCurrent) effects.push({ state: 'kept', code: 'skill-current', detail: target.name });
-          outcome.set(target, stamp);
-          const record = candidate
-            ? { repository: source.repository, revision: source.revision, stamp: candidate.stamp }
-            : undefined;
-          let recorded = true;
-          if (jsonFingerprint(target.record) !== jsonFingerprint(record)) {
-            try {
-              await writeSkillSources(ctx, [
-                { directory: target.directory, expectedDigest: jsonFingerprint(target.record), source: record },
-              ]);
-            } catch {
-              recorded = false;
-              if (!effects.some(effect => effect.code === 'source-metadata-unavailable'))
-                effects.push({ state: 'kept', code: 'source-metadata-unavailable' });
-            }
-          }
-          if (backup && target.before !== null && !alreadyCurrent) {
-            if (!recorded) reportBackup(target);
-            else {
-              try {
-                if (!(await matches(backup, target.before, target.kind))) throw new Error('target-changed');
-                await ctx.effects.removeTree(backup, target.before);
-              } catch {
-                if (await verify(() => matches(backup, target.before, target.kind))) reportBackup(target);
-              }
-            }
-          }
-          cancelled(signal);
+
+      async function publish(candidate: Candidate) {
+        const { target, files, record } = candidate;
+        cancelled(signal);
+        await verifyBefore([target]);
+        if (target.canOnlyConfirm) {
+          unchanged(record.stamp, target.before);
+          effects.push({ state: 'kept', code: 'skill-current', detail: target.name });
+          published.push(candidate);
+          return;
         }
-        return { receipt: { kind: 'returned', failure: null }, effects };
-      } catch (error) {
-        return failed(errorCode(error));
+        if (target.before !== null && !target.backup) throw new Error('local-edits-preserved');
+        unchanged(skillFilesStamp(files), record.stamp);
+        if (target.backup) recovery.add(candidate);
+        let receipt: Receipt;
+        try {
+          await ctx.effects.replaceTree(target.directory, files, target.before, target.backup);
+          receipt = { kind: 'returned', failure: null };
+        } catch (error) {
+          receipt = { kind: 'unknown', failure: errorCode(error) };
+        }
+        const isInstalled = await verify(async () => {
+          await verifyRoot();
+          return (
+            (!target.backup || (await hasBackup(target))) && matchesEntry(target.directory, record.stamp, 'directory')
+          );
+        }).catch(error => {
+          const problem = diagnoseVerificationException(receipt, error);
+          throw new SkillProblem(receipt.failure === 'cancelled' ? 'cancelled' : problem, target.name);
+        });
+        if (!isInstalled) throw new SkillProblem(receipt.failure ?? 'skill-install-unconfirmed', target.name);
+        effects.push({ state: 'done', code: 'skill-installed', detail: target.name });
+        published.push(candidate);
+        if (receipt.failure === 'cancelled') throw new Error('cancelled');
       }
+
+      async function registerPublished() {
+        const updates = published.map(({ target, record }) => ({
+          directory: target.directory,
+          expectedDigest: jsonFingerprint(target.record),
+          source: record,
+        }));
+        if (updates.some(update => update.expectedDigest !== jsonFingerprint(update.source))) {
+          try {
+            await writeSkillSources(ctx, updates);
+          } catch (error) {
+            // 传递取消和超时错误
+            if (isReadStop(errorCode(error))) throw error;
+          }
+        }
+        const pending = await verify(pendingRecords).catch(error => {
+          if (isReadStop(errorCode(error))) throw error;
+          return published;
+        });
+        isRegistered = !pending.length;
+        reportPending(pending);
+      }
+
+      // 删除前复核入口、登记和备份
+      async function removeBackups() {
+        await verify(async () => {
+          await verifyInstalled();
+          for (const { target } of recovery) if (!(await hasBackup(target))) throw new Error('target-changed');
+        });
+        for (const candidate of recovery) {
+          const { backup, before } = candidate.target;
+          if (!backup || before === null) continue;
+          cancelled(signal);
+          await verify(async () => {
+            await verifyInstalled([candidate]);
+            if ((await pendingRecords([candidate])).length || !(await hasBackup(candidate.target)))
+              throw new Error('target-changed');
+          });
+          await ctx.effects.removeTree(backup, before);
+          await verify(async () => unchanged(await ctx.machine.treeStamp(backup), null));
+          recovery.delete(candidate);
+        }
+      }
+
+      async function reportBackups() {
+        for (const { target } of recovery) {
+          if (!target.backup) continue;
+          // 复核旧副本的保留状态
+          const isPreserved = await verify(() => hasBackup(target)).catch(() => undefined);
+          if (isPreserved === undefined)
+            effects.push({ state: 'kept', code: 'skill-recovery-unconfirmed', detail: target.backup });
+          else if (isPreserved)
+            effects.push({
+              state: 'kept',
+              code: target.link ? 'skill-link-preserved-at' : 'preserved-at',
+              detail: target.backup,
+            });
+        }
+      }
+
+      let failure: string | null = null;
+      try {
+        const candidates = await stage(signal);
+        await verifyBefore();
+        for (const candidate of candidates) await publish(candidate);
+        cancelled(signal);
+        await verify(verifyInstalled);
+        await registerPublished();
+        cancelled(signal);
+        if (isRegistered) await removeBackups();
+      } catch (error) {
+        failure = signal?.aborted ? 'cancelled' : errorCode(error);
+        if (published.length && !isRegistered && !effects.some(effect => effect.code === 'source-metadata-unavailable'))
+          reportPending(await verify(pendingRecords).catch(() => published));
+      }
+      await reportBackups();
+      return { receipt: failure === null ? { kind: 'returned', failure } : { kind: 'unknown', failure }, effects };
     },
   );
 }
 
-/** 核对写入根目录及尚未创建时的最近现有祖先 */
-async function verifySkillRoots(ctx: Context, root: string) {
-  for (const directory of [root, path.join(ctx.storage, 'skills'), path.join(ctx.storage, 'skills-cli')]) {
-    let parent = directory;
-    while (true) {
-      const real = await ctx.machine.realpath(parent);
-      if (real !== null) {
-        if (normalizePath(ctx.platform, real) !== normalizePath(ctx.platform, parent)) throw new Error('linked-parent');
-        break;
-      }
-      const ancestor = path.dirname(parent);
-      if (ancestor === parent) throw new Error('invalid-config-root');
-      parent = ancestor;
-    }
-  }
-}
-
-/** 核实回执的安装范围、所选目录和磁盘内容，只为成功安装的成员返回摘要 */
-async function verifyInstalledMember(
-  ctx: Context,
-  entry: unknown,
-  targets: ReadonlyMap<string, RefreshTarget>,
-  present: ReadonlyMap<string, FileEntry['kind']>,
-) {
-  if (!isObject(entry) || entry.status !== 'installed') return undefined;
-  if (typeof entry.name !== 'string') throw new Error('skill-cli-output-invalid');
-  const target = targets.get(installedName(entry.name));
-  if (
-    target?.installName === undefined ||
-    entry.scope !== 'global' ||
-    entry.mode !== 'copy' ||
-    !Array.isArray(entry.agents) ||
-    entry.agents.length !== 1 ||
-    entry.agents[0] !== 'Claude Code' ||
-    typeof entry.path !== 'string' ||
-    normalizePath(ctx.platform, entry.path) !== normalizePath(ctx.platform, target.directory)
-  )
-    throw new Error('skill-cli-output-invalid');
-  const stamp = await readInstalledSkillStamp(ctx, target.directory, present.get(target.name));
-  if (stamp === null) throw new Error('skill-payload-missing');
-  return { target, stamp };
-}
-
-/** 只核验实际文件入口，外部指向的 SKILL.md 不作为已安装内容 */
-async function readInstalledSkillStamp(ctx: Context, directory: string, kind: FileEntry['kind'] | undefined) {
-  if (kind !== 'directory') return null;
-  const entry = (await ctx.machine.entries(directory)).find(file => file.name === SKILL_ENTRY);
-  if (entry?.kind !== 'file') return null;
-  const text = await ctx.machine.read(path.join(directory, SKILL_ENTRY));
-  return text?.trim() ? ctx.machine.treeStamp(directory) : null;
-}
-
-/**
- * 解析技能 CLI 输出的成员数组
- *
- * @param stdout - 命令标准输出
- * @param commandSucceeded - 命令是否成功返回
- * @returns 成员数组；命令已失败且输出不可解析时为空数组，沿用命令报告的问题码
- * @throws Error - 命令成功但输出不是 JSON 数组时抛出 skill-cli-output-invalid
- */
-function cliEntries(stdout: string, commandSucceeded: boolean): readonly unknown[] {
-  let entries: unknown;
-  try {
-    entries = JSON.parse(stdout);
-  } catch {
-    entries = undefined;
-  }
-  if (Array.isArray(entries)) return entries;
-  if (commandSucceeded) throw new Error('skill-cli-output-invalid');
-  return [];
-}
-
-/** 从 CLI 列表读取分组、显示名与安装目录，拒绝无法识别的输出和重名目录 */
-function listedSkills(output: string) {
-  const plain = stripVTControlCharacters(output);
-  const listed = plain.split('Available Skills')[1];
-  const end = 'Use --skill <name> to install specific skills';
-  if (!listed?.includes(end)) throw new Error('skill-cli-output-invalid');
-  const section = listed.slice(0, listed.indexOf(end));
-  const skills = [];
-  const directories = new Set<string>();
-  let group: string | undefined;
-  for (const line of section.split(/\r?\n/)) {
-    // CLI 将组名输出为无前缀标题，成员和说明分别缩进四格和六格
-    if (/^[^\s│|]/.test(line)) group = line.trimEnd();
-    const match = /^[│|] {4}(\S.*)$/.exec(line);
-    const name = match?.[1]?.trimEnd();
-    if (!name) continue;
-    const directory = installedName(name);
-    validateSkillName(directory);
-    if (directories.has(directory)) throw new Error('skill-name-conflict');
-    directories.add(directory);
-    skills.push({ name, directory, group });
-  }
-  return skills;
-}
-/** 保留结构化来源路径与分组，用于确认前后比较 */
-function stagedMembers(snapshot: SkillSourceSnapshot) {
+/** 规范化来源成员 */
+function normalizeMembers(snapshot: SkillSourceSnapshot) {
   const directories = new Set<string>();
   return snapshot.members.map(member => {
     const directory = installedName(member.name);
@@ -757,12 +579,12 @@ function stagedMembers(snapshot: SkillSourceSnapshot) {
   });
 }
 
-/** 将 CLI 分组名称归一为可比较的键 */
+/** 规范化分组名称 */
 function normalizeGroup(group: string | undefined) {
   return group?.toLowerCase().replace(/\s+/g, '-');
 }
 
-/** 按上游规则统一发现结果、安装回执和旧锁的目录键 */
+/** 按上游规则生成技能目录名 */
 function installedName(name: string) {
   return (
     name
@@ -773,15 +595,15 @@ function installedName(name: string) {
   );
 }
 
-/** 将远端 HEAD 固定为提交地址，拒绝无法核实的修订号 */
+/** 固定远程 HEAD 对应的提交 */
 async function remoteSource(ctx: Context, repository: string, folder: string): Promise<SkillSource> {
   const revision = success(await ctx.machine.execute('git', ['ls-remote', repository, 'HEAD'])).split(/\s+/)[0];
   if (!revision || !isGitRevision(revision)) throw new Error('source-unavailable');
   const root = `${repository}/tree/${revision}`;
-  return { repository, revision, source: folder ? root + '/' + folder : root, folder };
+  return { repository, revision, address: folder ? root + '/' + folder : root, folder };
 }
 
-/** 限制生成的技能目录名为单个安全路径段 */
+/** 校验技能目录名 */
 function validateSkillName(name: string) {
   if (!/^[\w.-]+$/.test(name) || name === '.' || name === '..') throw new Error('invalid-target');
 }

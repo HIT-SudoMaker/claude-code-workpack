@@ -10,7 +10,7 @@ import { createMachine } from '../dist/machine.js';
 import { claudeRunning } from '../dist/claude-program.js';
 import { createReadMachine } from '../dist/read-machine.js';
 
-// 进程识别与查询
+// 验证进程识别和查询
 for (const [name, command, expected] of [
   ['claude.exe', 'claude --resume', true],
   ['node.exe', 'node C:\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js', true],
@@ -77,7 +77,7 @@ test('识别 npm 启动的 Claude 进程', { timeout: 20_000 }, async testContex
   assert.equal(await claudeRunning(scoped), true);
 });
 
-// 查询信号与预算
+// 验证查询信号与时限
 test('Claude 运行检查：传递枚举取消选项', async () => {
   const controller = new AbortController();
   let options;
@@ -135,7 +135,7 @@ for (const method of ['processes', 'userPathContains'])
     },
   );
 
-// 超时与取消后的子进程回收
+// 验证超时和取消后的进程回收
 test('只读命令超时：结束子进程', { timeout: 3_000 }, async () => {
   const result = await createMachine().execute(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
     timeoutMs: 100,

@@ -11,14 +11,14 @@ const main = fileURLToPath(new URL('../dist/main.js', import.meta.url));
 const STARTUP_TIMEOUT_MS = 5_000;
 const SCENARIO_TIMEOUT_MS = 15_000;
 
-/** 分配启动测试专用目录并在测试结束后回收 */
+/** 创建并回收启动测试目录 */
 function temporaryRoot(testContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ccw-startup-'));
   testContext.after(() => fs.rmSync(root, { recursive: true, force: true }));
   return root;
 }
 
-/** 隔离系统用户并以管道输入启动真实 CLI */
+/** 以隔离用户和管道输入启动 CLI */
 function startCli(testContext, home, args = [], endpoint) {
   const script = `
     import os from 'node:os';
@@ -92,7 +92,7 @@ function startCli(testContext, home, args = [], endpoint) {
           if (stdout.includes('退出程序')) finish();
         };
         const exited = () => finish(new Error(`CLI exited before ready: ${stdout}\n${stderr}`));
-        /** 结束就绪等待，并清除本次等待注册的计时器和监听器 */
+        /** 清除等待计时器和监听器 */
         function finish(error) {
           clearTimeout(timer);
           child.stdout.off('data', check);
@@ -107,7 +107,7 @@ function startCli(testContext, home, args = [], endpoint) {
   };
 }
 
-// 只读入口与启动释放
+// 验证只读入口和锁释放
 test('已有实例运行时帮助和版本仍不接触用户环境', { timeout: SCENARIO_TIMEOUT_MS }, async testContext => {
   const root = temporaryRoot(testContext);
   const first = startCli(testContext, root);
@@ -141,7 +141,7 @@ test('强制终止 CLI 后当前用户可以接管启动', { timeout: SCENARIO_T
   await startCli(testContext, root).ready();
 });
 
-// 并发实例与端点冲突
+// 验证并发实例和端口冲突
 test('同一用户的第二个 CLI 在初始化终端或配置前拒绝启动', { timeout: SCENARIO_TIMEOUT_MS }, async testContext => {
   const root = temporaryRoot(testContext);
   const first = startCli(testContext, root);
@@ -179,7 +179,7 @@ test('启动端点被无关程序占用时安全拒绝且不误报已有 CCW', {
   await new Promise(resolve => unrelated.listen({ host: '127.0.0.1', port: 0 }, resolve));
   const address = unrelated.address();
   assert.ok(address && typeof address === 'object');
-  // 重定向网络调用至已占用端口，保留真实启动与独占绑定检查
+  // 将网络调用重定向到已占用端口
   const result = await startCli(testContext, root, ['--details'], address.port).closed;
   assert.equal(result.code, 1);
   assert.equal(result.stdout, '');

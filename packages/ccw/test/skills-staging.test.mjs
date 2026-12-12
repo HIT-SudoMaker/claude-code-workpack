@@ -8,7 +8,7 @@ import { createTestEnvironment, exists, ok, revision } from './test-environment.
 const names = ['ssre2-design', 'ssre2-review'];
 const suite = 'skill-set:ssre2';
 
-/** 以含文本和二进制文件的不同载荷模拟 Windows 暂存安装 */
+/** 模拟 Windows 文本和二进制文件暂存 */
 async function createStagedSkillsScenario(testContext) {
   const workspace = await createTestEnvironment(testContext);
   const root = path.join(workspace.claudeRoot, 'skills');
@@ -150,7 +150,7 @@ test('旧受管链接按入口替换，候选部署不触碰共享文件', async
   await scenario.json(path.join(scenario.home, '.agents', '.skill-lock.json'), {
     skills: { [name]: { sourceType: 'github', source: 'HIT-SudoMaker/ssre2-skills' } },
   });
-  assert.equal((await scenario.apply('skill:' + name)).state, 'done');
+  assert.equal((await scenario.apply()).state, 'done');
   assert.equal((await fs.lstat(scenario.target(name))).isSymbolicLink(), false);
   assert.equal(await fs.readFile(path.join(shared, 'SKILL.md'), 'utf8'), 'shared content');
   assert.deepEqual(await fs.readdir(path.dirname(scenario.records)), ['sources.json']);
@@ -184,7 +184,7 @@ test('写入中取消只核验已提交目标，保留旧副本且不派发后�
 
 test('来源登记失败后重新计划可核对一致的文件，保留不同的本地内容', async testContext => {
   const scenario = await createStagedSkillsScenario(testContext);
-  const member = 'skill:' + names[0];
+  const member = suite;
   scenario.faults.editJson.set(scenario.records, new Error('source-metadata-unavailable'));
   const first = await scenario.apply(member);
   assert.equal(first.state, 'done');
@@ -198,7 +198,9 @@ test('来源登记失败后重新计划可核对一致的文件，保留不同�
   assert.ok((await scenario.read(scenario.records))[scenario.target(names[0])]);
 
   await scenario.write(path.join(scenario.target(names[1]), 'SKILL.md'), 'hand-written');
-  const result = await scenario.apply();
+  const blocked = await scenario.plan();
+  assert.equal(blocked.items[0].problem, 'local-edits-preserved');
+  const result = await scenario.ccw.apply(blocked.id);
   assert.equal(result.state, 'failed');
   assert.equal(await scenario.manifest(names[1]), 'hand-written');
   assert.deepEqual(scenario.state.writes, []);

@@ -1,4 +1,7 @@
-import type { Ccw, Item, Pick, Request } from './ccw.js';
+import os from 'node:os';
+
+import type { Ccw, Item, Pick, Request, SkillOptions } from './ccw.js';
+import { skillSuiteFor } from './management-catalog.js';
 import { errorCode } from './machine.js';
 import { apiConfigurationProblem, MODEL_FIELDS } from './settings.js';
 import {
@@ -15,20 +18,21 @@ import {
   SETTINGS_EDITORS,
   settingsRow,
   reason,
+  safeText,
   createRunPresentation,
 } from './render.js';
 import type { MenuRow, RunView, SettingsEditor } from './render.js';
 
 const HOME_ACTIONS = [
-  { label: '安装配置', id: 'install' },
-  { label: '检查状态', id: 'inspect' },
-  { label: '移除程序', id: 'uninstall' },
-  { label: '清理数据', id: 'clean' },
-  { label: '退出程序', id: 'exit' },
+  { label: '安装配置', id: 'install', detail: '安装或更新工具，调整偏好' },
+  { label: '检查状态', id: 'inspect', detail: '只读查看安装与配置' },
+  { label: '移除程序', id: 'uninstall', detail: '保留会话记录和个人文件' },
+  { label: '清理数据', id: 'clean', detail: '选择要删除的数据' },
+  { label: '退出程序', id: 'exit', detail: '关闭 CCW' },
 ] as const;
 
 const TASK_TEXT = {
-  install: { title: '安装配置', empty: '没有可配置项目', confirm: '确认安装' },
+  install: { title: '安装配置', empty: '没有可配置项目', confirm: '确认应用' },
   uninstall: {
     title: '移除程序\n保留会话记录和个人文件，移除所选接入配置',
     empty: '没有可移除项目',
@@ -41,27 +45,44 @@ const TASK_TEXT = {
   },
 } as const;
 
+interface TerminalSession {
+  readonly ccw: Ccw;
+  readonly terminal: Terminal;
+  readonly signal: AbortSignal | undefined;
+  readonly details: boolean;
+}
+
 interface SelectionEntry {
   readonly item: Item;
   readonly key: string;
   readonly editor?: SettingsEditor;
+  readonly suiteLabel?: string;
 }
 
-/** 多选页面的显示快照，勾选状态由调用方维护 */
+interface SelectionDraft {
+  readonly pick: Pick;
+  readonly summary?: string;
+  readonly hasEditedOther?: boolean;
+}
+
+/** 多选页面快照 */
 export interface SelectionPage {
   readonly title: string;
   readonly rows: readonly (MenuRow & {
     readonly checked: boolean;
     readonly editable?: boolean;
+    /** 按空格或 Enter 展开子页 */
+    readonly openOnToggle?: boolean;
   })[];
   readonly submitLabel: string;
+  readonly backLabel?: string;
   readonly focus?: number;
 }
 
-/** 切换单行或整页勾选状态的事件 */
+/** 单行或整页勾选事件 */
 export type SelectionChange = { readonly kind: 'toggle'; readonly index: number } | { readonly kind: 'all' };
 
-/** 表单字段的初始值和显示属性，secret 仅控制屏幕遮蔽 */
+/** 表单初值和显示属性 */
 export interface FormField {
   readonly key: string;
   readonly label: string;
@@ -70,104 +91,46 @@ export interface FormField {
   readonly placeholder?: string;
 }
 
-/** 表单校验结果，null 表示通过，field 定位未通过的字段 */
+/** 表单校验结果 */
 export type FormProblem = { readonly message: string; readonly field: string } | null;
 
-/**
- * 管理交互页面、输入和外部命令交接
- *
- * @remarks 按顺序等待页面输入
- * 终端关闭、渲染失败或重复等待输入会拒绝 Promise
- */
+/** 管理终端输入和命令交接 */
 export interface Terminal {
-  /**
-   * 运行等待页任务
-   *
-   * @param work - 接收页面取消信号和可选的进度更新函数
-   * @param signal - 外部取消信号，已取消时不启动任务
-   * @returns 任务结果，Esc 或信号取消时返回 null
-   * @throws Error - 未取消时任务失败会拒绝 Promise
-   * @remarks 取消时发出停止信号并忽略迟到结果，不等待任务结束或回滚已有效果
-   */
+  /** 显示等待页并运行任务 */
   wait<T>(
     title: string,
     work: (signal: AbortSignal, update?: (message: string) => void) => Promise<T>,
     signal?: AbortSignal,
   ): Promise<T | null>;
-  /**
-   * 显示单选菜单
-   *
-   * @param choices - 至少包含一个选项
-   * @param defaultIndex - 初始焦点，省略时为首项
-   * @param options - 显式选择首页布局，不从标题文案推断
-   * @returns 确认项的索引，取消时返回最后一项
-   */
+  /** 显示单选菜单 */
   choose(
     title: string,
     choices: readonly (string | MenuRow)[],
     defaultIndex?: number,
     options?: { readonly home?: boolean },
   ): Promise<number>;
-  /**
-   * 编辑表单字段
-   *
-   * @param validate - 提交时校验当前字段，返回 null 才交付结果
-   * @returns 通过校验的字段值，取消时返回 null
-   * @remarks 校验失败时保留输入并定位字段
-   * secret 字段仅在屏幕上遮蔽，调用方须避免将原文写入公开结果或日志
-   */
+  /** 编辑并校验表单 */
   form(
     title: string,
     fields: readonly FormField[],
     validate: (values: Readonly<Record<string, string>>) => FormProblem,
   ): Promise<Record<string, string> | null>;
-  /**
-   * 将终端交给外部交互命令
-   *
-   * @returns work 的结果
-   * @throws Error - work 或界面恢复失败时拒绝 Promise
-   * @remarks 仅在执行屏活动且无待决输入时交接，交接期间用 show 缓存进度
-   * work 结束后恢复界面，不回滚命令效果
-   */
+  /** 将终端交给外部命令 */
   handoff<T>(work: () => Promise<T>): Promise<T>;
-  /**
-   * 显示多选页面
-   *
-   * @param change - 更新调用方草稿并同步返回新页面
-   * @returns 提交、取消，或带行索引的编辑请求
-   * @remarks 默认聚焦首项，可通过 page.focus 恢复编辑前的焦点
-   */
+  /** 显示多选菜单 */
   select(
     page: SelectionPage,
     change: (event: SelectionChange) => SelectionPage,
   ): Promise<'submit' | 'cancel' | { readonly kind: 'edit'; readonly index: number }>;
-  /**
-   * 更新执行视图
-   *
-   * @remarks 仅在没有待决输入时更新，交接期间缓存到界面恢复时显示
-   */
+  /** 更新执行视图 */
   show(view: RunView): void;
 }
 
-/**
- * 运行终端工作流
- *
- * @param signal - 传递给检查、计划准备与执行；取消不会唤醒正在等待输入的菜单或表单
- * @param details - 在检查、预览、执行结果和操作失败说明中附带原因码
- * @remarks 仅在用户确认预览后执行变更，取消不回滚已执行变更
- * 调用方负责关闭终端
- * @throws Error - 未在操作页处理的终端或检查失败会拒绝 Promise
- */
+/** 运行终端交互流程 */
 export async function runTerminal(ccw: Ccw, terminal: Terminal, signal?: AbortSignal, details = false) {
+  const session = { ccw, terminal, signal, details };
   while (!signal?.aborted) {
-    const choice = await terminal.choose(
-      HOME_TITLE,
-      HOME_ACTIONS.map(action => action.label),
-      0,
-      {
-        home: true,
-      },
-    );
+    const choice = await terminal.choose(HOME_TITLE, HOME_ACTIONS, 0, { home: true });
     const action = HOME_ACTIONS[choice]?.id;
     if (action === undefined || action === 'exit' || signal?.aborted) return;
     const inspection = await terminal.wait(
@@ -177,18 +140,18 @@ export async function runTerminal(ccw: Ccw, terminal: Terminal, signal?: AbortSi
     );
     if (!inspection || signal?.aborted) continue;
     if (action === 'inspect') {
-      await terminal.choose('检查状态\n' + describeInspection(inspection, details), [BACK_TO_HOME]);
+      const system = process.platform === 'win32' ? 'Windows' : process.platform === 'darwin' ? 'macOS' : 'Linux';
+      const environment = `系统 ${system} (${os.arch()}) · Node ${process.version}`;
+      const home = details ? '\n主目录 ' + safeText(os.homedir()).replaceAll('\n', ' ') : '';
+      await terminal.choose(`检查状态\n${environment}${home}\n\n${describeInspection(inspection, details)}`, [
+        BACK_TO_HOME,
+      ]);
       continue;
     }
     const task: Request['task'] = action;
     const text = TASK_TEXT[task];
-    const items = inspection.items.filter(item =>
-      task === 'install'
-        ? item.canInstall === true
-        : task === 'clean'
-          ? item.canClean === true
-          : item.canUninstall === true,
-    );
+    const capability = task === 'install' ? 'canInstall' : task === 'clean' ? 'canClean' : 'canUninstall';
+    const items = inspection.items.filter(item => item[capability] === true);
     const unavailable = {
       items: inspection.items.filter(item => item.problem && !items.includes(item)),
       problems: inspection.problems,
@@ -201,119 +164,281 @@ export async function runTerminal(ccw: Ccw, terminal: Terminal, signal?: AbortSi
       await terminal.choose(inspectionNotice || text.empty, [BACK_TO_HOME]);
       continue;
     }
-    const entries = items.flatMap<SelectionEntry>(item =>
-      task === 'install' && item.kind === 'settings'
-        ? SETTINGS_EDITORS.map(editor => ({ item, editor, key: item.id + '/' + editor }))
-        : [{ item, key: item.id }],
-    );
-    const selected = new Map<string, Pick>();
-    const drafts = new Map<string, Pick>();
-    const suiteByMember = new Map(
-      entries.flatMap(({ key, item }) =>
-        task === 'uninstall' && item.skillSet ? [[key, 'skill-set:' + item.skillSet] as const] : [],
-      ),
-    );
-    const selectedPicks = () =>
-      [...selected].flatMap(([key, pick]) => {
-        const suite = suiteByMember.get(key);
-        return suite && selected.has(suite) ? [] : [pick];
-      });
-    const remember = (key: string, pick: Pick) => {
-      drafts.set(key, pick);
-      selected.set(key, pick);
-    };
-    let focus = 0;
-    let finished = false;
-    while (!finished && !signal?.aborted) {
-      const page = (): SelectionPage => ({
-        title: text.title + inspectionNotice,
-        submitLabel: '查看变更 · ' + selectedPicks().length + ' 项',
-        focus,
-        rows: entries.map(entry => {
-          const draft = drafts.get(entry.key);
-          const row = entry.editor ? settingsRow(entry.item, entry.editor, draft?.fields) : contentRow(entry.item);
-          return {
-            ...row,
-            checked: selected.has(entry.key),
-            editable: entry.editor !== undefined,
-          };
-        }),
-      });
-      const response = await terminal.select(page(), event => {
-        const targets = (event.kind === 'all' ? entries : [entries[event.index]]).filter(entry => entry !== undefined);
-        const selectAll = event.kind === 'all' && targets.some(entry => !selected.has(entry.key));
-        for (const entry of targets) {
-          const checked = event.kind === 'all' ? selectAll : !selected.has(entry.key);
-          const mark = (row: SelectionEntry) => {
-            if (checked) selected.set(row.key, drafts.get(row.key) ?? { id: row.item.id });
-            else selected.delete(row.key);
-          };
-          mark(entry);
-          if (task === 'uninstall' && event.kind === 'toggle') {
-            const suite = suiteByMember.get(entry.key);
-            if (suite && !checked) selected.delete(suite);
-            if (entry.key.startsWith('skill-set:'))
-              for (const member of entries) if (suiteByMember.get(member.key) === entry.key) mark(member);
-          }
-        }
-        return page();
-      });
+    const menu = createTaskMenu(session, task, items, text.title + inspectionNotice);
+    while (!signal?.aborted) {
+      const response = await terminal.select(menu.page(), menu.change);
       if (response === 'cancel') break;
       if (typeof response === 'object') {
-        focus = response.index;
-        const entry = entries[response.index];
-        if (entry?.editor) {
-          const pick = await configure(entry.item, entry.editor, terminal, drafts.get(entry.key));
-          if (pick) remember(entry.key, pick);
-        }
+        await menu.edit(response.index);
         continue;
       }
-      if (!selected.size) continue;
-      if (task === 'install') {
-        let cancelled = false;
-        for (const entry of entries.filter(entry => selected.has(entry.key))) {
-          const { item, key, editor } = entry;
-          if (editor && !selected.get(key)?.fields) {
-            const pick = savedSelection(item, editor) ?? (await configure(item, editor, terminal, drafts.get(key)));
-            if (!pick) {
-              cancelled = true;
-              break;
-            }
-            remember(key, pick);
-          }
-        }
-        if (cancelled) continue;
-      }
-      try {
-        const picks = mergeSelections(selectedPicks());
-        const plan = await terminal.wait(
-          '准备变更',
-          (reading, update) =>
-            ccw.plan({ task, selected: picks }, reading, event => update?.(describePreparation(event))),
-          signal,
-        );
-        if (!plan) continue;
-        const blocked = !!plan.problem || plan.items.every(item => item.problem !== null);
-        const confirm = await terminal.choose(
-          '变更预览\n' + describePlan(plan, details),
-          blocked ? ['返回修改'] : [text.confirm, '返回修改'],
-          blocked ? 0 : 1,
-        );
-        if (blocked || confirm !== 0) continue;
-        const presentation = createRunPresentation(plan, task, details);
-        terminal.show(presentation.progress());
-        const result = await ccw.apply(plan.id, signal, event => terminal.show(presentation.progress(event)));
-        await terminal.choose(describeRun(presentation.result(result)), [BACK_TO_HOME]);
-        finished = true;
-      } catch (error) {
-        if (signal?.aborted) return;
-        await terminal.choose('操作失败：' + describeChange({ code: errorCode(error) }, details), ['返回修改']);
-      }
+      const selected = await menu.submit();
+      if (selected && (await previewAndApply(session, task, selected))) break;
     }
   }
 }
 
-/** 复用有效连接、已有偏好或默认偏好生成选择，需要用户编辑时返回 undefined */
+/** 管理任务菜单的勾选和编辑草稿 */
+function createTaskMenu(
+  { ccw, terminal, signal, details }: TerminalSession,
+  task: Request['task'],
+  items: readonly Item[],
+  title: string,
+) {
+  const entries = items.flatMap<SelectionEntry>(item => {
+    if (task === 'install' && item.kind === 'settings')
+      return SETTINGS_EDITORS.map(editor => ({ item, editor, key: item.id + '/' + editor }));
+    const suite = task === 'install' ? skillSuiteFor(item.id) : undefined;
+    return [{ item, key: item.id, ...(suite?.group ? { suiteLabel: suite.label } : {}) }];
+  });
+  const selected = new Map<string, Pick>();
+  const drafts = new Map<string, SelectionDraft>();
+  const suiteByMember = new Map(
+    entries.flatMap(({ key, item }) =>
+      task === 'uninstall' && item.skillSet ? [[key, 'skill-set:' + item.skillSet] as const] : [],
+    ),
+  );
+  const selectedPicks = () =>
+    [...selected].flatMap(([key, pick]) => {
+      const suite = suiteByMember.get(key);
+      return suite && selected.has(suite) ? [] : [pick];
+    });
+  const remember = (key: string, draft: SelectionDraft) => {
+    drafts.set(key, draft);
+    selected.set(key, draft.pick);
+  };
+
+  let focus = 0;
+  const page = (): SelectionPage => ({
+    title,
+    submitLabel: previewLabel(task, selectedPicks()),
+    focus,
+    rows: entries.map(entry => {
+      const draft = drafts.get(entry.key);
+      const row = entry.editor
+        ? settingsRow(entry.item, entry.editor, draft?.pick.fields)
+        : contentRow(entry.item, task);
+      return {
+        ...row,
+        ...(draft?.summary && !entry.item.problem ? { detail: draft.summary } : {}),
+        checked: selected.has(entry.key),
+        editable: entry.editor !== undefined || entry.suiteLabel !== undefined,
+      };
+    }),
+  });
+
+  function setChecked(entry: SelectionEntry, isChecked: boolean) {
+    if (!isChecked) {
+      selected.delete(entry.key);
+      return;
+    }
+    selected.set(entry.key, drafts.get(entry.key)?.pick ?? { id: entry.item.id });
+  }
+
+  // 切换单项或整页选择
+  function change(event: SelectionChange) {
+    if (event.kind === 'all') {
+      const shouldSelectAll = entries.some(entry => !selected.has(entry.key));
+      for (const entry of entries) {
+        if (shouldSelectAll && entry.suiteLabel && !selected.has(entry.key)) drafts.delete(entry.key);
+        setChecked(entry, shouldSelectAll);
+      }
+      return page();
+    }
+    const entry = entries[event.index];
+    if (!entry) return page();
+    const isChecked = !selected.has(entry.key);
+    setChecked(entry, isChecked);
+    if (task === 'uninstall') {
+      const suite = suiteByMember.get(entry.key);
+      if (suite && !isChecked) selected.delete(suite);
+      if (entry.key.startsWith('skill-set:'))
+        for (const member of entries) if (suiteByMember.get(member.key) === entry.key) setChecked(member, isChecked);
+    }
+    return page();
+  }
+
+  async function edit(index: number) {
+    focus = index;
+    const entry = entries[index];
+    if (!entry) return;
+    if (entry.editor) {
+      const pick = await configure(entry.item, entry.editor, terminal, drafts.get(entry.key)?.pick);
+      if (pick) remember(entry.key, { pick });
+      return;
+    }
+    if (!entry.suiteLabel) return;
+    let options: SkillOptions | null;
+    try {
+      options = await terminal.wait(
+        '读取 ' + entry.suiteLabel + ' 技能分组',
+        reading => ccw.skillOptions(entry.key, reading),
+        signal,
+      );
+    } catch (error) {
+      if (signal?.aborted) return;
+      await terminal.choose('无法读取技能分组：' + describeChange({ code: errorCode(error) }, details), ['返回修改']);
+      return;
+    }
+    if (!options || signal?.aborted) return;
+    const draft = await editSkillGroups(terminal, entry.key, entry.suiteLabel, options, drafts.get(entry.key), signal);
+    if (draft === null) return;
+    if (draft === 'clear') {
+      drafts.delete(entry.key);
+      selected.delete(entry.key);
+    } else remember(entry.key, draft);
+  }
+
+  // 补齐设置并提交选择
+  async function submit() {
+    if (!selected.size) return;
+    for (const { item, key, editor } of entries) {
+      if (!editor || !selected.has(key) || selected.get(key)?.fields) continue;
+      const pick = savedSelection(item, editor) ?? (await configure(item, editor, terminal, drafts.get(key)?.pick));
+      if (!pick) return;
+      remember(key, { pick });
+    }
+    return selectedPicks();
+  }
+  return { page, change, edit, submit };
+}
+
+/** 预览并执行已确认的计划 */
+async function previewAndApply(
+  { ccw, terminal, signal, details }: TerminalSession,
+  task: Request['task'],
+  selected: readonly Pick[],
+) {
+  try {
+    const picks = mergeSelections(selected);
+    const plan = await terminal.wait(
+      '准备变更',
+      (reading, update) => ccw.plan({ task, selected: picks }, reading, event => update?.(describePreparation(event))),
+      signal,
+    );
+    if (!plan) return false;
+    const isBlocked = !!plan.problem || plan.items.every(item => item.problem !== null);
+    const confirmation = await terminal.choose(
+      '变更预览\n' + describePlan(plan, details),
+      isBlocked ? ['返回修改'] : [TASK_TEXT[task].confirm, '返回修改'],
+      isBlocked ? 0 : 1,
+    );
+    if (isBlocked || confirmation !== 0) return false;
+    const presentation = createRunPresentation(plan, task, details);
+    terminal.show(presentation.progress());
+    const result = await ccw.apply(plan.id, signal, event => terminal.show(presentation.progress(event)));
+    await terminal.choose(describeRun(presentation.result(result)), [BACK_TO_HOME]);
+    return true;
+  } catch (error) {
+    if (signal?.aborted) return false;
+    await terminal.choose('操作失败：' + describeChange({ code: errorCode(error) }, details), ['返回修改']);
+  }
+  return false;
+}
+
+/** 显示已选项目数和套件数 */
+function previewLabel(task: Request['task'], selected: readonly Pick[]) {
+  const count = task === 'install' ? selected.filter(pick => pick.id.startsWith('skill-set:')).length : 0;
+  return `查看变更 · ${selected.length} 项` + (count ? ` · 含 ${count} 套技能` : '');
+}
+
+/** 编辑并确认技能分组 */
+async function editSkillGroups(
+  terminal: Terminal,
+  id: string,
+  label: string,
+  options: SkillOptions,
+  draft?: SelectionDraft,
+  signal?: AbortSignal,
+): Promise<SelectionDraft | 'clear' | null> {
+  const prior = draft?.pick.skillSelection;
+  const hasRevisionChanged = prior && prior.revision !== options.revision;
+  const installedNames = options.other.filter(member => member.installed).map(member => member.name);
+  let isMainSelected = prior?.main ?? true;
+  // 保留用户主动清空的选择
+  let other = draft?.hasEditedOther
+    ? options.other.filter(member => prior?.other.includes(member.name)).map(member => member.name)
+    : undefined;
+  let focus = 0;
+  const selectedCount = () => (isMainSelected ? options.main.length : 0) + (other?.length ?? 0);
+  const page = (): SelectionPage => ({
+    title: label + ' · 技能分组' + (hasRevisionChanged ? '\n来源版本已变化，请重新确认分组' : ''),
+    focus,
+    rows: [
+      { label: '主组', detail: `${options.main.length} 个技能 · 整组选择`, checked: isMainSelected },
+      ...(options.other.length
+        ? [
+            {
+              label: '其他技能',
+              detail: `已选 ${other?.length ?? 0} / ${options.other.length} · 在用 ${installedNames.length}`,
+              checked: Boolean(other?.length),
+              editable: true,
+              openOnToggle: true,
+            },
+          ]
+        : []),
+    ],
+    submitLabel: selectedCount() ? `确认选择 · ${selectedCount()} 个技能` : '取消选择此套件',
+    backLabel: '放弃修改，返回安装配置',
+  });
+  while (!signal?.aborted) {
+    const response = await terminal.select(page(), event => {
+      if (event.kind === 'all' || event.index === 0) isMainSelected = !isMainSelected;
+      return page();
+    });
+    if (response === 'cancel' || signal?.aborted) return null;
+    if (response === 'submit') {
+      if (!selectedCount()) return 'clear';
+      const skillSelection = { revision: options.revision, main: isMainSelected, other: other ?? [] };
+      return {
+        pick: { id, skillSelection },
+        summary: [
+          isMainSelected ? `主组 ${options.main.length} 项` : '',
+          other?.length ? `其他 ${other.length} 项` : '',
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        hasEditedOther: other !== undefined,
+      };
+    }
+    focus = response.index;
+    const edited = await editOtherSkills(terminal, label, options.other, other ?? installedNames);
+    if (edited !== null) other = edited;
+  }
+  return null;
+}
+
+/** 首次展开时预选已登记且在用的技能 */
+async function editOtherSkills(
+  terminal: Terminal,
+  label: string,
+  members: SkillOptions['other'],
+  initial: readonly string[],
+) {
+  const names = members.map(member => member.name);
+  let selected = new Set(initial);
+  const page = (): SelectionPage => ({
+    title: label + ' · 其他技能',
+    rows: members.map(member => ({
+      label: member.name,
+      detail: member.installed ? '已登记且在用' : '可选',
+      checked: selected.has(member.name),
+    })),
+    submitLabel: `确认其他技能 · ${selected.size} 项`,
+    backLabel: '放弃修改，返回分组',
+  });
+  const response = await terminal.select(page(), event => {
+    if (event.kind === 'all') selected = new Set(selected.size === names.length ? [] : names);
+    else {
+      const name = names[event.index];
+      if (name !== undefined && !selected.delete(name)) selected.add(name);
+    }
+    return page();
+  });
+  return response === 'submit' ? names.filter(name => selected.has(name)) : null;
+}
+
+/** 复用已有连接和偏好设置 */
 function savedSelection(item: Item, editor: SettingsEditor): Pick | undefined {
   const values = item.values ?? {};
   if (item.problem) return;
@@ -327,7 +452,7 @@ function savedSelection(item: Item, editor: SettingsEditor): Pick | undefined {
     return { id: item.id, fields: {} };
 }
 
-/** 用已有设置和草稿初始化编辑器，返回用户选择的配置，取消时返回 null */
+/** 编辑设置草稿 */
 async function configure(item: Item, editor: SettingsEditor, terminal: Terminal, prior?: Pick): Promise<Pick | null> {
   const values = { ...item.values, ...prior?.fields };
   if (editor !== 'connection') {
@@ -396,13 +521,13 @@ async function configure(item: Item, editor: SettingsEditor, terminal: Terminal,
     : null;
 }
 
-/** 合并同一对象的多份编辑草稿，后出现的字段覆盖先前值 */
+/** 按字段合并同一对象的草稿 */
 function mergeSelections(selections: Iterable<Pick>): Pick[] {
   const merged = new Map<string, Pick>();
   for (const selection of selections) {
     const prior = merged.get(selection.id);
     merged.set(selection.id, {
-      id: selection.id,
+      ...selection,
       ...(prior?.fields || selection.fields ? { fields: { ...prior?.fields, ...selection.fields } } : {}),
     });
   }

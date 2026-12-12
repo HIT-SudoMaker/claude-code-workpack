@@ -35,57 +35,14 @@ const officeRelease = releaseContract({
   digest: officeDigest,
   revision: '0123456789abcdef0123456789abcdef01234567',
 });
-const skillsVersion = '1.9.2';
-const SKILLS_CLI_PREFIX = ['exec', '--yes', '--package=skills@' + skillsVersion, '--', 'skills'];
+const { BUNDLED_SKILLS } = await import(
+  pathToFileURL(path.join(runtime, 'packages/ccw/dist/management-catalog.js')).href
+);
 const originalMachine = createMachine();
 const machine = {
   ...originalMachine,
-  async npm(args, options) {
-    if (args[0] === 'view' && args[1] === 'skills@latest') {
-      assert.deepEqual(args.slice(2, 4), ['version', '--json']);
-      return { code: 0, failed: false, stdout: JSON.stringify(skillsVersion) };
-    }
-    if (args[0] === 'exec') {
-      assert.deepEqual(args.slice(0, SKILLS_CLI_PREFIX.length), SKILLS_CLI_PREFIX);
-      const [operation, sourceArgument, ...flags] = args.slice(SKILLS_CLI_PREFIX.length);
-      assert.equal(operation, 'a');
-      const source = path.join(runtime, 'packages/ccw/assets/skills/amirc-research');
-      assert.equal(sourceArgument, source);
-      assert.equal(options.env.CLAUDE_CONFIG_DIR, claudeRoot);
-      assert.equal(options.env.XDG_STATE_HOME, path.join(home, '.ccw'));
-      if (args.at(-1) === '--list')
-        return {
-          code: 0,
-          failed: false,
-          stdout: '│\n◇  Available Skills\n│    amirc-research\n└  Use --skill <name> to install specific skills\n',
-        };
-      assert.deepEqual(flags, [
-        '--skill',
-        'amirc-research',
-        '--agent',
-        'claude-code',
-        '--global',
-        '--yes',
-        '--copy',
-        '--json',
-      ]);
-      const directory = path.join(claudeRoot, 'skills/amirc-research');
-      await fs.cp(source, directory, { recursive: true });
-      return {
-        code: 0,
-        failed: false,
-        stdout: JSON.stringify([
-          {
-            name: 'amirc-research',
-            status: 'installed',
-            path: directory,
-            scope: 'global',
-            mode: 'copy',
-            agents: ['Claude Code'],
-          },
-        ]),
-      };
-    }
+  async npm(args) {
+    assert.notEqual(scenario, 'settings');
     if (args[0] === 'config') {
       assert.deepEqual(args.slice(0, 2), ['config', 'get']);
       assert.ok(args.length === 3 && ['registry', '@cometix:registry'].includes(args[2]));
@@ -148,11 +105,14 @@ const machine = {
 };
 const ccw = createCcw({ machine, home, claudeRoot, cclineRoot, platform: process.platform });
 
-/** 从打包后的入口验证设置写入和随包技能部署 */
+/** 验证运行包的设置写入和随包技能安装 */
 async function settings() {
   const batch = await ccw.plan({
     task: 'install',
-    selected: [{ id: 'settings', fields: { language: '中文' } }, { id: 'skill:amirc-research' }],
+    selected: [
+      { id: 'settings', fields: { language: '中文' } },
+      ...Object.keys(BUNDLED_SKILLS).map(name => ({ id: 'skill:' + name })),
+    ],
   });
   assert.ok(
     batch.items.every(item => item.problem === null),
@@ -161,10 +121,11 @@ async function settings() {
   const result = await ccw.apply(batch.id);
   assert.equal(result.state, 'done', JSON.stringify(result));
   assert.equal(JSON.parse(await fs.readFile(path.join(claudeRoot, 'settings.json'), 'utf8')).language, '中文');
-  assert.match(
-    await fs.readFile(path.join(claudeRoot, 'skills/amirc-research/SKILL.md'), 'utf8'),
-    /name: amirc-research/,
-  );
+  assert.ok(Object.hasOwn(BUNDLED_SKILLS, 'amirc-research'));
+  for (const [name, { asset }] of Object.entries(BUNDLED_SKILLS)) {
+    const installedEntry = await fs.readFile(path.join(claudeRoot, 'skills', name, 'SKILL.md'));
+    assert.deepEqual(installedEntry, await fs.readFile(path.join(runtime, 'packages/ccw/assets', asset)));
+  }
 }
 const scenarios = {
   async ccline() {

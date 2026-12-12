@@ -1,41 +1,104 @@
 import path from 'node:path';
 import {
   knownTitle,
-  catalogEntry,
   CATALOG_SKILL_NAMES,
   SKILL_ENTRY,
   SKILL_SUITES,
   skillSourceFor,
+  skillSuiteFor,
 } from './management-catalog.js';
 import { isObject, errorCode } from './machine.js';
 import type { FileEntry } from './machine.js';
-import { kindOf, restOf } from './model.js';
-import type { Context, Domain, Item, Prepared } from './model.js';
-import { disableSkillEntry, readSkillSources } from './skill-files.js';
+import { kindOf, restOf, normalizePath, isReadStop } from './model.js';
+import type { Context, Domain, Item, Pick, Prepared, SkillOptions } from './model.js';
+import { disableSkillEntry, readSkillSources, verifySkillRoots } from './skill-files.js';
 import { disableEntry } from './local-entries.js';
-import { createSkillInstaller } from './skill-install.js';
+import { createSkillInstaller, groupedSkillSource } from './skill-install.js';
 import { confirmation } from './transition.js';
 import { sequence, work } from './work.js';
 
-/** 发现 Claude 的技能入口，按计划准备安装或移出所选条目 */
+/** 管理技能检查、安装和移出 */
 export function createSkillsDomain(ctx: Context): Domain {
   const installer = createSkillInstaller(ctx);
   return {
     inspect: () => inspectSkills(ctx),
-    prepare({ id, action }) {
+    async prepare({ id, action, skillSelection }) {
       const name = restOf(id);
       if (!name) throw new Error('unknown-selection');
+      await verifySkillRoots(ctx);
       if (kindOf(id) === 'skill-set') {
-        const suite = catalogEntry(SKILL_SUITES, name);
+        const suite = skillSuiteFor(id);
         if (!suite) throw new Error('unknown-selection');
-        return action === 'detach' ? detachSkillSuite(ctx, suite.repository) : installer.suite(suite);
+        return action === 'detach' ? detachSkillSuite(ctx, suite.repository) : installer.suite(suite, skillSelection);
       }
       return action === 'detach' ? detachSkill(ctx, name) : installer.member(name);
     },
   };
 }
 
-/** 合并实际入口、目录项及套件登记，单项检查失败仍返回其余条目 */
+/** 合并已选齐的必选成员 */
+export function combineRequiredSkills(selected: readonly Pick[]) {
+  let picks = selected;
+  for (const [name, suite] of Object.entries(SKILL_SUITES)) {
+    if (!suite.members) continue;
+    const id = 'skill-set:' + name;
+    const members = new Set(Object.keys(suite.members).map(member => 'skill:' + member));
+    const matching = picks.filter(pick => members.has(pick.id));
+    const first = matching[0];
+    if (!first || matching.length !== members.size || picks.some(pick => pick.id === id)) continue;
+    picks = picks.flatMap(pick => {
+      if (!members.has(pick.id)) return [pick];
+      return pick === first ? [{ id }] : [];
+    });
+  }
+  return picks;
+}
+
+/** 读取技能分组和预选状态 */
+export async function readSkillOptions(ctx: Context, id: string): Promise<SkillOptions> {
+  const suite = skillSuiteFor(id);
+  if (!suite) throw new Error('unknown-selection');
+  const { revision, main, other } = await groupedSkillSource(ctx, suite);
+  const records = await readSkillSources(ctx);
+  const root = path.join(ctx.claudeRoot, 'skills');
+  return {
+    revision,
+    main,
+    other: await Promise.all(
+      other.map(async name => {
+        const record = records[path.join(root, name)];
+        const isInstalled =
+          isObject(record) &&
+          record.repository === suite.repository &&
+          skillSourceFor(name, record.repository)?.repository === suite.repository &&
+          (await isSkillUsable(ctx, name));
+        return { name, installed: isInstalled };
+      }),
+    ),
+  };
+}
+
+/** 检查允许路径内的技能入口 */
+async function isSkillUsable(ctx: Context, name: string) {
+  const directory = path.join(ctx.claudeRoot, 'skills', name);
+  try {
+    const location = await ctx.machine.realpath(directory);
+    if (
+      !location ||
+      ![directory, path.join(ctx.home, '.agents', 'skills', name)].some(
+        allowed => normalizePath(ctx.platform, allowed) === normalizePath(ctx.platform, location),
+      )
+    )
+      return false;
+    const manifest = (await ctx.machine.entries(location)).find(file => file.name === SKILL_ENTRY);
+    return manifest?.kind === 'file' && !!(await ctx.machine.read(path.join(location, SKILL_ENTRY)))?.trim();
+  } catch (error) {
+    if (isReadStop(errorCode(error))) throw error;
+    return false;
+  }
+}
+
+/** 汇总本地技能和套件登记 */
 async function inspectSkills(ctx: Context) {
   const root = path.join(ctx.claudeRoot, 'skills');
   const entries = new Map((await ctx.machine.entries(root)).filter(isSkillCandidate).map(entry => [entry.name, entry]));
@@ -73,12 +136,14 @@ async function inspectSkills(ctx: Context) {
       const kind = await skillEntryKind(ctx, directory, entry);
       if (!kind && !catalogNames.has(name)) continue;
       item.canUninstall = kind !== undefined;
-      const present =
-        kind === 'link' || (kind === 'file' && !!(await ctx.machine.read(path.join(directory, SKILL_ENTRY)))?.trim());
-      const issue = problem ?? (entry && !present ? 'skill-entry-missing' : undefined);
+      const isPresent =
+        kind === 'link'
+          ? !suite || (await isSkillUsable(ctx, name))
+          : kind === 'file' && !!(await ctx.machine.read(path.join(directory, SKILL_ENTRY)))?.trim();
+      const issue = problem ?? (entry && !isPresent ? 'skill-entry-missing' : undefined);
       items.push({
         ...item,
-        facts: [{ code: kind === 'link' ? 'entry-link' : present ? 'entry-exists' : 'not-installed' }],
+        facts: [{ code: !isPresent ? 'not-installed' : kind === 'link' ? 'entry-link' : 'entry-exists' }],
         ...(issue ? { problem: issue } : {}),
       });
     } catch (error) {
@@ -105,12 +170,12 @@ async function inspectSkills(ctx: Context) {
   return { items, problems: [] };
 }
 
-/** 只接受非隐藏目录或链接，清单验证留给入口检查 */
+/** 筛选可见目录和链接 */
 function isSkillCandidate(entry: FileEntry) {
   return !entry.name.startsWith('.') && (entry.kind === 'directory' || entry.kind === 'link');
 }
 
-/** 链接本身就是入口，普通目录须含 SKILL.md，避免移出同级的杂项目录 */
+/** 识别链接或含 SKILL.md 的技能目录 */
 async function skillEntryKind(ctx: Context, directory: string, entry: FileEntry | undefined) {
   if (!entry) return undefined;
   if (entry.kind === 'link') return 'link';
@@ -118,7 +183,7 @@ async function skillEntryKind(ctx: Context, directory: string, entry: FileEntry 
   return manifest?.kind === 'directory' ? undefined : manifest?.kind;
 }
 
-/** 按用户选中的实际入口准备停用，允许单独移出没有来源登记的技能 */
+/** 准备移出指定技能 */
 async function detachSkill(ctx: Context, name: string): Promise<Prepared> {
   const root = path.join(ctx.claudeRoot, 'skills');
   const entry = (await ctx.machine.entries(root)).find(
@@ -142,7 +207,7 @@ async function detachSkill(ctx: Context, name: string): Promise<Prepared> {
   }
 }
 
-/** 仅移出归属本套件且仍匹配来源摘要的成员 */
+/** 仅移出来源和摘要匹配的套件成员 */
 async function detachSkillSuite(ctx: Context, repository: string): Promise<Prepared> {
   const records = await readSkillSources(ctx);
   const children = [];

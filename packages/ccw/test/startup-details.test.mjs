@@ -10,7 +10,7 @@ import { startupFailure } from '../dist/render.js';
 const { version } = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
 const main = fileURLToPath(new URL('../dist/main.js', import.meta.url));
-// 隔离测试用户，避免并行测试争用启动锁；配置环境变量仍使用真实值
+// 隔离启动测试用户
 const userFixture = `data:text/javascript,${encodeURIComponent(`
   import os from 'node:os';
   const user = os.userInfo();
@@ -24,7 +24,7 @@ const run = (args, env = {}) =>
     env: { ...process.env, ...env },
   });
 
-// 帮助与版本的正常输出
+// 验证帮助和版本输出
 for (const mode of ['--help', '--version'])
   for (const args of [
     [mode, '--details'],
@@ -39,7 +39,7 @@ for (const mode of ['--help', '--version'])
       assert.doesNotMatch(result.stdout, /代码：/);
     });
 
-// 无效参数与启动失败
+// 验证无效参数与启动失败
 for (const args of [
   ['--bad'],
   ['--detials'],

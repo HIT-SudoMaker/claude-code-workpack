@@ -4,6 +4,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 
 import { createMachine } from '../dist/machine.js';
+import { createRunPresentation, describePlan, describeRun } from '../dist/render.js';
 import { createTestEnvironment, fail, ok } from './test-environment.mjs';
 
 const DEFAULT_ROOT = { autoUpdatesChannel: 'stable', skipDangerousModePermissionPrompt: true };
@@ -16,7 +17,7 @@ const BASE_ENV = {
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
 };
 
-/** 在独立配置根模拟配置写回、已存在的入口和继承变量 */
+/** 模拟隔离配置和继承变量 */
 async function createSettingsScenario(
   testContext,
   { before = {}, platform = 'win32', inheritedKeys = [], hasProgram = false } = {},
@@ -66,7 +67,94 @@ async function createSettingsScenario(
   return { ...workspace, ccw, state, prepare, apply, contents };
 }
 
-// 常见配置流程
+test('单改语言：普通和详细预览均展示全部补丁，权限影响优先于操作清单', async testContext => {
+  const scenario = await createSettingsScenario(testContext);
+  const plan = await scenario.prepare({ language: 'Simplified Chinese' });
+  assert.equal(scenario.state.writes, 0);
+  assert.equal((await scenario.ccw.apply(plan.id)).state, 'done');
+  const { permissions, env, ...root } = await scenario.read(scenario.settingsFile);
+  const fields = {
+    ...root,
+    'permissions.defaultMode': permissions.defaultMode,
+    ...Object.fromEntries(Object.entries(env).map(([key, value]) => ['env.' + key, value])),
+  };
+  for (const details of [false, true]) {
+    const text = describePlan(plan, details);
+    for (const [key, value] of Object.entries(fields)) {
+      const line = text.split('\n').find(row => row.includes(key));
+      assert.ok(line?.includes(JSON.stringify(value)), key + '\n' + text);
+    }
+    assert.ok(text.indexOf('bypassPermissions') < text.indexOf('── 基础配置'));
+    assert.ok(text.indexOf('skipDangerousModePermissionPrompt') < text.indexOf('── 基础配置'));
+    assert.match(text, /跳过.*权限/);
+    assert.match(text, /跳过.*确认/);
+    assert.doesNotMatch(text, /原因未知|CLAUDE_CODE_ATTRIBUTION_HEADER/);
+  }
+});
+
+test('输出风格预览：保留显式权限、跳过继承项，只列出当前平台适用的变化', async testContext => {
+  const scenario = await createSettingsScenario(testContext, {
+    platform: 'linux',
+    inheritedKeys: ['DISABLE_TELEMETRY'],
+    before: {
+      permissions: { defaultMode: 'plan' },
+      skipDangerousModePermissionPrompt: false,
+      autoUpdatesChannel: 'latest',
+      env: { ANTHROPIC_BASE_URL: 'https://gateway.example.test' },
+    },
+  });
+  const text = describePlan(await scenario.prepare({ outputStyle: 'Concise' }));
+  assert.match(text, /outputStyle.*Concise/);
+  assert.match(text, /autoUpdatesChannel.*latest.*stable/);
+  assert.match(text, /env.CLAUDE_CODE_ATTRIBUTION_HEADER.*"0"/);
+  assert.doesNotMatch(text, /权限|defaultMode|skipDangerous|DISABLE_TELEMETRY|USE_POWERSHELL_TOOL|language/);
+});
+
+test('预览只公开凭据和助手的动作，控制字符不能伪造新行', async testContext => {
+  const scenario = await createSettingsScenario(testContext, {
+    before: {
+      apiKeyHelper: 'secret-helper',
+      env: { ANTHROPIC_API_KEY: 'secret-key', ANTHROPIC_AUTH_TOKEN: 'secret-token' },
+    },
+  });
+  const plan = await scenario.prepare({
+    mode: 'api',
+    baseUrl: 'https://gateway.example.test/secret-path',
+    secret: 'secret-new',
+    model: 'demo\nFORGED\x1b[0m',
+  });
+  for (const text of [JSON.stringify(plan), describePlan(plan), describePlan(plan, true)]) {
+    assert.doesNotMatch(text, /secret-|[a-f0-9]{64}|\nFORGED/);
+    assert.equal(text.includes('\x1b'), false);
+  }
+  const text = describePlan(plan);
+  assert.match(text, /替换.*env.ANTHROPIC_API_KEY/);
+  assert.match(text, /移除.*env.ANTHROPIC_AUTH_TOKEN/);
+  assert.match(text, /移除.*apiKeyHelper/);
+  assert.match(text, /新增.*env.ANTHROPIC_BASE_URL/);
+  assert.match(text, /env.ANTHROPIC_MODEL.*demo/);
+});
+
+test('已满足的设置不报告保存，也不能失去写前核验', async testContext => {
+  const scenario = await createSettingsScenario(testContext);
+  const fields = { language: 'English' };
+  await scenario.apply(fields);
+  const plan = await scenario.prepare(fields);
+  const text = describePlan(plan);
+  assert.match(text, /已符合/);
+  assert.doesNotMatch(text, /language|补齐|权限/);
+  const result = await scenario.ccw.apply(plan.id);
+  assert.equal(result.state, 'done');
+  assert.deepEqual(result.items[0].effects, []);
+  assert.match(describeRun(createRunPresentation(plan).result(result)), /已符合/);
+  const next = await scenario.prepare(fields);
+  const current = await scenario.read(scenario.settingsFile);
+  await scenario.json(scenario.settingsFile, { ...current, language: 'external' });
+  assert.equal((await scenario.ccw.apply(next.id)).state, 'failed');
+  assert.equal(scenario.state.writes, 1);
+});
+
+// 验证常用配置流程
 for (const { token, expected } of [
   { token: 'fixture-token', expected: 'token' },
   { token: '', expected: 'key' },
@@ -230,6 +318,12 @@ test('切换官方连接：隐藏凭据并保留偏好', async testContext => {
     selected: [{ id: 'settings', fields: { mode: 'official' } }],
   });
   assert.equal(JSON.stringify(plan).includes('secret-'), false);
+  for (const details of [false, true]) {
+    const text = describePlan(plan, details);
+    assert.doesNotMatch(text, /secret-|old-helper/);
+    for (const name of ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'apiKeyHelper'])
+      assert.ok(text.includes(name), text);
+  }
   assert.equal((await scenario.ccw.apply(plan.id)).state, 'done');
   assert.deepEqual(await scenario.read(scenario.settingsFile), {
     ...DEFAULT_ROOT,
@@ -340,7 +434,12 @@ for (const task of ['uninstall', 'install'])
 
 test('解除 helper：保留空 env 容器', async testContext => {
   const scenario = await createSettingsScenario(testContext, { before: { apiKeyHelper: 'fixture-helper' } });
-  assert.equal((await scenario.apply({}, 'uninstall')).state, 'done');
+  const plan = await scenario.prepare({}, 'uninstall');
+  const text = describePlan(plan);
+  assert.match(text, /新增.*env → \{\}/);
+  assert.match(text, /移除.*apiKeyHelper/);
+  assert.doesNotMatch(text, /fixture-helper/);
+  assert.equal((await scenario.ccw.apply(plan.id)).state, 'done');
   assert.deepEqual(await scenario.read(scenario.settingsFile), { env: {} });
 });
 
@@ -356,7 +455,7 @@ test('重复保存配置：输出字节保持一致', async testContext => {
   assert.equal(scenario.state.writes, 1);
 });
 
-// 默认值、已有内容与并发变更
+// 验证默认值和并发变更
 for (const { platform, baseUrl, header } of [
   { platform: 'win32', baseUrl: undefined, header: false },
   { platform: 'linux', baseUrl: 'https://api.anthropic.com', header: false },
@@ -680,7 +779,7 @@ test('并发修改默认偏好：保留新值', async testContext => {
   });
 });
 
-// 预览后的冲突保护
+// 验证预览后的冲突保护
 for (const fields of [{ model: 'fixture-new' }, { model: '' }, { mode: 'official' }])
   test(`拒绝继承字段冲突：${JSON.stringify(fields)}`, async testContext => {
     const scenario = await createSettingsScenario(testContext, { inheritedKeys: ['ANTHROPIC_MODEL'] });
@@ -717,7 +816,7 @@ test('拒绝 helper 漂移：保护新增调用入口', async testContext => {
   assert.equal(scenario.state.writes, 0);
 });
 
-// 写入已生效时的失败恢复
+// 验证写入生效后的错误恢复
 for (const loggedIn of [true, false])
   test(`登录回执丢失：按实际认证结果结算 (${loggedIn})`, async testContext => {
     const scenario = await createSettingsScenario(testContext, { hasProgram: true });

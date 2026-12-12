@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import os from 'node:os';
 import { test } from 'node:test';
 import { runTerminal } from '../dist/terminal.js';
 import { HOME_TITLE, reason } from '../dist/render.js';
+import { createTestEnvironment, ok } from './test-environment.mjs';
 
-/** 记录终端输入如何产生请求与执行调用 */
+/** 记录终端请求和执行调用 */
 function createTerminalScenario({ cancel = false, inspectOnly = false } = {}) {
   const requests = [];
   let applied = 0,
@@ -36,12 +38,18 @@ function createTerminalScenario({ cancel = false, inspectOnly = false } = {}) {
   const terminal = {
     wait: (_title, work) => work(new AbortController().signal),
     show() {},
-    async choose(title, choices, defaultIndex) {
+    async choose(title, choices, defaultIndex, options) {
       if (title === HOME_TITLE) {
-        assert.deepEqual(choices, ['安装配置', '检查状态', '移除程序', '清理数据', '退出程序']);
+        assert.equal(options.home, true);
+        assert.deepEqual(
+          choices.map(row => row.label),
+          ['安装配置', '检查状态', '移除程序', '清理数据', '退出程序'],
+        );
+        assert.ok(choices.every(row => row.detail));
         return homes++ === 0 ? (inspectOnly ? 1 : 0) : 4;
       }
       if (typeof title === 'string' && title.startsWith('变更预览')) {
+        assert.deepEqual(choices, ['确认应用', '返回修改']);
         assert.equal(defaultIndex, 1);
         return cancel ? 1 : 0;
       }
@@ -68,6 +76,33 @@ test('主页提供四类操作，勾选对象后预览并执行', async () => {
   await runTerminal(scenario.ccw, scenario.terminal);
   assert.deepEqual(scenario.requests, [{ task: 'install', selected: [{ id: 'claude' }] }]);
   assert.equal(scenario.applied(), 1);
+});
+
+test('单选默认语言时，确认页展示附带权限及环境设置，直接返回不写入', async testContext => {
+  const workspace = await createTestEnvironment(testContext, { seed: { settings: {} } });
+  const ccw = workspace.ccw(workspace.machine({ npm: async () => ok('{}') }));
+  let preview;
+  let homes = 0;
+  await runTerminal(ccw, {
+    wait: (_title, work) => work(new AbortController().signal),
+    async choose(title, _choices, defaultIndex) {
+      if (title === HOME_TITLE) return homes++ ? 4 : 0;
+      preview = title;
+      return defaultIndex;
+    },
+    async select(page, change) {
+      if (preview) return 'cancel';
+      const index = page.rows.findIndex(row => row.label === '默认语言');
+      assert.ok(index >= 0);
+      change({ kind: 'toggle', index });
+      return 'submit';
+    },
+  });
+  assert.match(preview, /^变更预览/);
+  assert.match(preview, /权限影响.*bypassPermissions.*language.*Simplified Chinese/s);
+  assert.match(preview, /env.DISABLE_TELEMETRY/);
+  assert.deepEqual(await workspace.read(workspace.settingsFile), {});
+  assert.ok(!workspace.calls.some(call => call.kind === 'editJson'));
 });
 
 test('检查页只读，单步返回首页', async () => {
@@ -346,6 +381,9 @@ for (const details of [false, true])
     await runTerminal(ccw, terminal, undefined, details);
     assert.equal(screens.length, 2);
     assert.ok(screens[0].startsWith('检查状态\n'));
+    assert.match(screens[0], /系统 (Windows|macOS|Linux)/);
+    assert.ok(screens[0].includes('Node ' + process.version));
+    assert.equal(screens[0].includes('主目录 ' + os.homedir()), details);
     assert.ok(screens[1].startsWith('操作失败：'));
     for (const screen of screens) {
       assert.ok(screen.includes(reason('invalid-settings')));

@@ -4,13 +4,13 @@ import path from 'node:path';
 import { test } from 'node:test';
 
 import { createTestEnvironment, exists, ok } from './test-environment.mjs';
-import { createSkillsCliFixture } from './skills-cli-fixture.mjs';
+import { createSkillSourceFixture } from './skill-source-fixture.mjs';
 
 const revision = 'a'.repeat(40);
 const CANCELLATION_TIMEOUT_MS = 150;
 const GATE_TIMEOUT_MS = 2_000;
 
-/** 限制测试等待时间，区分已拒绝与仍在等待的准备操作 */
+/** 限制计划准备的等待时间 */
 async function verdict(work) {
   let timer;
   try {
@@ -25,22 +25,18 @@ async function verdict(work) {
   }
 }
 
-/** 用隔离目录和 CLI 夹具准备技能，可单独替换 Git 或 npm 查询 */
+/** 在隔离目录准备技能夹具 */
 async function createPreparationScenario(testContext, overrides = {}) {
   const workspace = await createTestEnvironment(testContext);
-  const cli = createSkillsCliFixture(workspace);
   const machine = workspace.machine({
     execute: overrides.execute ?? (async () => ok(revision)),
-    npm: (args, options) => {
-      if (args[0] === 'exec' && overrides.npm) return overrides.npm(args, options);
-      return cli.npm(args, options);
-    },
+    skillSource: overrides.skillSource ?? createSkillSourceFixture().skillSource,
   });
   const ccw = workspace.ccw(machine, { platform: process.platform });
   return { ...workspace, machine, ccw };
 }
 
-/** 在来源读取阻塞时取消，并检查计划可再次准备 */
+/** 验证取消后重新准备计划 */
 async function verifyCancelledPreparation(testContext, { hook, release }) {
   const entered = Promise.withResolvers();
   const gate = Promise.withResolvers();
@@ -60,7 +56,7 @@ async function verifyCancelledPreparation(testContext, { hook, release }) {
     testContext,
     hook === 'source'
       ? {
-          async npm(_args, options) {
+          async skillSource(_args, options) {
             return capture(options);
           },
         }
@@ -82,7 +78,7 @@ async function verifyCancelledPreparation(testContext, { hook, release }) {
   assert.equal(await exists(path.join(home, '.claude')), false);
 }
 
-// 准备进度与分组顺序
+// 验证准备进度和分组顺序
 test('准备技能：报告获取步骤', async testContext => {
   const events = [];
   const { home, ccw } = await createPreparationScenario(testContext, {
@@ -90,9 +86,9 @@ test('准备技能：报告获取步骤', async testContext => {
       assert.ok(options.timeoutMs <= 15_000);
       return ok(revision);
     },
-    async npm(_args, options) {
+    async skillSource(_args, options) {
       assert.equal(options.timeoutMs, 120_000);
-      return ok('◇  Available Skills\n│    ssre2-design\n└  Use --skill <name> to install specific skills');
+      return createSkillSourceFixture().skillSource(_args);
     },
   });
   const plan = await ccw.plan({ task: 'install', selected: [{ id: 'skill-set:ssre2' }] }, undefined, event =>
@@ -101,7 +97,7 @@ test('准备技能：报告获取步骤', async testContext => {
   assert.equal(plan.items[0].problem, null);
   assert.deepEqual(
     events.map(event => event.stage),
-    ['inspect', 'metadata', 'inspect', 'metadata', 'source'],
+    ['inspect', 'metadata', 'source'],
   );
   assert.ok(events.every(event => event.id === 'skill-set:ssre2'));
   assert.equal(await exists(path.join(home, '.claude')), false);
@@ -125,15 +121,12 @@ test('并行准备：限制两项并保留进度归属和结果顺序', { timeou
       await pause();
       return ok(revision);
     },
-    async npm(args) {
+    async skillSource(args) {
       await pause();
-      const listing = args[6].includes('mattpocock')
-        ? 'Mattpocock Skills\n│    matt-member'
-        : '│    ssre2-design\n│    ssre-member';
-      return ok(`◇  Available Skills\n${listing}\n└  Use --skill <name> to install specific skills`);
+      return createSkillSourceFixture().skillSource(args);
     },
   });
-  const ids = ['skill-set:ssre2', 'skill-set:mattpocock', 'skill:ssre2-design'];
+  const ids = ['skill-set:ssre2', 'skill-set:mattpocock', 'skill:amirc-research'];
   const preparing = ccw.plan({ task: 'install', selected: ids.map(id => ({ id })) }, undefined, event =>
     events.push(event),
   );
@@ -148,14 +141,14 @@ test('并行准备：限制两项并保留进度归属和结果顺序', { timeou
   );
   assert.deepEqual(
     plan.items.map(item => item.problem),
-    [null, null, 'overlapping-selection'],
+    [null, null, null],
   );
-  assert.equal(events.filter(event => event.stage === 'metadata').length, ids.length + 1);
+  assert.equal(events.filter(event => event.stage === 'metadata').length, ids.length - 1);
   for (const item of plan.items) {
     const own = events.filter(event => event.id === item.id);
     assert.deepEqual(
       own.map(event => event.stage),
-      own.length === 5 ? ['inspect', 'metadata', 'inspect', 'metadata', 'source'] : ['inspect', 'metadata', 'source'],
+      item.id === 'skill:amirc-research' ? ['inspect', 'source'] : ['inspect', 'metadata', 'source'],
     );
     assert.ok(own.every(event => event.title === item.title));
   }
@@ -175,7 +168,7 @@ for (const task of ['install', 'uninstall'])
     assert.equal(plan.items.find(item => item.id === 'settings').action, task === 'install' ? 'configure' : 'detach');
   });
 
-// 准备与执行的信号边界
+// 验证准备与执行信号隔离
 test('安装技能：隔离准备信号', async testContext => {
   const { home, ccw } = await createPreparationScenario(testContext);
   const abort = new AbortController();
@@ -186,7 +179,7 @@ test('安装技能：隔离准备信号', async testContext => {
   assert.match(await fs.readFile(path.join(home, '.claude/skills/ssre2-design/SKILL.md'), 'utf8'), /first/);
 });
 
-// 输入冲突与通知失败
+// 验证输入冲突和通知失败
 test('计划动作保留未知标识和仅可解除对象的诊断', async testContext => {
   const workspace = await createTestEnvironment(testContext, {
     seed: { state: { mcpServers: { context7: { command: 'test-mcp' } } } },
@@ -239,7 +232,7 @@ test('重复选择：准备前拒绝且不读取来源', async testContext => {
       metadataCalls++;
       return ok(revision);
     },
-    async npm() {
+    async skillSource() {
       sourceCalls++;
       return ok('');
     },
@@ -273,7 +266,7 @@ for (const asynchronous of [false, true])
     assert.equal((await ccw.apply(plan.id)).state, 'done');
   });
 
-// 取消准备与后续恢复
+// 验证准备取消和恢复
 test('取消技能准备：终止 Git 查询', testContext =>
   verifyCancelledPreparation(testContext, { hook: 'execute', release: ok(revision) }));
 

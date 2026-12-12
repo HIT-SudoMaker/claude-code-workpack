@@ -16,7 +16,7 @@ const sourceEnvironment = {
   GIT_CONFIG_VALUE_0: 'never',
 };
 
-/** 为受控异步检查提供等待上限，完成后清除计时器 */
+/** 限制异步检查等待时间 */
 async function within(promise, timeoutMs, fallback) {
   let timer;
   try {
@@ -31,7 +31,7 @@ async function within(promise, timeoutMs, fallback) {
   }
 }
 
-/** 构造带真实来源地址字段的 Fetch 回执 */
+/** 构造带来源地址的 Fetch 响应 */
 function response(body = 'payload', url = 'https://example.invalid/asset', headers) {
   const value = new Response(body, { headers });
   Object.defineProperty(value, 'url', { value: url });
@@ -69,7 +69,7 @@ test('获取技能：固定提交并清理目录', async () => {
   );
 });
 
-// 下载边界与超时
+// 验证下载上限与超时
 test('下载文本：拒绝不安全重定向', async testContext => {
   const original = globalThis.fetch;
   let cancelled = false;
@@ -131,7 +131,7 @@ for (const method of ['fetchText', 'fetchBytes'])
     );
   });
 
-// 取消与临时资源回收
+// 验证取消和临时资源回收
 for (const method of ['fetchText', 'fetchBytes'])
   test(`${method}：跳过已取消请求`, async testContext => {
     const original = globalThis.fetch;
@@ -308,7 +308,7 @@ test('取消命令：强制终止拒绝退出的进程', { timeout: 5_000 }, asy
   const kill = process.kill;
   const signals = [];
   let pid;
-  // 用进程控制替身验证 POSIX 升级策略，子进程仍由当前主机启动
+  // 模拟 POSIX 进程终止策略
   Object.defineProperty(process, 'platform', { value: 'linux' });
   process.kill = (target, signal) => {
     if (target < 0) {

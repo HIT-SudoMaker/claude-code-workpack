@@ -58,7 +58,8 @@ test('结果文案区分失败、跳过和取消，正常保留不提示', () =>
     })),
   };
   const view = createRunPresentation(plan, 'install').result(result);
-  for (const [index, [, , , expected]] of cases.entries()) assert.match(view.rows[index].status, expected);
+  for (const [state, , , expected] of cases) assert.match(view.rows.find(row => row.title === state).status, expected);
+  assert.equal(view.rows.at(-1).title, 'done');
   const normal = describeRun(view);
   assert.doesNotMatch(normal, /提示：|代码：|keep-user-data|invalid-settings|dependency-not-ready/);
   const details = describeRun(createRunPresentation(plan, 'install', true).result(result));
@@ -331,7 +332,7 @@ test('变更与启动文案共用代码显示规则，非法代码不回显', ()
 
 test('拒绝目录外抛出码', async () => {
   const catalog = new Set(Object.keys(MESSAGES));
-  // 终端视图内部控制流码：被视图自身捕获消化，永不进入用户文案
+  // 排除终端内部控制码
   const internal = new Set(['terminal-closed', 'terminal-prompt-in-progress']);
   const thrown = new Set();
   const root = new URL('../src/', import.meta.url);
@@ -432,6 +433,33 @@ test('变更预览分组对齐，合并重复配置路径和插件提示', () =>
   assert.doesNotMatch(detailed, /原因未知/);
 });
 
+test('插件偏差与失败分开计数，先前确认过的启用状态不能覆盖最终偏差', () => {
+  const item = {
+    id: 'plugin:github',
+    title: 'GitHub',
+    action: 'update',
+    problem: null,
+    changes: [{ code: 'plugin-preserve-disabled' }],
+  };
+  const plan = { items: [item] };
+  assert.match(describePlan(plan), /保留.*停用/);
+  const effects = [
+    { state: 'done', code: 'plugin-updated' },
+    { state: 'done', code: 'plugin-preserved-disabled' },
+  ];
+  const presentation = createRunPresentation(plan);
+  const result = state => describeRun(presentation.result({ state, items: [{ ...item, state, effects }] }));
+  assert.match(result('done'), /仍.*停用/);
+  effects.push({ state: 'failed', code: 'plugin-activation-disabled-to-enabled' });
+  const text = result('partial');
+  assert.match(text, /完成 0 · 部分完成 1 · 失败 0/);
+  assert.match(text, /停用.*启用.*恢复/);
+  assert.match(text, /已.*更新/);
+  assert.doesNotMatch(text, /仍.*停用|原因未知/);
+  effects.push({ state: 'failed', code: 'verification-timeout' });
+  assert.match(result('partial'), /停用.*启用.*恢复/);
+});
+
 test('简洁预览保留不可执行原因、技能替换和移除范围', () => {
   const text = describePlan({
     id: 'scope',
@@ -450,7 +478,7 @@ test('简洁预览保留不可执行原因、技能替换和移除范围', () =>
   });
   assert.match(text, /不可执行 1/);
   assert.match(text, /GitHub +无法执行：/);
-  assert.match(text, /更新此来源的技能并移出旧成员/);
+  assert.match(text, /整套安装必选技能，保留其他成员/);
   assert.match(text, /保留会话记录和个人文件/);
 });
 
@@ -469,7 +497,57 @@ test('进度和结果的中文名称使用相同宽度，状态列保持对齐',
     .split('\n')
     .filter(line => line.startsWith('·'));
   const widths = lines.map(line =>
-    [...line.slice(0, line.indexOf('等待'))].reduce((sum, c) => sum + (c.charCodeAt(0) > 255 ? 2 : 1), 0),
+    [...line.slice(0, line.indexOf('等待'))].reduce(
+      (sum, character) => sum + (character.charCodeAt(0) > 255 ? 2 : 1),
+      0,
+    ),
   );
   assert.equal(new Set(widths).size, 1, lines.join('\n'));
+});
+
+test('简洁预览合并相同动作和恢复目录，详细预览和执行结果保留逐项路径', () => {
+  const root = path.resolve('fixture', '.ccw');
+  const names = ['ssre2-design', 'ssre2-review'];
+  const backups = names.map(name => path.join(root, '.ccw-skill-backup-' + name));
+  const suite = {
+    id: 'skill-set:ssre2',
+    title: 'SSRE2',
+    action: 'update',
+    problem: null,
+    changes: names.flatMap((detail, index) => [
+      { code: 'skill-preview-copy', detail },
+      { code: 'skill-recovery-location', detail: backups[index] },
+    ]),
+  };
+  const plan = { id: 'skills', items: [suite], problem: null };
+  const compact = describePlan(plan);
+  assert.match(compact, /1 套 · 2 个技能/);
+  assert.match(compact, /独立副本，保留共享目录：ssre2-design、ssre2-review/);
+  assert.equal(compact.split(root).length, 2);
+  assert.doesNotMatch(compact, /ccw-skill-backup/);
+  const details = describePlan(plan, true);
+  const result = describeRun(
+    createRunPresentation(plan).result({
+      state: 'partial',
+      items: [
+        {
+          ...suite,
+          state: 'partial',
+          effects: [
+            { state: 'done', code: 'skill-installed', detail: names[0] },
+            { state: 'kept', code: 'skill-link-preserved-at', detail: backups[0] },
+            { state: 'kept', code: 'skill-recovery-unconfirmed', detail: backups[1] },
+            { state: 'failed', code: 'target-changed' },
+          ],
+        },
+      ],
+    }),
+  );
+  for (const file of backups) {
+    assert.ok(details.includes(file));
+    assert.ok(result.includes(file));
+  }
+  assert.match(result, /已核验入口：ssre2-design/);
+  assert.match(result, /未确认完成：ssre2-review/);
+  assert.match(result, /无法核实旧副本/);
 });

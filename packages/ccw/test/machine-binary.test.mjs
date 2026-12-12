@@ -24,7 +24,7 @@ test('移除空目录：目录非空时保留内容，清空后可以移除', as
   assert.deepEqual(await fs.readdir(root), []);
 });
 
-// 部署与已有 PATH
+// 验证部署和已有 PATH
 test('替换二进制：校验前置摘要', async testContext => {
   const root = await createTemporaryDirectory(testContext);
   const machine = createMachine({}, root);
@@ -48,7 +48,7 @@ test('保留已配置的用户 PATH', async testContext => {
   await assert.doesNotReject(createMachine({ PATH: root }, root).ensureUserPath(root));
 });
 
-// 路径与用户目录保护
+// 验证路径与用户目录保护
 test('拒绝沿共享链接部署程序', async testContext => {
   const root = await createTemporaryDirectory(testContext);
   const shared = path.join(root, 'shared');

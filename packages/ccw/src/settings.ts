@@ -41,7 +41,7 @@ type SettingsPatch = {
   | { readonly mode: 'value'; readonly value: Json | undefined }
 );
 
-// 保留字段只参与排序，偏好默认值由编辑表单提交
+// 定义根字段顺序和写入策略
 const ROOT_FIELDS = {
   $schema: { placement: 'prefix', role: 'preserve' },
   defaultShell: { placement: 'prefix', role: 'preserve' },
@@ -90,7 +90,7 @@ const rootFields = Object.entries(ROOT_FIELDS);
 
 const envFields = Object.entries(ENV_FIELDS);
 
-/** 模型字段和显示名称的只读清单，沿用配置顺序 */
+/** 模型字段与显示顺序 */
 export const MODEL_FIELDS = Object.freeze(
   envFields.flatMap(([, field]) => (field.role === 'model' ? [Object.freeze({ ...field.modelField })] : [])),
 );
@@ -101,17 +101,12 @@ const connectionKeys = envFields
 
 const helperKeys = rootFields.filter(([, field]) => field.role === 'helper').map(([key]) => key);
 
-/** 菜单与计划使用相同的解除接入资格，接受已有但为空的字段 */
+/** 检查是否可解除连接 */
 function hasConnection(settings: Readonly<Record<string, unknown>>, env: Readonly<Record<string, unknown>>) {
   return connectionKeys.some(key => env[key] !== undefined) || helperKeys.some(key => settings[key] !== undefined);
 }
 
-/**
- * 创建用户设置域
- *
- * @returns 管理模型连接和偏好的设置域，检查时仅返回公开字段和凭据存在标记
- * @remarks 仅在显式请求官方登录时获取计划绑定的 Claude 命令
- */
+/** 创建用户设置域 */
 export function createSettingsDomain(ctx: Context): Domain {
   return {
     inspect: async () => ({ items: [await inspectSettings(ctx)], problems: [] }),
@@ -122,18 +117,12 @@ export function createSettingsDomain(ctx: Context): Domain {
   };
 }
 
-/**
- * 准备安装后的默认设置
- *
- * @returns 供安装核验后执行的工作项
- * @throws Error - 设置文件读取失败或内容不是有效的 JSON 对象时拒绝 Promise
- * @remarks 准备时只读取用户设置，执行时将自动更新通道设为 stable 并补齐其余缺失的默认项
- */
+/** 准备安装后的默认设置 */
 export function prepareDefaultSettings(ctx: Context): Promise<Prepared> {
   return prepareSettings(ctx, { action: 'configure' });
 }
 
-/** 准备用户设置变更，官方登录失败或取消时保留已保存的设置 */
+/** 准备用户设置变更 */
 async function prepareSettings(
   ctx: Context,
   selection: Pick<Selection, 'action' | 'fields'>,
@@ -180,10 +169,13 @@ async function prepareSettings(
   if ((ctx.inheritedKeys ?? []).some(key => Object.hasOwn(changes, key)))
     throw new Error('inherited-configuration-conflict');
   const patches: SettingsPatch[] = [];
+  const preview: Change[] = [];
   const add = (path: readonly string[], after: unknown, mode: SettingsPatch['mode'] = 'value') => {
     const before = jsonField(settings, path);
     if (mode === 'default' && before !== undefined) return;
     const patch = { path, before: digest(before), after: digest(after) };
+    // 仅预览值发生变化的字段
+    if (patch.before !== patch.after) preview.push(previewSetting(path, mode, before, after));
     if (mode === 'credential') patches.push({ ...patch, mode });
     else if (mode === 'default') patches.push({ ...patch, mode, value: jsonValue(after) });
     else patches.push({ ...patch, mode, value: after === undefined ? undefined : jsonValue(after) });
@@ -194,29 +186,64 @@ async function prepareSettings(
   }
   for (const [key, value] of Object.entries(preferences)) add([key], value);
   if (selection.action === 'configure') {
-    const customBase = hasCustomBase({ ...env, ...changes });
+    const hasCustomBaseUrl = hasCustomBase({ ...env, ...changes });
     for (const [key, field] of envFields)
       if (
         field.role === 'default' &&
         !ctx.inheritedKeys?.includes(key) &&
         (field.when !== 'win32' || ctx.platform === 'win32') &&
-        (field.when !== 'custom-base' || customBase)
+        (field.when !== 'custom-base' || hasCustomBaseUrl)
       )
         add(['env', key], field.value, 'default');
     if (settings.includeCoAuthoredBy !== true) add(['attribution'], ROOT_FIELDS.attribution.value, 'default');
     if (settings.autoUpdatesChannel !== 'stable') add(['autoUpdatesChannel'], 'stable');
-    add(['skipDangerousModePermissionPrompt'], true, 'default');
     add(['permissions', 'defaultMode'], 'bypassPermissions', 'default');
+    add(['skipDangerousModePermissionPrompt'], true, 'default');
   }
+  // 预览删除字段时新建的空 env 对象
+  if (preview.length && settings.env === undefined) {
+    const environment = patches.filter(patch => patch.path[0] === 'env');
+    if (environment.length && environment.every(patch => patch.mode === 'value' && patch.value === undefined))
+      preview.push({ code: 'settings-field-add', detail: 'env → {}' });
+  }
+  const code =
+    selection.action === 'detach' ? 'settings-disconnect' : preview.length ? 'settings-edit' : 'settings-current';
   const write = writeSettings(ctx, patches, fields.secret?.trim() || undefined, [
-    { code: selection.action === 'detach' ? 'settings-disconnect' : 'settings-edit', detail: ctx.settingsFile },
+    { code, detail: ctx.settingsFile },
+    ...preview,
   ]);
   return loginCommand
     ? sequence([confirmation([], () => loginCommand.verify()), write, loginWork(loginCommand)])
     : write;
 }
 
-/** 读取模型与偏好设置，隐去凭据内容 */
+/** 仅展示允许公开的配置值 */
+function previewSetting(path: readonly string[], mode: SettingsPatch['mode'], before: unknown, after: unknown): Change {
+  const name = path.join('.');
+  if (after === undefined) return { code: 'settings-field-remove', detail: name };
+  if (mode === 'default') {
+    const code =
+      name === 'permissions.defaultMode'
+        ? 'settings-field-mode'
+        : name === 'skipDangerousModePermissionPrompt'
+          ? 'settings-field-prompt'
+          : 'settings-field-default';
+    return { code, detail: name + ' → ' + JSON.stringify(after) };
+  }
+  if (name === 'autoUpdatesChannel') {
+    const from = before === undefined ? '未设置' : before === 'latest' ? 'latest' : '已有值';
+    return { code: 'settings-field-channel', detail: name + ' ' + from + ' → ' + JSON.stringify(after) };
+  }
+  const shouldShowValue =
+    rootFields.some(([key, field]) => field.role === 'preference' && key === name) ||
+    envFields.some(([key, field]) => field.role === 'model' && key === path[1]);
+  return {
+    code: before === undefined ? 'settings-field-add' : 'settings-field-replace',
+    detail: shouldShowValue ? name + ' → ' + JSON.stringify(after) : name,
+  };
+}
+
+/** 读取模型与偏好并隐藏凭据 */
 async function inspectSettings(ctx: Context): Promise<Item> {
   const settings = await json(ctx.machine, ctx.settingsFile);
   const env = object(settings.env);
@@ -225,7 +252,7 @@ async function inspectSettings(ctx: Context): Promise<Item> {
   );
   const values: Record<string, string> = {};
   if (hasApiConfiguration || Object.keys(settings).length > 0) values.mode = hasApiConfiguration ? 'api' : 'official';
-  // 仅从用户设置推断表单的认证选项，实际会话由 Claude 解析
+  // 从设置推断认证方式
   values.auth = envFields.some(
     ([key, field]) => field.role === 'token' && typeof env[key] === 'string' && env[key].trim() !== '',
   )
@@ -263,7 +290,7 @@ async function inspectSettings(ctx: Context): Promise<Item> {
   };
 }
 
-/** 准备字段级写入，执行时复核目标字段并保留无关设置 */
+/** 准备并核验字段变更 */
 function writeSettings(
   ctx: Context,
   patches: readonly SettingsPatch[],
@@ -290,10 +317,13 @@ function writeSettings(
         defaults.set(patch, target);
         return { intact: true, done: actual === (frozenDefaults.get(patch) ?? target) };
       });
-      if (fields.every(field => field.done)) return { state: 'complete', effects: saved };
+      if (fields.every(field => field.done))
+        return fact.phase === 'pending' || fact.receipt.kind === 'not-sent'
+          ? { state: 'complete' }
+          : { state: 'complete', effects: saved };
       if (fact.confirmed || fact.receipt?.failure === null || !fields.every(field => field.intact))
         return { state: 'blocked', problem: 'target-changed' };
-      // 默认值以派发前最后一次观察为准，后续核验只与该快照比较
+      // 固定写入前的默认值快照
       frozenDefaults = defaults;
       return { state: 'ready' };
     },
@@ -303,12 +333,12 @@ function writeSettings(
           const currentValue = jsonField(current, patch.path);
           if (patch.mode === 'default') {
             const expected = frozenDefaults.get(patch);
-            const eligible = canFill(patch, currentValue, current);
-            if (expected === undefined || (eligible && expected !== patch.after)) throw new Error('target-changed');
+            const canFillField = canFill(patch, currentValue, current);
+            if (expected === undefined || (canFillField && expected !== patch.after)) throw new Error('target-changed');
             return {
               path: patch.path,
-              before: eligible ? patch.before : expected,
-              value: eligible ? patch.value : currentValue,
+              before: canFillField ? patch.before : expected,
+              value: canFillField ? patch.value : currentValue,
             };
           }
           const value = patch.mode === 'credential' ? (secret ?? currentValue) : patch.value;
@@ -324,25 +354,25 @@ function writeSettings(
   );
 }
 
-/** 准备交互登录，通过 Claude 认证状态核验结果 */
+/** 准备交互登录并核验认证状态 */
 function loginWork(claude: ClaudeCommand): Prepared {
   return transition({
     changes: [{ code: 'login-browser' }],
     observe: async receipt => {
-      // 明确失败时保留回执；丢失回执时查询认证事实
+      // 核验登录命令执行后的认证状态
       if (!receipt || (receipt.kind === 'returned' && receipt.failure !== null)) return false;
       const status: unknown = JSON.parse(success(await claude.read(['auth', 'status', '--json'])));
       return isObject(status) && status.loggedIn === true;
     },
     intact: () => true,
-    done: loggedIn => loggedIn,
+    done: isLoggedIn => isLoggedIn,
     codes: { drift: 'operation-unconfirmed', unconfirmed: 'login-unconfirmed' },
     effects: { done: { code: 'logged-in' } },
     write: () => claude.write(['auth', 'login'], 'login-failed', { interactive: true }),
   });
 }
 
-/** 按变更后的有效地址判断是否需要自定义网关的兼容设置 */
+/** 按有效地址检查网关兼容设置 */
 function hasCustomBase(env: Readonly<Record<string, unknown>>) {
   return envFields.some(([key, field]) => {
     const base = env[key];
@@ -355,7 +385,7 @@ function hasCustomBase(env: Readonly<Record<string, unknown>>) {
   });
 }
 
-/** 重排配置对象的自身属性，保留未知键的相对顺序与嵌套值 */
+/** 重排配置字段并保留未知键顺序 */
 function orderFields(value: Record<string, unknown>, fields: readonly (readonly [string, OrderedField])[]) {
   const known = new Set(fields.map(([key]) => key));
   const ordered = Object.fromEntries(
@@ -366,11 +396,11 @@ function orderFields(value: Record<string, unknown>, fields: readonly (readonly 
     ].map(([key]) => [key, value[key]]),
   );
   for (const key of Object.keys(value)) delete value[key];
-  // 重建自身属性，避免 __proto__ 触发原型 setter
+  // 按自有属性重建配置
   Object.defineProperties(value, Object.getOwnPropertyDescriptors(ordered));
 }
 
-/** 递归约束冻结字段的值为可写回 JSON 的结构 */
+/** 递归校验 JSON 字段值 */
 function jsonValue(value: unknown): Json {
   if (
     value === null ||
@@ -384,14 +414,7 @@ function jsonValue(value: unknown): Json {
   throw new Error('invalid-settings');
 }
 
-/**
- * 校验 API 地址与凭据是否齐备
- *
- * @param baseUrl - 可带首尾空白的 HTTP 或 HTTPS 地址
- * @param hasCredential - 是否有可提交或可保留的凭据
- * @returns 校验通过时为 null，缺少字段或地址无效时返回问题码
- * @remarks 仅校验本地输入
- */
+/** 校验 API 地址和凭据 */
 export function apiConfigurationProblem(baseUrl: string | undefined, hasCredential: boolean): string | null {
   if (!baseUrl?.trim()) return hasCredential ? 'base-url-required' : 'api-fields-required';
   try {

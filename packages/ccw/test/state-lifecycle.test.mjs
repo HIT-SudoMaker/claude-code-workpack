@@ -26,7 +26,7 @@ test('最后一项失败后才取消：整批保留失败结果', async testCont
   assert.equal(result.state, 'failed');
 });
 
-/** 以已准备的配置和本机夹具验证计划生命周期 */
+/** 验证计划生命周期 */
 async function createLifecycleScenario(testContext) {
   const workspace = await createTestEnvironment(testContext, { seed });
   return {
@@ -35,7 +35,7 @@ async function createLifecycleScenario(testContext) {
   };
 }
 
-/** 按需阻塞一次设置读取，检查准备期间的请求隔离 */
+/** 阻塞一次设置读取 */
 async function createGatedLifecycleScenario(testContext) {
   const workspace = await createTestEnvironment(testContext, { seed });
   const entered = Promise.withResolvers();
@@ -65,7 +65,7 @@ async function createGatedLifecycleScenario(testContext) {
   };
 }
 
-// 准备与结果快照
+// 验证计划和结果快照
 test('冻结准备中的输入草稿', async testContext => {
   const { workspace, ccw, entered, release, pauseSettingsReads } = await createGatedLifecycleScenario(testContext);
   const selection = { id: 'settings', fields: { language: '中文' } };
@@ -100,7 +100,7 @@ test('隔离调用方的预览与进度修改', async testContext => {
   assert.equal((await scenario.read(scenario.settingsFile)).enabledPlugins['serena@claude-plugins-official'], false);
 });
 
-// 计划生命周期与并发保护
+// 验证计划生命周期与并发保护
 test('准备新计划：拒绝并发与旧计划', async testContext => {
   const { workspace, ccw, entered, release, pauseSettingsReads } = await createGatedLifecycleScenario(testContext);
   const old = await ccw.plan({ task: 'uninstall', selected: [{ id: 'plugin:serena@claude-plugins-official' }] });
@@ -245,7 +245,7 @@ test('批次取消后只复核已进入执行的计划项', async testContext =>
   );
 });
 
-// 观察者失败隔离
+// 隔离进度回调错误
 for (const kind of ['started', 'effect', 'finished'])
   test(`隔离 ${kind} 进度通知异常`, async testContext => {
     const scenario = await createLifecycleScenario(testContext);
@@ -271,7 +271,7 @@ for (const kind of ['started', 'effect', 'finished'])
         throw new Error('observer-failed');
       }
     });
-    // 提前接收拒绝，避免未处理异常
+    // 捕获异步拒绝
     const outcome = applying
       .then(
         value => ({ value }),
@@ -327,7 +327,7 @@ test('隔离异步进度通知异常', () => {
   assert.equal(child.status, 0, child.stderr);
 });
 
-// 取消与已发生效果
+// 验证取消后已发生的效果
 test('预先取消准备后释放操作互斥', async testContext => {
   const scenario = await createLifecycleScenario(testContext);
   const abort = new AbortController();

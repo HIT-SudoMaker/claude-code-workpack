@@ -32,7 +32,7 @@ interface CleanupInventory {
   readonly totalSizeBytes: bigint;
 }
 
-/** 格式化字节数，使用整数运算将二进制单位舍入到一位小数 */
+/** 格式化字节数 */
 function formatSizeBytes(sizeBytes: bigint) {
   let unitIndex = 0;
   let bytesPerUnit = 1n;
@@ -45,7 +45,7 @@ function formatSizeBytes(sizeBytes: bigint) {
   return `${sizeTenths / 10n}.${sizeTenths % 10n} ${SIZE_UNITS[unitIndex]}`;
 }
 
-/** 清点所选类别，按子目录优先的顺序记录可移除目录 */
+/** 按子目录优先顺序清点清理目标 */
 async function collectCleanupInventory(ctx: Context, category: Category): Promise<CleanupInventory> {
   const files: string[] = [];
   const directories: string[] = [];
@@ -99,16 +99,12 @@ async function collectCleanupInventory(ctx: Context, category: Category): Promis
   return { files, directories, links, totalSizeBytes };
 }
 
-/** 格式化检查与预览共用的清理明细 */
+/** 格式化清理明细 */
 function formatCleanupSummary({ files, directories, totalSizeBytes }: CleanupInventory) {
   return `${files.length} 个文件 · ${directories.length} 个目录 · ${formatSizeBytes(totalSizeBytes)}`;
 }
 
-/**
- * 检查 Claude 可清理数据
- *
- * @returns 各类别的清理资格与清点明细，读取失败记在相应类别
- */
+/** 检查可清理的 Claude 数据 */
 export async function inspectClaudeData(ctx: Context): Promise<Inspection> {
   const items = await Promise.all(
     CATEGORIES.map(async category => {
@@ -136,20 +132,13 @@ export async function inspectClaudeData(ctx: Context): Promise<Inspection> {
   return { items, problems: [] };
 }
 
-/** 确认 Claude 已停止，进程状态不明时也阻止清理 */
+/** 确认 Claude 已停止 */
 async function requireClaudeStopped(ctx: Context) {
   const isRunning = await claudeRunning(ctx.machine);
   if (isRunning !== false) throw new Error(isRunning ? 'claude-running' : 'process-state-unconfirmed');
 }
 
-/**
- * 准备类别清理计划
- *
- * @returns 待确认的工作项，内部保留文件摘要
- * @throws Error - 类别无效、目标已变化、读取失败或无法确认 Claude 已停止时 Promise 拒绝
- * @remarks 准备时只读取目标，执行时仅移除清单内文件和空目录
- * 取消后由执行核心复核已发生的效果
- */
+/** 按类别准备清理计划 */
 export async function prepareDataCleanup(ctx: Context, selection: Selection): Promise<Prepared> {
   const category = CATEGORIES.find(value => selection.id === `data:${value}`);
   if (!category || selection.action !== 'clean') throw new Error('unknown-selection');

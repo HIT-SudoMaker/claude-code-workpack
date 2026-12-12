@@ -10,12 +10,12 @@ import { BRAND, describeInspection, HELP_TEXT, startupFailure } from './render.j
 import { runTerminal } from './terminal.js';
 import { createTerminal } from './terminal-view.js';
 
-/** 可与 --details 组合的互斥命令行模式 */
+/** 互斥的命令行模式 */
 const CLI_MODES = ['--help', '--version', '--inspect'] as const;
 
 type Mode = (typeof CLI_MODES)[number] | undefined;
 
-/** 直接处理帮助和版本，检查与交互在单实例租约内运行 */
+/** 处理命令行请求 */
 async function main() {
   const { mode: argument, hasDetails } = parseArguments(process.argv.slice(2));
   if (argument === '--version') {
@@ -77,7 +77,7 @@ async function main() {
   }
 }
 
-/** 只接受一个命令模式和一次 --details，遇到重复或未知参数时拒绝 */
+/** 校验命令行参数 */
 function parseArguments(args: readonly string[]): { mode: Mode; hasDetails: boolean } {
   let mode: Mode;
   let hasDetails = false;

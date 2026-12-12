@@ -6,18 +6,7 @@ import { restOf, unchanged } from './model.js';
 import type { Change, Context, Domain, Item } from './model.js';
 import { transition } from './transition.js';
 
-/**
- * 准备将入口原样移至预览中的停用目录
- *
- * @param ctx - 提供配置路径及受限读写能力
- * @param entryPath - 要移出的文件、目录或链接路径
- * @param before - 所选入口的树摘要，移动前须再次匹配
- * @param options - 在派发前核对入口类型并执行来源守卫，任一检查失败即保留原入口
- * @returns 延迟执行的单次转换；完成后报告实际保留位置
- * @throws 无法读取文件系统设备号时在准备阶段拒绝
- * @remarks 链接按链接本身核验和移动，准备阶段不创建备份目录
- * 取消发生在派发前时不移动；移动已经发生时不回滚，由执行核心继续核验
- */
+/** 准备将入口移至停用目录 */
 export async function disableEntry(
   ctx: Context,
   entryPath: string,
@@ -31,7 +20,7 @@ export async function disableEntry(
     ctx.machine.volumeId(backupRoot),
   ]);
   if (sourceVolume !== backupVolume) {
-    // 优先放在 Claude 的发现目录之外，独立挂载的子目录就近停用
+    // 选择同卷停用目录
     backupRoot = path.join(ctx.claudeRoot, '.ccw-disabled');
     if ((await ctx.machine.volumeId(backupRoot)) !== sourceVolume) backupRoot = path.join(parent, '.ccw-disabled');
   }
@@ -67,14 +56,14 @@ const isCommand = (entry: FileEntry) => entry.kind === 'link' || (entry.kind ===
 const findChildEntry = async (ctx: Context, parent: string, name: string) =>
   (await ctx.machine.entries(parent)).find(candidate => candidate.name === name);
 
-/** 按 Claude 的相对路径发现用户命令，保留命名空间，链接是遍历终点 */
+/** 按相对路径发现用户命令 */
 export function createCommandsDomain(ctx: Context): Domain {
   const root = path.join(ctx.claudeRoot, 'commands');
   return {
     async inspect() {
       const items: Item[] = [];
       const problems: Change[] = [];
-      /** 逐层查找命令，一个子目录失败时记录问题并继续其余目录 */
+      /** 递归查找命令并记录目录错误 */
       async function collectCommands(parent: string) {
         let entries;
         try {

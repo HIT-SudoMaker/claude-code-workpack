@@ -4,10 +4,12 @@ import { fileURLToPath } from 'node:url';
 import { createMachine } from '../dist/machine.js';
 import { runTerminal } from '../dist/terminal.js';
 import { createTerminal } from '../dist/terminal-view.js';
-import { contentRow } from '../dist/render.js';
+import { contentRow, describeRun } from '../dist/render.js';
+const interrupted = Promise.withResolvers();
 let cancelled = false;
 const terminal = createTerminal(() => {
   cancelled = true;
+  interrupted.resolve();
 });
 const scenario = process.argv[2];
 if (scenario === 'home' || scenario === 'narrow') {
@@ -45,8 +47,8 @@ if (scenario === 'home' || scenario === 'narrow') {
   ].map(([kind, title]) => ({ id: kind, kind, title, facts: [] }));
   const page = () => ({
     title: 'SELECTION',
-    rows: items.map(contentRow).map((row, index) => ({
-      ...row,
+    rows: items.map((item, index) => ({
+      ...contentRow(item),
       checked: checked.has(index),
     })),
     submitLabel: checked.size === 0 ? 'EMPTY' : checked.size === 1 ? 'SINGLE' : 'ALL',
@@ -100,6 +102,67 @@ if (scenario === 'home' || scenario === 'narrow') {
   assert.equal(planned, true);
   await terminal.close();
   console.log('SETTINGS_DONE');
+} else if (scenario === 'groups') {
+  const id = 'skill-set:mattpocock';
+  const item = { id, title: 'Matt Pocock', kind: 'skill', canInstall: true, facts: [] };
+  const other = Array.from({ length: 36 }, (_, i) => ({ name: 'extra-' + (i + 1), installed: i === 0 }));
+  let planned = false;
+  await runTerminal(
+    {
+      inspect: async () => ({ items: [item], problems: [] }),
+      skillOptions: async () => ({ revision: 'fixed', main: ['main'], other }),
+      plan: async request => {
+        assert.deepEqual(request.selected, [{ id, skillSelection: { revision: 'fixed', main: true, other: [] } }]);
+        planned = true;
+        return {
+          id: 'group-plan',
+          problem: null,
+          items: [{ id, title: item.title, action: 'install', changes: [], problem: null }],
+        };
+      },
+      apply: async () => {
+        throw new Error('预览快捷键不能确认执行');
+      },
+    },
+    terminal,
+  );
+  assert.equal(planned, true);
+  await terminal.close();
+  console.log('GROUPS_DONE');
+} else if (scenario === 'notes') {
+  const page = {
+    title: '清理数据\nFIRST_NOTE\nSECOND_NOTE\nLAST_NOTE',
+    rows: Array.from({ length: 24 }, (_, index) => ({ label: 'entry-' + index, checked: false })),
+    submitLabel: '查看变更',
+  };
+  let moved = false;
+  const response = await terminal.select(page, event => {
+    assert.equal(event.kind, 'toggle');
+    assert.ok(event.index > 0 && event.index < page.rows.length);
+    moved = true;
+    return { ...page, submitLabel: 'ITEM_SELECTED' };
+  });
+  assert.equal(moved, true);
+  assert.equal(response, 'cancel');
+  await terminal.close();
+  console.log('NOTES_DONE');
+} else if (scenario === 'progress') {
+  const view = {
+    title: '执行进度',
+    summary: '处理 20/20 · 完成 18 · 部分完成 1 · 失败 1 · 跳过 0',
+    rows: [
+      { symbol: '!', title: 'FIRST_ITEM', status: '部分完成' },
+      ...Array.from({ length: 18 }, (_, i) => ({ symbol: '✔', title: '组件 ' + i, status: '完成' })),
+      { symbol: '✕', title: 'LAST_ITEM', status: '安装失败' },
+    ],
+  };
+  terminal.show(view);
+  await interrupted.promise;
+  const report = describeRun({ ...view, title: '运行结果 · 部分完成' });
+  assert.equal(await terminal.choose(report, ['返回主菜单']), 0);
+  await terminal.close();
+  assert.equal(process.stdin.isRaw, false);
+  console.log('PROGRESS_DONE');
 } else if (scenario === 'form') {
   const values = await terminal.form(
     'FORM_INPUT',
@@ -107,7 +170,7 @@ if (scenario === 'home' || scenario === 'narrow') {
       { key: 'name', label: '默认模型', value: '' },
       { key: 'secret', label: 'Fable', value: '', secret: true },
     ],
-    v => (v.name ? null : { message: 'NAME_REQUIRED', field: 'name' }),
+    values => (values.name ? null : { message: 'NAME_REQUIRED', field: 'name' }),
   );
   assert.deepEqual(values, { name: '中文 name', secret: 'private-token' });
   await terminal.close();

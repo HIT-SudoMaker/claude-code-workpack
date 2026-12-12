@@ -20,12 +20,7 @@ import { sequence } from './work.js';
 import { confirmation } from './transition.js';
 import { isReadStop, kindOf } from './model.js';
 
-/**
- * 管理 Claude Code 程序
- *
- * @remarks 通过 npm 安装或更新当次 stable 版本，并补齐默认设置
- * 显示外部安装状态，卸载受管程序前须确认 Claude 已停止
- */
+/** 管理 Claude Code */
 export function createClaudeDomain(ctx: Context): Domain {
   return {
     inspect: () => inspectClaudePrograms(ctx),
@@ -35,7 +30,7 @@ export function createClaudeDomain(ctx: Context): Domain {
     },
   };
 }
-/** 汇总程序候选，发现不完整时保留诊断与安装入口 */
+/** 汇总 Claude 安装候选项 */
 async function inspectClaudePrograms(ctx: Context): Promise<Inspection> {
   const found = await claudePrograms(ctx);
   return {
@@ -54,7 +49,7 @@ async function inspectClaudePrograms(ctx: Context): Promise<Inspection> {
     problems: found.problems.map(code => ({ code, detail: 'claude' })),
   };
 }
-/** 从检查候选中冻结选定程序，安装时将默认设置排在程序核验后 */
+/** 准备程序变更和安装后配置 */
 async function prepareClaudeProgram(ctx: Context, selection: Selection): Promise<Prepared> {
   const { id, action } = selection;
   const kind = 'claude';
@@ -79,7 +74,7 @@ async function prepareClaudeProgram(ctx: Context, selection: Selection): Promise
   };
 }
 
-/** 冻结 npm 安装范围与来源，并在版本核验后提供批次内的 Claude 绑定 */
+/** 固定 npm 安装范围和来源 */
 async function prepareClaudeInstallation(
   ctx: Context,
   action: Selection['action'],
@@ -127,20 +122,20 @@ async function prepareClaudeInstallation(
         }),
       ])
     : job;
-  let bindingLost = false;
+  let hasLostBinding = false;
   return {
     ...operation,
     action: action === 'uninstall' ? 'uninstall' : beforeVersion ? 'update' : 'install',
     ...(release
       ? {
           claude: bindClaudeCommand(ctx, async () => {
-            if (bindingLost || !operation.result().complete) throw new Error('dependency-not-ready');
+            if (hasLostBinding || !operation.result().complete) throw new Error('dependency-not-ready');
             try {
               await job.verifyBinary();
               return job.binary();
             } catch (error) {
               if (errorCode(error) === 'cancelled') throw error;
-              bindingLost = true;
+              hasLostBinding = true;
               throw new Error('dependency-not-ready', { cause: error });
             }
           }),
@@ -149,11 +144,11 @@ async function prepareClaudeInstallation(
   };
 }
 
-/** 解析当次 stable 版本，并将结果绑定到实际提供版本的注册表 */
+/** 解析 stable 版本及来源 */
 async function stableClaudeVersion(ctx: Context): Promise<NpmResolution<string>> {
   const release = await resolveNpmView(ctx.machine, `${CLAUDE_PACKAGE}@stable`, 'version', exactVersion);
   if (release !== null) return release;
-  // 改查官方 stable 元数据时，将安装来源也固定为官方 registry
+  // 切换到 npm 官方注册表
   try {
     const metadata: unknown = JSON.parse(
       await ctx.machine.fetchText(`${NPM_OFFICIAL}/@anthropic-ai%2Fclaude-code/stable`, {
@@ -169,13 +164,13 @@ async function stableClaudeVersion(ctx: Context): Promise<NpmResolution<string>>
     throw new Error('stable-release-unavailable', { cause: error });
   }
 }
-/** 将严格版本校验转为 npm 元数据解析所需的可空结果 */
+/** 解析有效的 npm 版本号 */
 function exactVersion(value: unknown) {
   return isExactVersion(value) ? value : null;
 }
 
-/** 确认 Claude 进程已停止，供卸载前后核验 */
+/** 确认 Claude 已停止 */
 async function assertClaudeStopped(ctx: Context) {
-  const running = await claudeRunning(ctx.machine);
-  if (running !== false) throw new Error(running ? 'claude-running' : 'process-state-unconfirmed');
+  const isRunning = await claudeRunning(ctx.machine);
+  if (isRunning !== false) throw new Error(isRunning ? 'claude-running' : 'process-state-unconfirmed');
 }

@@ -9,34 +9,22 @@ import {
 } from './machine.js';
 import type { CommandOptions, ReadMachine, ScopedReadMachine } from './machine.js';
 import { cancelled } from './model.js';
-import { skillsCliArgs } from './management-catalog.js';
-import { isVersion } from './npm-registry.js';
 import type { PreparationStage } from './model.js';
 
-/** 约束当前读取的期限、取消和准备进度 */
+/** 读取期限、取消信号和准备进度 */
 export interface ReadScope {
   readonly signal?: AbortSignal;
-  /** 以 performance.now() 为基准的单调时钟绝对期限 */
+  /** 基于 performance.now() 的毫秒截止时间 */
   readonly deadlineMs?: number;
-  /** 检查短命令及共享查询使用的单次毫秒时限 */
+  /** 单次命令时限 */
   readonly commandTimeoutMs?: number;
   readonly timeoutCode?: 'verification-timeout';
-  /** 核验期间禁止派发受管写入 */
+  /** 禁止核验阶段写入 */
   readonly denyWrites?: true;
   readonly report?: (stage: PreparationStage) => void;
 }
 
-/**
- * 限定观察命令，管理读取预算、取消和准备进度
- *
- * @param current - 当前作用域，deadlineMs 以 performance.now() 为基准
- * @param options - shouldShareReads 按原始参数缓存 read、entries、realpath、locate 的 Promise
- * @returns 读取包装，启用共享时缓存成功与失败，成功值在交付时克隆
- * @remarks 所有作用域读取共享单调期限；耗尽使用 timeoutCode，默认 inspection-timeout
- * 缓存按实例保存，每次检查使用新实例
- * 读取在取消时以 cancelled 拒绝，缓存命中也适用，支持信号的底层读取会收到中止信号
- * 非观察命令以 read-command-not-allowed 拒绝，底层及进度异常原样传播
- */
+/** 限制查询命令并管理读取时限 */
 export function createReadMachine(
   machine: ReadMachine,
   current: () => ReadScope | undefined,
@@ -133,11 +121,8 @@ export function createReadMachine(
     processes: options => command('inspect', READ_COMMAND_TIMEOUT_MS, options, bounded => machine.processes(bounded)),
     npm: async (args, options) => {
       if (!isNpmObservation(args)) throw new Error('read-command-not-allowed');
-      return command(
-        args[0] === 'exec' ? 'source' : args[0] === 'view' ? 'metadata' : 'inspect',
-        args[0] === 'exec' ? SOURCE_TIMEOUT_MS : READ_COMMAND_TIMEOUT_MS,
-        options,
-        bounded => machine.npm(args, bounded),
+      return command(args[0] === 'view' ? 'metadata' : 'inspect', READ_COMMAND_TIMEOUT_MS, options, bounded =>
+        machine.npm(args, bounded),
       );
     },
     execute: async (file, args, options) => {
@@ -164,22 +149,23 @@ export function createReadMachine(
   };
 }
 
-/** 只允许固定观察命令；其他外部命令须通过执行能力派发 */
+/** 校验只读命令 */
 function isObservationCommand(file: string, args: readonly string[]): boolean {
   const name = file
     .split(/[\\/]/)
     .at(-1)
     ?.toLowerCase()
     .replace(/\.exe$/, '');
-  const nodeEntry =
+  const isClaudeNodeEntry =
     name === 'node' &&
     args[0]?.endsWith('.js') &&
     args[0].replaceAll('\\', '/').toLowerCase().includes('/@anthropic-ai/claude-code/');
-  const actual = nodeEntry ? args.slice(1) : args;
-  const knownProgram = nodeEntry || ['claude', 'officecli', 'ccline', 'git'].some(program => program === name);
-  if (knownProgram && actual.length === 1 && (actual[0] === '--version' || actual[0] === '--help')) return true;
+  const actual = isClaudeNodeEntry ? args.slice(1) : args;
+  const isKnownProgram =
+    isClaudeNodeEntry || ['claude', 'officecli', 'ccline', 'git'].some(program => program === name);
+  if (isKnownProgram && actual.length === 1 && (actual[0] === '--version' || actual[0] === '--help')) return true;
   if (
-    (name === 'claude' || nodeEntry) &&
+    (name === 'claude' || isClaudeNodeEntry) &&
     actual.length === 3 &&
     actual[0] === 'auth' &&
     actual[1] === 'status' &&
@@ -193,23 +179,8 @@ function isObservationCommand(file: string, args: readonly string[]): boolean {
   return false;
 }
 
-/** 识别允许的 npm 查询，只放行固定版本 Skills CLI 的成员列表命令 */
+/** 限制 npm 查询范围 */
 function isNpmObservation(args: readonly string[]): boolean {
-  if (args[0] === 'exec') {
-    const version = args[2]?.slice('--package=skills@'.length);
-    if (!isVersion(version)) return false;
-    const prefix = skillsCliArgs(version);
-    const [action, source, option, ...extra] = args.slice(prefix.length);
-    return (
-      prefix.every((part, index) => args[index] === part) &&
-      action === 'a' &&
-      source !== undefined &&
-      source !== '' &&
-      !source.startsWith('-') &&
-      option === '--list' &&
-      extra.length === 0
-    );
-  }
   if (args[0] === 'config')
     return (
       args.length === 3 &&

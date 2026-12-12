@@ -7,7 +7,7 @@ import { runTerminal } from '../dist/terminal.js';
 import { HOME_TITLE } from '../dist/render.js';
 import { createCommandsDomain } from '../dist/local-entries.js';
 
-/** 在独立配置根中准备移除计划和本平台的链接入口 */
+/** 准备隔离的移除计划和链接入口 */
 async function createDetachScenario(testContext) {
   const workspace = await createTestEnvironment(testContext, { layout: 'root' });
   const ccw = workspace.ccw(workspace.machine({ npm: async () => ok('{}') }));
@@ -157,7 +157,11 @@ test('预览后命令或 MCP 被编辑、插件安装改为项目级时拒绝旧
   await scenario.json(scenario.stateFile, { mcpServers: { server: { command: 'after' } } });
   await scenario.json(metadata, { plugins: { 'one@local': [{ scope: 'project', installPath: scenario.root }] } });
   const result = await scenario.ccw.apply(plan.id);
-  assert.ok(result.items.every(item => item.state === 'failed' && item.effects.some(e => e.code === 'target-changed')));
+  assert.ok(
+    result.items.every(
+      item => item.state === 'failed' && item.effects.some(effect => effect.code === 'target-changed'),
+    ),
+  );
   assert.equal(await fs.readFile(file, 'utf8'), 'after');
   assert.deepEqual((await scenario.read(scenario.stateFile)).mcpServers.server, { command: 'after' });
   assert.equal(await exists(scenario.settingsFile), false);

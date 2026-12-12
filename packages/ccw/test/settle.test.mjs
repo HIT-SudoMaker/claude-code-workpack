@@ -2,12 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { settleItem, settleRun } from '../dist/settle.js';
 
-// 预期状态按 docs/specs/operation-state-machine.md 的状态表手推，不取自实现
-//   done      已核验完成
-//   partial   已确认部分完成或保留效果，其余未完成
-//   failed    执行或核验失败
-//   skipped   前置依赖未满足
-//   cancelled 因取消停止执行
+// 按状态表核对执行结果
 const doneEffect = { state: 'done', code: 'program-ready' };
 const keptEffect = { state: 'kept', code: 'program-kept' };
 const failedEffect = { state: 'failed', code: 'release-checksum-mismatch' };

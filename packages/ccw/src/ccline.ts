@@ -12,12 +12,7 @@ import { confirmation, transition } from './transition.js';
 import { frozenJsonWork, jsonFingerprint } from './frozen-json.js';
 const PACKAGE = '@cometix/ccline';
 const ASSET = fileURLToPath(new URL('../assets/ccline/config.toml', import.meta.url));
-/**
- * 管理 CCometixLine 程序、外观和状态栏连接
- *
- * @remarks 仅管理默认目录的 npm 2.x 安装，拒绝降级和覆盖外部状态栏配置
- * 卸载移除自有连接，保留外观、外部程序和其他用户数据
- */
+/** 管理 CCometixLine 及状态栏配置 */
 export function createCcline(ctx: Context): Domain {
   const directory = path.join(ctx.home, '.claude', 'ccline');
   const binary = path.join(directory, ctx.platform === 'win32' ? 'ccline.exe' : 'ccline');
@@ -84,16 +79,16 @@ export function createCcline(ctx: Context): Domain {
       if (selection.id !== 'ccline') throw new Error('unknown-selection');
       if (!samePath(ctx, ctx.cclineRoot, directory)) throw new Error('external-program-preserved');
       const before = await inspect();
-      const uninstall = selection.action === 'uninstall';
+      const isUninstall = selection.action === 'uninstall';
       if (before.stamp !== null && before.version === null) throw new Error('channel-not-supported');
-      if (uninstall && before.version === null) throw new Error('program-not-installed');
+      if (isUninstall && before.version === null) throw new Error('program-not-installed');
       const scope = await freezeNpmScope(ctx);
-      const release = uninstall
+      const release = isUninstall
         ? null
         : await resolveNpmView(ctx.machine, PACKAGE + '@latest', 'version', value =>
             isExactVersion(value) ? value : null,
           );
-      if (!uninstall && !release) throw new Error('source-unavailable');
+      if (!isUninstall && !release) throw new Error('source-unavailable');
       if (release && !release.value.startsWith('2.')) throw new Error('unsupported-ccline-release');
       if (release && before.version && compareVersions(before.version, release.value) > 0)
         throw new Error('newer-version-preserved');
@@ -111,26 +106,30 @@ export function createCcline(ctx: Context): Domain {
         },
         [
           {
-            code: uninstall ? 'program-uninstall' : before.version ? 'ccline-program-update' : 'ccline-program-prepare',
+            code: isUninstall
+              ? 'program-uninstall'
+              : before.version
+                ? 'ccline-program-update'
+                : 'ccline-program-prepare',
             detail: PACKAGE,
           },
           { code: 'keep-user-data' },
         ],
       );
       const original = before.statusLine;
-      if (!uninstall && original !== undefined && !connected(original)) throw new Error('local-edits-preserved');
-      const target = uninstall ? undefined : { type: 'command', command: 'ccline', padding: 0 };
-      const changes = [{ code: uninstall ? 'ccline-detach' : 'ccline-connect', detail: ctx.settingsFile }];
+      if (!isUninstall && original !== undefined && !connected(original)) throw new Error('local-edits-preserved');
+      const target = isUninstall ? undefined : { type: 'command', command: 'ccline', padding: 0 };
+      const changes = [{ code: isUninstall ? 'ccline-detach' : 'ccline-connect', detail: ctx.settingsFile }];
       const connection =
-        uninstall && !connected(original)
+        isUninstall && !connected(original)
           ? confirmation(changes, () => Promise.resolve([{ state: 'kept', code: 'no-connection' }]))
           : frozenJsonWork(ctx, {
               file: ctx.settingsFile,
               fields: [{ path: ['statusLine'], before: jsonFingerprint(original), value: target }],
               changes,
-              effect: { code: uninstall ? 'disconnected' : 'connected' },
+              effect: { code: isUninstall ? 'disconnected' : 'connected' },
             });
-      if (uninstall) return { ...sequence([connection, program]), action: 'uninstall' };
+      if (isUninstall) return { ...sequence([connection, program]), action: 'uninstall' };
       const existing = await ctx.machine.read(config);
       const text = existing ?? (await ctx.machine.read(ASSET));
       if (text === null) throw new Error('asset-missing');

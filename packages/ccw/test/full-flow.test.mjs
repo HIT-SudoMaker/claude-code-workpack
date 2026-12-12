@@ -5,9 +5,10 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { test } from 'node:test';
 import { npmConfig, createTestEnvironment, exists, fail, ok, releaseContract, revision } from './test-environment.mjs';
-import { createSkillsCliFixture } from './skills-cli-fixture.mjs';
+import { createSkillSourceFixture } from './skill-source-fixture.mjs';
+import { describePlan } from '../dist/render.js';
 
-/** 搭建完整安装环境，保留项目级 MCP 作为用户配置隔离对照 */
+/** 搭建含项目级 MCP 的安装环境 */
 async function createInstallationScenario(
   testContext,
   { platform = process.platform, cclineOutput = 'ccline 2.0.1', claudeEntry = 'cli.js' } = {},
@@ -17,7 +18,7 @@ async function createInstallationScenario(
     seed: { settings: {}, state: { projects: { untouched: { mcpServers: { projectOnly: { command: 'keep' } } } } } },
   });
   const cclineRoot = path.join(workspace.home, '.claude/ccline');
-  const skills = createSkillsCliFixture(workspace);
+  const skills = createSkillSourceFixture();
   const cclineBinary = path.join(cclineRoot, platform === 'win32' ? 'ccline.exe' : 'ccline');
   const npmRoot = path.join(workspace.root, 'npm/node_modules');
   const claudePackage = '@anthropic-ai/claude-code';
@@ -45,6 +46,7 @@ async function createInstallationScenario(
   const readJson = async file => ((await exists(file)) ? workspace.read(file) : {});
   const machine = {
     ...workspace.machine({
+      skillSource: skills.skillSource,
       locate: async command => {
         const binary = command === 'claude' ? native : command === 'officecli' ? officeBinary : undefined;
         return binary && (await exists(binary)) ? [binary] : [];
@@ -54,7 +56,6 @@ async function createInstallationScenario(
         await state.onNpm?.(args, options);
         const last = args.at(-1);
         if (state.fail === 'npm:' + args[0]) return fail();
-        if (args[0] === 'exec' || args[1] === 'skills@latest') return skills.npm(args, options);
         if (args[0] === 'config') return npmConfig(args);
         if (args[0] === 'root') return ok(npmRoot);
         if (args[0] === 'ls')
@@ -125,10 +126,9 @@ async function createInstallationScenario(
           });
           return ok();
         }
-        assert.ok(['install', 'update', 'enable'].includes(args[1]));
+        assert.ok(['install', 'update'].includes(args[1]));
         assert.deepEqual(args.slice(3), ['--scope', 'user']);
-        const id = args[2],
-          config = await readJson(workspace.settingsFile);
+        const id = args[2];
         const recordFile = path.join(workspace.claudeRoot, 'plugins/installed_plugins.json');
         const records = await readJson(recordFile);
         const installPath = path.join(workspace.claudeRoot, 'plugins/cache', id);
@@ -136,10 +136,13 @@ async function createInstallationScenario(
         records.version = 2;
         records.plugins ??= {};
         records.plugins[id] = [{ scope: 'user', version: '1.0.0', installPath, gitCommitSha: revision }];
-        config.enabledPlugins ??= {};
-        config.enabledPlugins[id] = true;
         await workspace.json(recordFile, records);
-        await workspace.json(workspace.settingsFile, config);
+        if (args[1] === 'install') {
+          const config = await readJson(workspace.settingsFile);
+          config.enabledPlugins ??= {};
+          config.enabledPlugins[id] = true;
+          await workspace.json(workspace.settingsFile, config);
+        }
         return ok();
       },
     }),
@@ -197,9 +200,11 @@ const installation = [
       language: '中文',
     },
   },
-  ...['code-simplifier', 'frontend-design', 'github', 'context7', 'serena'].map(name => ({
-    id: 'plugin:' + name + '@claude-plugins-official',
-  })),
+  ...['code-simplifier', 'frontend-design', 'github', 'context7', 'mcp-server-dev', 'skill-creator', 'serena'].map(
+    name => ({
+      id: 'plugin:' + name + '@claude-plugins-official',
+    }),
+  ),
   { id: 'skill:amirc-research' },
   { id: 'skill-set:ssre2' },
   { id: 'skill-set:mattpocock' },
@@ -207,18 +212,33 @@ const installation = [
   { id: 'ccline' },
 ];
 
-// 完整流程：安装、重复更新与移除保留数据
+// 验证安装、更新和移除流程
 for (const platform of ['win32', 'darwin', 'linux'])
   test(platform + ' 固定渠道安装，重复操作自动更新，卸载保留用户数据', async testContext => {
     const scenario = await createInstallationScenario(testContext, { platform });
     const plan = await scenario.ccw.plan({ task: 'install', selected: installation });
     assert.ok(
-      plan.items.every(i => i.problem === null),
+      plan.items.every(item => item.problem === null),
       JSON.stringify(plan),
     );
     assert.equal(JSON.stringify(plan).includes('fixture-secret'), false);
+    for (const details of [false, true]) {
+      const text = describePlan(plan, details);
+      if (!details) assert.equal(text.split('添加官方插件市场').length - 1, 1);
+      for (const field of [
+        'permissions.defaultMode',
+        'skipDangerousModePermissionPrompt',
+        'autoUpdatesChannel',
+        'env.DISABLE_TELEMETRY',
+        'env.CLAUDE_CODE_ATTRIBUTION_HEADER',
+        'env.ANTHROPIC_API_KEY',
+      ])
+        assert.equal(text.split(field).length - 1, 1, text);
+      assert.doesNotMatch(text, /fixture-secret|原因未知/);
+    }
     let result = await scenario.ccw.apply(plan.id);
     assert.equal(result.state, 'done', JSON.stringify(result));
+    assert.equal(scenario.calls.filter(call => call.kind === 'execute' && call.args.includes('marketplace')).length, 1);
     let config = await scenario.readJson(scenario.settings);
     assert.equal(config.env.ANTHROPIC_API_KEY, 'fixture-secret');
     assert.equal(config.statusLine.command, 'ccline');
@@ -228,15 +248,19 @@ for (const platform of ['win32', 'darwin', 'linux'])
     assert.ok(await exists(path.join(scenario.claudeRoot, 'skills/officecli/SKILL.md')));
     assert.ok(await exists(path.join(scenario.claudeRoot, 'skills/tdd/SKILL.md')));
     assert.equal(
-      scenario.calls.some(c => c.kind === 'execute' && /^(brew|winget|scoop|apt|uv)$/.test(c.target)),
+      scenario.calls.some(call => call.kind === 'execute' && /^(brew|winget|scoop|apt|uv)$/.test(call.target)),
       false,
     );
     scenario.state.stableVersion = '2.1.319';
+    config.enabledPlugins['frontend-design@claude-plugins-official'] = false;
+    delete config.enabledPlugins['code-simplifier@claude-plugins-official'];
+    await scenario.json(scenario.settings, config);
     const update = await scenario.ccw.plan({ task: 'install', selected: installation });
     for (const id of ['claude', 'officecli', 'ccline', 'plugin:github@claude-plugins-official'])
       assert.equal(update.items.find(item => item.id === id).action, 'update');
     result = await scenario.ccw.apply(update.id);
     assert.equal(result.state, 'done', JSON.stringify(result));
+    assert.deepEqual((await scenario.readJson(scenario.settings)).enabledPlugins, config.enabledPlugins);
     assert.equal(scenario.packages.get('@anthropic-ai/claude-code'), '2.1.319');
     const preserved = path.join(scenario.claudeRoot, 'projects/user-session.jsonl');
     await scenario.write(preserved, 'user history');
@@ -255,7 +279,7 @@ for (const platform of ['win32', 'darwin', 'linux'])
       ],
     });
     assert.ok(
-      remove.items.every(i => i.problem === null),
+      remove.items.every(item => item.problem === null),
       JSON.stringify(remove),
     );
     result = await scenario.ccw.apply(remove.id);
@@ -266,7 +290,7 @@ for (const platform of ['win32', 'darwin', 'linux'])
     assert.equal((await scenario.readJson(scenario.settings)).env.ANTHROPIC_API_KEY, 'fixture-secret');
   });
 
-// Claude：固定 stable 渠道，确认安装后再配置连接
+// 验证 Claude 版本和配置顺序
 test('新版 Claude npm 原生入口直接执行，首次写入 bypass 与危险提示配置', async testContext => {
   const scenario = await createInstallationScenario(testContext, { claudeEntry: 'bin/claude.exe' });
   const result = await scenario.apply({
@@ -323,7 +347,7 @@ test('外部 Claude 仅显示；固定安装渠道拒绝接管', async testConte
   const scenario = await createInstallationScenario(testContext);
   await scenario.write(scenario.native, 'external installation');
   const inspected = await scenario.ccw.inspect();
-  const external = inspected.items.find(i => i.kind === 'claude' && i.id.includes('external'));
+  const external = inspected.items.find(item => item.kind === 'claude' && item.id.includes('external'));
   assert.ok(external);
   assert.equal(external.canInstall, false);
   assert.equal(external.canUninstall, false);
@@ -361,7 +385,7 @@ test('Claude 安装失败时，已准备的官方登录不会清除现有 API �
   assert.equal((await scenario.readJson(scenario.settings)).env.ANTHROPIC_API_KEY, 'existing-key');
 });
 
-// 插件与 MCP：统一插件接入，保留独立配置
+// 验证插件接入与 MCP 配置隔离
 for (const existing of [false, true])
   test(`GitHub 与默认 Context7 不写入传入令牌，保留已有配置：${existing}`, async testContext => {
     const scenario = await createInstallationScenario(testContext);
@@ -544,13 +568,13 @@ test('Claude 安装失败不切换渠道，GitHub 和 Context7 插件均跳过',
   });
   const result = await scenario.ccw.apply(plan.id);
   assert.equal(result.state, 'failed', JSON.stringify(result));
-  assert.notEqual(result.items.find(i => i.id === 'claude').state, 'done');
-  assert.notEqual(result.items.find(i => i.id.startsWith('plugin:')).state, 'done');
-  assert.equal(result.items.find(i => i.id === 'plugin:context7@claude-plugins-official').state, 'skipped');
+  assert.notEqual(result.items.find(item => item.id === 'claude').state, 'done');
+  assert.notEqual(result.items.find(item => item.id.startsWith('plugin:')).state, 'done');
+  assert.equal(result.items.find(item => item.id === 'plugin:context7@claude-plugins-official').state, 'skipped');
   assert.equal(await exists(scenario.native), false);
 });
 
-// 工具与用户内容：保留已有修改，失败后允许重试
+// 验证本地修改保护和失败重试
 test('重复配置 CCometixLine 保留外观和子代理状态栏', async testContext => {
   const scenario = await createInstallationScenario(testContext);
   const config = path.join(scenario.home, '.claude/ccline/config.toml');
@@ -751,7 +775,7 @@ for (const [version, expected] of [
     assert.equal(result.state, expected, JSON.stringify(result));
   });
 
-// 操作边界：拒绝无效目标和不支持的动作
+// 拒绝无效目标和不支持的操作
 test('拒绝不支持的动作和整目录删除参数', async testContext => {
   const scenario = await createInstallationScenario(testContext);
   for (const input of [
@@ -781,7 +805,7 @@ for (const cclineOutput of ['ccline 2.0.10', 'ccline 2.0.1-beta'])
     assert.equal((await scenario.readJson(scenario.settings)).statusLine, undefined);
   });
 
-// 结果核验：各项独立确认，保留已完成事实
+// 逐项核验执行效果
 test('逐项最终核验拥有独立预算，较慢查询不会让后续项目误报超时', async testContext => {
   const scenario = await createInstallationScenario(testContext);
   let now = 0;
@@ -789,7 +813,7 @@ test('逐项最终核验拥有独立预算，较慢查询不会让后续项目�
   let checked = 0;
   testContext.mock.method(performance, 'now', () => now);
   scenario.state.onNpm = args => {
-    // 每项核验不超预算，各项累计超过一个预算：共用预算时后一项必然超时
+    // 验证每项独立的核验时限
     if (final && args[0] === 'ls') now += 16_000;
   };
   const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'claude' }, { id: 'ccline' }] });
@@ -896,7 +920,9 @@ test('同批 Claude 就绪后清单改指同内容的新路径，后继命令与
   });
   assert.equal(result.items[1].state, 'skipped');
   assert.ok(
-    !scenario.calls.some(c => c.kind === 'execute' && (c.target === replacement || c.args.includes(replacement))),
+    !scenario.calls.some(
+      call => call.kind === 'execute' && (call.target === replacement || call.args.includes(replacement)),
+    ),
   );
 });
 
