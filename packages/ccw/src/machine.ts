@@ -1,12 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createReadStream } from 'node:fs';
+import type { BigIntStats } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { pipeline } from 'node:stream/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
+import { WINDOWS_CLEANUP_QUERY, WINDOWS_PROCESS_QUERY } from './windows-process-probe.js';
 
 /** 命令退出状态与标准输出 */
 export interface CommandResult {
@@ -37,14 +39,12 @@ export interface SkillSourceRequest {
   readonly address: string;
   readonly revision?: string;
   readonly folder?: string;
-  readonly selected?: readonly string[];
 }
 /** 来源成员与按目录索引的候选文件 */
 export interface SkillSourceSnapshot {
   readonly members: readonly {
     readonly name: string;
     readonly path: string;
-    readonly group?: string;
     readonly hasDuplicates: boolean;
   }[];
   readonly payloads: ReadonlyMap<string, readonly TreeFile[]>;
@@ -81,6 +81,8 @@ export interface Machine {
   editJson(file: string, edit: (value: Record<string, unknown>) => void): Promise<void>;
   /** 通过固定入口执行 npm 命令 */
   npm(args: readonly string[], options?: CommandOptions): Promise<CommandResult>;
+  /** 读取入口自身类型 */
+  readEntryKind(file: string): Promise<FileEntry['kind'] | undefined>;
   /** 按名称列出直属条目 */
   entries(directory: string): Promise<readonly FileEntry[]>;
   /** 读取所在文件系统的设备号 */
@@ -121,10 +123,10 @@ export interface Machine {
     subdirectory: string,
     options?: ReadOptions,
   ): Promise<readonly TreeFile[]>;
-  /** 查询技能来源并按需隔离暂存 */
+  /** 暂存全部来源技能 */
   skillSource?(request: SkillSourceRequest, options?: ReadOptions): Promise<SkillSourceSnapshot>;
   /** 列出进程名和命令行 */
-  processes(options?: ReadOptions): Promise<readonly ProcessEntry[] | null>;
+  processes(options?: ReadOptions & { readonly cleanupSession?: AbortSignal }): Promise<readonly ProcessEntry[] | null>;
 }
 
 /** 受控写入与命令执行接口 */
@@ -150,6 +152,7 @@ export type ReadMachine = Pick<
   | 'read'
   | 'fingerprint'
   | 'npm'
+  | 'readEntryKind'
   | 'entries'
   | 'volumeId'
   | 'treeStamp'
@@ -194,6 +197,55 @@ const DOWNLOAD_LIMIT_BYTES = 256 * 1024 * 1024;
 const SOURCE_LIMIT_BYTES = 256 * 1024 * 1024;
 const SOCKET_PUBLISH_RETRIES = 2;
 
+/** 复用 Windows 清理进程查询 */
+function createWindowsProcessProbe(environment: NodeJS.ProcessEnv, cwd: string, session: AbortSignal) {
+  const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_CLEANUP_QUERY], {
+    cwd,
+    env: environment,
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  let finish: ((result: string | null) => void) | undefined;
+  let isClosed = false;
+  let buffer = '';
+  const close = () => {
+    if (isClosed) return;
+    isClosed = true;
+    session.removeEventListener('abort', close);
+    child.stdin.destroy();
+    if (child.exitCode === null) child.kill();
+    finish?.(null);
+  };
+  session.addEventListener('abort', close, { once: true });
+  child.once('error', close);
+  child.once('close', close);
+  child.stdin.on('error', close);
+  child.stdout.on('error', close);
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk: string) => {
+    buffer += chunk;
+    if (!finish || buffer.length > OUTPUT_LIMIT_BYTES) return close();
+    if (!buffer.endsWith('\n')) return;
+    const line = buffer;
+    buffer = '';
+    if (Buffer.byteLength(line) > OUTPUT_LIMIT_BYTES) return close();
+    finish(line);
+  });
+  return (timeoutMs: number, signal?: AbortSignal) =>
+    new Promise<string | null>(resolve => {
+      if (isClosed || finish || signal?.aborted) return resolve(null);
+      const timer = setTimeout(close, timeoutMs);
+      finish = result => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', close);
+        finish = undefined;
+        resolve(result);
+      };
+      signal?.addEventListener('abort', close, { once: true });
+      child.stdin.write('query\n');
+    });
+}
+
 /** 创建本机访问接口 */
 export function createMachine(
   environment: NodeJS.ProcessEnv = process.env,
@@ -201,6 +253,7 @@ export function createMachine(
   handoff?: (work: () => Promise<CommandResult>) => Promise<CommandResult>,
 ): Machine {
   environment = normalizeEnvironment(environment);
+  const probes = new WeakMap<AbortSignal, ReturnType<typeof createWindowsProcessProbe>>();
   const inheritedPath = environment.PATH ?? '';
   let npmTool: Promise<{ entry: string; binary: string; stamp: string }> | undefined;
   const resolveNpm = async (signal?: AbortSignal) => {
@@ -224,6 +277,7 @@ export function createMachine(
     fingerprint,
     editJson,
     entries,
+    readEntryKind,
     volumeId,
     treeStamp,
     removeFile,
@@ -266,27 +320,35 @@ export function createMachine(
     },
     async processes(options = {}) {
       const commandOptions = { ...options, timeoutMs: options.timeoutMs ?? READ_COMMAND_TIMEOUT_MS };
-      const result =
-        process.platform === 'win32'
-          ? await this.execute(
-              'powershell.exe',
-              [
-                '-NoProfile',
-                '-NonInteractive',
-                '-Command',
-                "$ErrorActionPreference='Stop'; @(Get-CimInstance Win32_Process | Select-Object Name,CommandLine) | ConvertTo-Json -Compress",
-              ],
-              commandOptions,
-            )
-          : await this.execute('ps', ['-A', '-o', 'comm=', '-o', 'args='], commandOptions);
-      if (!succeeded(result)) return null;
-      if (process.platform !== 'win32')
+      if (process.platform !== 'win32') {
+        const result = await this.execute('ps', ['-A', '-o', 'comm=', '-o', 'args='], commandOptions);
+        if (!succeeded(result)) return null;
         return result.stdout.split('\n').flatMap(line => {
           const match = /^(\S+)\s+(.*)$/.exec(line.trim());
           return match === null ? [] : [{ name: match[1] ?? '', command: match[2] ?? '' }];
         });
+      }
       try {
-        const value: unknown = result.stdout.trim() ? JSON.parse(result.stdout) : [];
+        const session = options.cleanupSession;
+        let output: string | null;
+        if (session) {
+          if (session.aborted || options.signal?.aborted) return null;
+          let probe = probes.get(session);
+          if (!probe) {
+            probe = createWindowsProcessProbe(environment, cwd, session);
+            probes.set(session, probe);
+          }
+          output = await probe(commandOptions.timeoutMs, options.signal);
+        } else {
+          const result = await this.execute(
+            'powershell.exe',
+            ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_PROCESS_QUERY],
+            commandOptions,
+          );
+          output = succeeded(result) ? result.stdout : null;
+        }
+        if (!output?.trim()) return null;
+        const value: unknown = JSON.parse(output);
         const list: unknown[] = Array.isArray(value) ? value : [value];
         const found: ProcessEntry[] = [];
         for (const entry of list) {
@@ -621,6 +683,24 @@ async function editJson(file: string, edit: (value: Record<string, unknown>) => 
   }
 }
 
+/** 按文件状态识别入口类型 */
+function classifyFile(stat: BigIntStats): FileEntry['kind'] {
+  if (stat.isSymbolicLink()) return 'link';
+  if (stat.isDirectory()) return 'directory';
+  if (stat.isFile()) return 'file';
+  throw new Error('special-file');
+}
+
+/** 查询单个入口 */
+async function readEntryKind(file: string) {
+  try {
+    return classifyFile(await fs.lstat(file, { bigint: true }));
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
 /** 按名称列出直属条目 */
 async function entries(directory: string): Promise<readonly FileEntry[]> {
   try {
@@ -628,12 +708,7 @@ async function entries(directory: string): Promise<readonly FileEntry[]> {
     return await Promise.all(
       (await fs.readdir(directory)).sort().map(async name => {
         const stat = await fs.lstat(path.join(directory, name), { bigint: true });
-        if (!stat.isFile() && !stat.isDirectory() && !stat.isSymbolicLink()) throw new Error('special-file');
-        return {
-          name,
-          kind: stat.isSymbolicLink() ? 'link' : stat.isDirectory() ? 'directory' : 'file',
-          sizeBytes: stat.size,
-        };
+        return { name, kind: classifyFile(stat), sizeBytes: stat.size };
       }),
     );
   } catch (error) {
@@ -801,11 +876,9 @@ async function querySkills(
         process.execPath,
         [
           fileURLToPath(new URL('./skill-source-worker.js', import.meta.url)),
-          request.selected ? 'stage' : 'inspect',
           request.address,
           request.revision ?? '',
           request.folder ?? '',
-          ...(request.selected ?? []),
         ],
         {
           ...environment,
@@ -844,19 +917,17 @@ async function querySkills(
           !isObject(member) ||
           typeof member.name !== 'string' ||
           typeof member.path !== 'string' ||
-          typeof member.hasDuplicates !== 'boolean' ||
-          (member.group !== undefined && typeof member.group !== 'string')
+          typeof member.hasDuplicates !== 'boolean'
         )
           throw new Error('skill-cli-output-invalid');
         return {
           name: member.name,
           path: member.path,
           hasDuplicates: member.hasDuplicates,
-          ...(member.group !== undefined ? { group: member.group } : {}),
         };
       });
       const payloads = new Map<string, readonly TreeFile[]>();
-      if (request.selected) {
+      if (members.length) {
         const staged = path.join(root, '.agents', 'skills');
         await checkParentLinks(staged);
         const limit = { remainingBytes: SOURCE_LIMIT_BYTES };

@@ -35,25 +35,10 @@ export interface Change {
   readonly code: string;
   readonly detail?: string;
 }
-/** 技能分组与本地可用状态 */
-export interface SkillOptions {
-  readonly revision: string;
-  readonly main: readonly string[];
-  readonly other: readonly { readonly name: string; readonly installed: boolean }[];
-}
-
-/** 指定提交下的技能选择 */
-export interface SkillSelection {
-  readonly revision: string;
-  readonly main: boolean;
-  readonly other: readonly string[];
-}
-
 /** 用户选择与编辑字段 */
 export interface Pick {
   readonly id: string;
   readonly fields?: Readonly<Record<string, string>>;
-  readonly skillSelection?: SkillSelection;
 }
 /** 附带计划操作的用户选择 */
 export interface Selection extends Pick {
@@ -166,7 +151,7 @@ export type Json = null | boolean | number | string | readonly Json[] | { readon
 /** 工具检查与准备接口 */
 export interface Domain {
   /** 只读检查工具状态 */
-  inspect(): Promise<Inspection>;
+  inspect(scope?: 'install' | 'contents'): Promise<Inspection>;
   /** 准备工具变更及核验步骤 */
   prepare(selection: Selection, claude?: () => Promise<ClaudeCommand>): Promise<Prepared>;
 }

@@ -61,7 +61,7 @@ export function packageRuntime(outputDirectory = path.join(source, '.scratch')) 
 
 ## 选择技能
 
-SSRE2 整套安装。Matt Pocock 默认只装主组，按 \`Enter\` 调整分组，按 \`P\` 逐层确认。技能安装为独立副本。
+默认勾选 Matt Pocock 和 SSRE2。按空格或 \`Enter\` 切换套件，按 \`P\` 预览全部成员。技能安装为独立副本。
 
 运行包包含生产依赖、CCometixLine 外观和 AMIRC Research 技能。安装程序和扩展需联网，远程技能还需 Git。Serena 通过官方插件安装，服务由 \`uvx\` 启动。
 `,

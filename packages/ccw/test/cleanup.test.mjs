@@ -226,3 +226,257 @@ for (const hasFile of [false, true])
     assert.equal((await ccw.apply(retry.id)).state, 'done');
     assert.equal(await base.treeStamp(directory), null);
   });
+
+test('批量清理限制摘要并发，按批检查进程并复用根目录清单', async testContext => {
+  const workspace = await createTestEnvironment(testContext);
+  const root = workspace.claudeRoot;
+  const files = Array.from({ length: 128 }, (_, i) => path.join(root, 'cache', String(i)));
+  await Promise.all(files.map(file => workspace.write(file, 'data')));
+  let checks = 0;
+  let rootReads = 0;
+  let active = 0;
+  let maximumConcurrentHashes = 0;
+  let hashes = 0;
+  const base = workspace.machine({
+    processes: async () => {
+      checks++;
+      return [];
+    },
+  });
+  const ccw = workspace.ccw({
+    ...base,
+    entries: async directory => {
+      if (directory === root) rootReads++;
+      return base.entries(directory);
+    },
+    fingerprint: async (...args) => {
+      hashes++;
+      maximumConcurrentHashes = Math.max(maximumConcurrentHashes, ++active);
+      try {
+        return await base.fingerprint(...args);
+      } finally {
+        active--;
+      }
+    },
+  });
+  const plan = await ccw.plan({ task: 'clean', selected: [{ id: 'data:cache' }] });
+  assert.equal((await ccw.apply(plan.id)).state, 'done');
+  assert.ok(checks < 8, String(checks));
+  assert.ok(maximumConcurrentHashes <= 8);
+  assert.equal(hashes, files.length * 2);
+  assert.ok(rootReads <= 4);
+  assert.equal(await base.treeStamp(path.join(root, 'cache')), null);
+});
+
+test('清理前重新检查进程，Claude 启动后保留所有文件', async testContext => {
+  const workspace = await createTestEnvironment(testContext);
+  let isClaudeRunning = false;
+  const ccw = workspace.ccw(
+    workspace.machine({ processes: async () => (isClaudeRunning ? [{ name: 'claude.exe', command: 'claude' }] : []) }),
+  );
+  const file = path.join(workspace.claudeRoot, 'cache/a');
+  await workspace.write(file, 'keep');
+  const plan = await ccw.plan({ task: 'clean', selected: [{ id: 'data:cache' }] });
+  isClaudeRunning = true;
+  assert.equal((await ccw.apply(plan.id)).state, 'failed');
+  assert.equal(await fs.readFile(file, 'utf8'), 'keep');
+});
+
+test('清理记忆跳过会话子树，清理历史跳过记忆子树', async testContext => {
+  const workspace = await createTestEnvironment(testContext);
+  const base = workspace.machine({ processes: async () => [] });
+  const root = path.join(workspace.claudeRoot, 'projects/demo');
+  for (const [category, skip] of [
+    ['memory', 'sessions'],
+    ['history', 'memory'],
+  ]) {
+    const visited = [];
+    const ccw = workspace.ccw({
+      ...base,
+      entries: async directory => {
+        visited.push(directory);
+        return base.entries(directory);
+      },
+    });
+    for (const name of ['memory', 'sessions']) await workspace.write(path.join(root, name, 'sample'), 'data');
+    const plan = await ccw.plan({ task: 'clean', selected: [{ id: 'data:' + category }] });
+    assert.equal((await ccw.apply(plan.id)).state, 'done');
+    assert.ok(!visited.includes(path.join(root, skip)));
+    assert.equal(await fs.readFile(path.join(root, skip, 'sample'), 'utf8'), 'data');
+  }
+});
+
+for (const isDelayed of [false, true])
+  test('批次边界发现 Claude 重启后停止清理 · ' + (isDelayed ? '时间' : '数量'), async testContext => {
+    const workspace = await createTestEnvironment(testContext);
+    let nowMs = 0;
+    let removed = 0;
+    testContext.mock.method(performance, 'now', () => nowMs);
+    const base = workspace.machine({
+      processes: async () => (removed ? [{ name: 'claude.exe', command: 'claude' }] : []),
+    });
+    const ccw = workspace.ccw({
+      ...base,
+      removeFile: async (...args) => {
+        await base.removeFile(...args);
+        removed++;
+        if (isDelayed) nowMs += 1_001;
+      },
+    });
+    const root = path.join(workspace.claudeRoot, 'cache');
+    await Promise.all(Array.from({ length: 65 }, (_, i) => workspace.write(path.join(root, String(i)), 'keep')));
+    const plan = await ccw.plan({ task: 'clean', selected: [{ id: 'data:cache' }] });
+    const result = await ccw.apply(plan.id);
+    assert.equal(result.state, 'partial');
+    assert.ok(result.items[0].effects.some(effect => effect.code === 'claude-running'));
+    assert.equal(removed, isDelayed ? 1 : 64);
+    assert.equal((await fs.readdir(root)).length, 65 - removed);
+  });
+
+for (const order of [
+  ['history', 'memory'],
+  ['memory', 'history'],
+])
+  test('合并清理只在最后移除共用项目目录 · ' + order.join('、'), async testContext => {
+    const workspace = await createTestEnvironment(testContext);
+    let checks = 0;
+    const base = workspace.machine({
+      processes: async () => {
+        checks++;
+        return [];
+      },
+    });
+    const removed = [];
+    const ccw = workspace.ccw({
+      ...base,
+      removeEmptyDirectory: async directory => {
+        removed.push(directory);
+        await base.removeEmptyDirectory(directory);
+      },
+    });
+    const root = path.join(workspace.claudeRoot, 'projects');
+    for (const name of ['a/session.jsonl', 'a/memory/notes', 'b/memory/notes', 'c/logs/file', 'root.log'])
+      await workspace.write(path.join(root, name), 'sample');
+    const selected = order.map(name => ({ id: 'data:' + name }));
+    const plan = await ccw.plan({ task: 'clean', selected });
+    assert.equal(checks, 1);
+    const result = await ccw.apply(plan.id);
+    assert.equal(result.state, 'done');
+    assert.equal(new Set(removed).size, removed.length);
+    assert.equal(removed.at(-1), root);
+    assert.equal(await base.treeStamp(root), null);
+  });
+
+test('合并清理仍保留跨类别的共享链接及父目录', async testContext => {
+  const workspace = await createTestEnvironment(testContext);
+  const base = workspace.machine({ processes: async () => [] });
+  const ccw = workspace.ccw(base);
+  const project = path.join(workspace.claudeRoot, 'projects/demo');
+  const shared = path.join(workspace.home, 'shared');
+  await workspace.write(path.join(shared, 'file'), 'keep');
+  await workspace.write(path.join(project, 'history/session'), 'remove');
+  await workspace.write(path.join(project, 'memory/note'), 'remove');
+  await fs.symlink(shared, path.join(project, 'history/link'), process.platform === 'win32' ? 'junction' : 'dir');
+  const plan = await ccw.plan({ task: 'clean', selected: [{ id: 'data:history' }, { id: 'data:memory' }] });
+  assert.equal((await ccw.apply(plan.id)).state, 'done');
+  assert.equal(await fs.readFile(path.join(project, 'history/link/file'), 'utf8'), 'keep');
+  assert.equal(await base.treeStamp(path.join(project, 'memory')), null);
+});
+
+test('清理执行共享查询会话，结束后立即关闭，下一次计划重新查询', async testContext => {
+  const workspace = await createTestEnvironment(testContext);
+  const sessions = [];
+  const ccw = workspace.ccw(
+    workspace.machine({
+      processes: async options => {
+        const session = options?.cleanupSession;
+        if (session) assert.equal(session.aborted, false);
+        sessions.push(session);
+        return [];
+      },
+    }),
+  );
+  for (let i = 0; i < 2; i++) {
+    for (const dir of ['cache', 'jobs']) await workspace.write(path.join(workspace.claudeRoot, dir, 'file'), 'data');
+    const plan = await ccw.plan({ task: 'clean', selected: [{ id: 'data:cache' }, { id: 'data:runtime' }] });
+    assert.equal((await ccw.apply(plan.id)).state, 'done');
+    const [preview, first, second] = sessions.slice(-3);
+    assert.equal(preview, undefined);
+    assert.ok(first);
+    assert.equal(first, second);
+    assert.equal(first.aborted, true);
+  }
+  assert.notEqual(sessions[1], sessions[4]);
+});
+
+for (const phase of ['preview', 'apply'])
+  test('Node 启动参数不可读时停止清理 · ' + phase, async testContext => {
+    const workspace = await createTestEnvironment(testContext);
+    const file = path.join(workspace.claudeRoot, 'cache/a');
+    await workspace.write(file, 'keep');
+    let isPreview = true;
+    const ccw = workspace.ccw(
+      workspace.machine({
+        processes: async () => (isPreview && phase === 'apply' ? [] : [{ name: 'node.exe', command: '' }]),
+      }),
+    );
+    const plan = await ccw.plan({ task: 'clean', selected: [{ id: 'data:cache' }] });
+    isPreview = false;
+    const result = await ccw.apply(plan.id);
+    assert.equal(result.state, 'failed');
+    assert.ok(result.items[0].effects.some(effect => effect.code === 'process-state-unconfirmed'));
+    assert.equal(await fs.readFile(file, 'utf8'), 'keep');
+  });
+
+test('移除空子目录后父目录拒绝写入时报告部分完成', async testContext => {
+  const workspace = await createTestEnvironment(testContext);
+  const root = path.join(workspace.claudeRoot, 'cache');
+  const child = path.join(root, 'empty');
+  await fs.mkdir(child, { recursive: true });
+  const base = workspace.machine({ processes: async () => [] });
+  const ccw = workspace.ccw({
+    ...base,
+    removeEmptyDirectory: async directory => {
+      if (directory === root) throw Object.assign(new Error('fixture'), { code: 'EACCES' });
+      await base.removeEmptyDirectory(directory);
+    },
+  });
+  const plan = await ccw.plan({ task: 'clean', selected: [{ id: 'data:cache' }] });
+  const result = await ccw.apply(plan.id);
+  assert.equal(result.state, 'partial');
+  assert.equal(await base.treeStamp(child), null);
+  assert.deepEqual(result.items[0].effects, [
+    { state: 'done', code: 'data-directory-removed', detail: child },
+    { state: 'failed', code: 'EACCES' },
+  ]);
+});
+
+for (const order of [
+  ['history', 'memory'],
+  ['memory', 'history'],
+])
+  test('保留前项受阻的项目目录并继续清理其他项目 · ' + order.join('、'), async testContext => {
+    const workspace = await createTestEnvironment(testContext);
+    const root = path.join(workspace.claudeRoot, 'projects');
+    const paths = { history: 'session.jsonl', memory: 'memory/notes' };
+    const blocked = path.join(root, 'a', paths[order[0]]);
+    await workspace.write(blocked, 'keep');
+    for (const project of ['a', 'b']) await workspace.write(path.join(root, project, paths[order[1]]), 'remove');
+    const base = workspace.machine({ processes: async () => [] });
+    const ccw = workspace.ccw({
+      ...base,
+      removeFile: async (file, stamp) => {
+        if (file === blocked) throw Object.assign(new Error('fixture'), { code: 'EACCES' });
+        await base.removeFile(file, stamp);
+      },
+    });
+    const plan = await ccw.plan({ task: 'clean', selected: order.map(name => ({ id: 'data:' + name })) });
+    const result = await ccw.apply(plan.id);
+    assert.deepEqual(
+      result.items.map(item => item.state),
+      ['failed', 'done'],
+    );
+    assert.equal(await fs.readFile(blocked, 'utf8'), 'keep');
+    assert.equal(await base.treeStamp(path.join(root, 'b')), null);
+    assert.equal(await base.treeStamp(path.join(root, 'a', paths[order[1]])), null);
+  });

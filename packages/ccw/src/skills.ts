@@ -1,5 +1,6 @@
 import path from 'node:path';
 import {
+  BUNDLED_SKILLS,
   knownTitle,
   CATALOG_SKILL_NAMES,
   SKILL_ENTRY,
@@ -10,39 +11,48 @@ import {
 import { isObject, errorCode } from './machine.js';
 import type { FileEntry } from './machine.js';
 import { kindOf, restOf, normalizePath, isReadStop } from './model.js';
-import type { Context, Domain, Item, Pick, Prepared, SkillOptions } from './model.js';
+import type { Context, Domain, Inspection, Item, Pick, Prepared } from './model.js';
 import { disableSkillEntry, readSkillSources, verifySkillRoots } from './skill-files.js';
 import { disableEntry } from './local-entries.js';
-import { createSkillInstaller, groupedSkillSource } from './skill-install.js';
+import { createSkillInstaller } from './skill-install.js';
 import { confirmation } from './transition.js';
 import { sequence, work } from './work.js';
+
+/** 列出技能安装选项 */
+function listSkillInstallOptions(): Inspection {
+  const items = [
+    ...Object.entries(BUNDLED_SKILLS).map(([name, skill]) => ({ id: 'skill:' + name, title: skill.title })),
+    ...Object.entries(SKILL_SUITES).map(([name, suite]) => ({ id: 'skill-set:' + name, title: suite.title })),
+  ];
+  return { items: items.map(item => ({ ...item, kind: 'skill', facts: [], canInstall: true })), problems: [] };
+}
 
 /** 管理技能检查、安装和移出 */
 export function createSkillsDomain(ctx: Context): Domain {
   const installer = createSkillInstaller(ctx);
   return {
-    inspect: () => inspectSkills(ctx),
-    async prepare({ id, action, skillSelection }) {
+    inspect: async scope => (scope === 'install' ? listSkillInstallOptions() : inspectSkills(ctx)),
+    async prepare({ id, action }) {
       const name = restOf(id);
       if (!name) throw new Error('unknown-selection');
       await verifySkillRoots(ctx);
       if (kindOf(id) === 'skill-set') {
         const suite = skillSuiteFor(id);
         if (!suite) throw new Error('unknown-selection');
-        return action === 'detach' ? detachSkillSuite(ctx, suite.repository) : installer.suite(suite, skillSelection);
+        return action === 'detach' ? detachSkillSuite(ctx, suite.repository) : installer.prepareSuite(suite);
       }
-      return action === 'detach' ? detachSkill(ctx, name) : installer.member(name);
+      return action === 'detach' ? detachSkill(ctx, name) : installer.prepareBundledSkill(name);
     },
   };
 }
 
-/** 合并已选齐的必选成员 */
-export function combineRequiredSkills(selected: readonly Pick[]) {
+/** 合并已选齐的套件成员 */
+export function combineSuiteMembers(selected: readonly Pick[]) {
   let picks = selected;
   for (const [name, suite] of Object.entries(SKILL_SUITES)) {
-    if (!suite.members) continue;
+    if (!suite.knownMembers) continue;
     const id = 'skill-set:' + name;
-    const members = new Set(Object.keys(suite.members).map(member => 'skill:' + member));
+    const members = new Set(suite.knownMembers.map(member => 'skill:' + member));
     const matching = picks.filter(pick => members.has(pick.id));
     const first = matching[0];
     if (!first || matching.length !== members.size || picks.some(pick => pick.id === id)) continue;
@@ -52,30 +62,6 @@ export function combineRequiredSkills(selected: readonly Pick[]) {
     });
   }
   return picks;
-}
-
-/** 读取技能分组和预选状态 */
-export async function readSkillOptions(ctx: Context, id: string): Promise<SkillOptions> {
-  const suite = skillSuiteFor(id);
-  if (!suite) throw new Error('unknown-selection');
-  const { revision, main, other } = await groupedSkillSource(ctx, suite);
-  const records = await readSkillSources(ctx);
-  const root = path.join(ctx.claudeRoot, 'skills');
-  return {
-    revision,
-    main,
-    other: await Promise.all(
-      other.map(async name => {
-        const record = records[path.join(root, name)];
-        const isInstalled =
-          isObject(record) &&
-          record.repository === suite.repository &&
-          skillSourceFor(name, record.repository)?.repository === suite.repository &&
-          (await isSkillUsable(ctx, name));
-        return { name, installed: isInstalled };
-      }),
-    ),
-  };
 }
 
 /** 检查允许路径内的技能入口 */

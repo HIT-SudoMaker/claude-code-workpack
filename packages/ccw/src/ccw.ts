@@ -13,9 +13,7 @@ import type {
   Progress,
   Request,
   RunResult,
-  SkillOptions,
 } from './model.js';
-import { readSkillOptions } from './skills.js';
 import { createReadMachine } from './read-machine.js';
 import type { ReadScope } from './read-machine.js';
 import { createEffectMachine, createEffectScope } from './effect-machine.js';
@@ -25,7 +23,9 @@ import { inspectClaudeData } from './cleanup.js';
 import { CONTENT_DOMAINS, createPlanner } from './planning.js';
 import type { ApprovedPlan } from './planning.js';
 
-export type { Action, Inspection, Item, Pick, Plan, Request, SkillOptions, SkillSelection } from './model.js';
+export type { Action, Inspection, Item, Pick, Plan, Request } from './model.js';
+
+type InspectionScope = 'contents' | 'install' | 'data';
 
 const INSPECTION_TIMEOUT_MS = 5_000;
 const VERIFICATION_TIMEOUT_MS = 30_000;
@@ -42,9 +42,7 @@ type RunItem = ApprovedPlan['items'][number] & {
 /** 管理工具配置 */
 export interface Ccw {
   /** 检查工具状态 */
-  inspect(signal?: AbortSignal, scope?: 'contents' | 'data'): Promise<Inspection>;
-  /** 读取套件分组 */
-  skillOptions(id: string, signal?: AbortSignal): Promise<SkillOptions>;
+  inspect(signal?: AbortSignal, scope?: InspectionScope): Promise<Inspection>;
   /** 生成变更预览 */
   plan(
     request: Request,
@@ -60,16 +58,19 @@ export function createCcw({ machine, ...options }: CcwOptions): Ccw {
   const base = context(options);
   let planState: PlanState = { phase: 'idle' };
   const readScope = new AsyncLocalStorage<ReadScope>();
+  let cleanupSession: AbortController | undefined;
   const effectScope = createEffectScope(machine, () => readScope.getStore()?.denyWrites === true);
   const preparationContext: Context = {
     ...base,
     effects: effectScope.machine,
-    machine: createReadMachine(machine, () => readScope.getStore()),
+    machine: createReadMachine(machine, () => readScope.getStore(), {
+      getCleanupSession: () => cleanupSession?.signal,
+    }),
   };
   const plan = createPlanner(preparationContext, (scope, prepare) => readScope.run(scope, prepare));
 
   /** 收集各工具的检查结果 */
-  async function inspect(signal?: AbortSignal, scope: 'contents' | 'data' = 'contents'): Promise<Inspection> {
+  async function inspect(signal?: AbortSignal, scope: InspectionScope = 'contents'): Promise<Inspection> {
     cancelled(signal);
     const deadlineMs = performance.now() + INSPECTION_TIMEOUT_MS;
     const reading: Context = {
@@ -82,7 +83,7 @@ export function createCcw({ machine, ...options }: CcwOptions): Ccw {
     // 记录单项检查错误
     const guard = async (name: string, domain: Domain): Promise<Inspection> => {
       try {
-        return await domain.inspect();
+        return await domain.inspect(scope === 'install' ? 'install' : 'contents');
       } catch (error) {
         return { items: [], problems: [{ code: errorCode(error), detail: name }] };
       }
@@ -105,6 +106,7 @@ export function createCcw({ machine, ...options }: CcwOptions): Ccw {
     if (planState.phase !== 'prepared' || planState.plan.id !== planId) return failedRun('plan-unavailable');
     const current = planState.plan;
     planState = { phase: 'busy' };
+    if (current.items.some(item => item.preview.action === 'clean')) cleanupSession = new AbortController();
     const notify = progressGuard(progress);
     const items = current.items.map<RunItem>(item => ({ ...item, execution: { state: 'pending' } }));
     let wasCancelled = false;
@@ -179,16 +181,14 @@ export function createCcw({ machine, ...options }: CcwOptions): Ccw {
     } catch (error) {
       return failedRun(errorCode(error));
     } finally {
+      cleanupSession?.abort();
+      cleanupSession = undefined;
       planState = { phase: 'idle' };
     }
   }
 
   return {
     inspect,
-    skillOptions: (id, signal) =>
-      readScope.run({ ...(signal ? { signal } : {}), denyWrites: true }, () =>
-        readSkillOptions(preparationContext, id),
-      ),
     async plan(input, signal, progress) {
       if (planState.phase === 'busy') throw new Error('operation-in-progress');
       planState = { phase: 'busy' };

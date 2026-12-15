@@ -133,6 +133,7 @@ export function step(
       const reported = effects;
       accept(after, settled);
       if (after.state === 'ready') problem = outcome.receipt.failure ?? 'operation-unconfirmed';
+      if (effects === reported) return;
       for (const effect of effects)
         if (
           !reported.some(

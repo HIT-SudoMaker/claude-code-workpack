@@ -245,3 +245,40 @@ test('取消文件读取：以 cancelled 拒绝，不泄漏中止信号的内部
   ])
     await assert.rejects(reading(), { name: 'Error', message: 'cancelled' });
 });
+
+test(
+  'Windows 清理复用查询进程，下一次读取能识别新启动的 Claude',
+  { skip: process.platform !== 'win32', timeout: 20000 },
+  async testContext => {
+    const machine = createMachine();
+    const session = new AbortController();
+    testContext.after(() => session.abort());
+    const query = () => machine.processes({ cleanupSession: session.signal });
+    const before = await query();
+    assert.ok(before);
+    const marker = 'ccw-' + process.pid + '-process-check';
+    const child = spawn(
+      process.execPath,
+      ['-e', "process.stdout.write('ok');setInterval(()=>{},1000)", marker + '/@anthropic-ai/claude-code/cli.js'],
+      { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+    testContext.after(() => {
+      if (child.exitCode === null) child.kill();
+    });
+    await once(child.stdout, 'data');
+    const after = await query();
+    assert.ok(after);
+    const filtered = after.filter(entry => entry.command.includes(marker));
+    assert.ok(!before.some(entry => entry.command.includes(marker)));
+    assert.equal(await claudeRunning({ processes: async () => filtered }), true);
+    const stillActive = await query();
+    assert.ok(stillActive.some(entry => entry.command.includes(marker)));
+    const exited = once(child, 'exit');
+    child.kill();
+    await exited;
+    const stopped = await query();
+    assert.ok(!stopped.some(entry => entry.command.includes(marker)));
+    session.abort();
+    assert.equal(await query(), null);
+  },
+);

@@ -21,15 +21,14 @@ async function createStagedSkillsScenario(testContext) {
   const state = { generation: 1, writes: [] };
   const base = workspace.machine({
     execute: async () => ok(revision),
-    skillSource: async ({ address, revision: requestedRevision, selected }) => {
+    skillSource: async ({ address, revision: requestedRevision }) => {
       assert.match(address, /ssre2-skills/);
       assert.equal(requestedRevision, revision);
       const members = names.map(name => ({ name, path: 'nested/' + name, hasDuplicates: false }));
-      if (!selected) return { members, payloads: new Map() };
       await state.beforeStage?.();
       return {
         members,
-        payloads: new Map(selected.map(name => [name, payload(name, state.generation)])),
+        payloads: new Map(names.map(name => [name, payload(name, state.generation)])),
       };
     },
   });
@@ -68,7 +67,7 @@ test('候选获取失败时未改动旧技能或登记', async testContext => {
     throw new Error('skill-source-unavailable');
   };
   const plan = await scenario.plan();
-  assert.match(describePlan(plan), /替换失败时的保留位置/);
+  assert.match(describePlan(plan), /无法读取技能来源/);
   assert.equal((await scenario.ccw.apply(plan.id)).state, 'failed');
   assert.deepEqual(scenario.state.writes, []);
   assert.deepEqual(await scenario.read(scenario.records), before);

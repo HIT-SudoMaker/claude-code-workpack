@@ -323,7 +323,7 @@ function Menu({
     else if (page && input.toLowerCase() === 'p') done({ kind: 'confirm', index: rows.length });
     else if (page && input.toLowerCase() === 'a') toggle({ kind: 'all' });
     else if (row && (input === ' ' || key.return)) {
-      if (row.openOnToggle || (key.return && row.editable)) done({ kind: 'edit', index });
+      if (key.return && row.editable) done({ kind: 'edit', index });
       else toggle({ kind: 'toggle', index });
     } else if (key.return) done({ kind: page && index === count - 1 ? 'cancel' : 'confirm', index });
   });
@@ -364,7 +364,7 @@ function Menu({
       {page && (
         <Box flexDirection="column" marginTop={gap}>
           <MenuLine row={{ label: page.submitLabel }} isActive={active === rows.length} />
-          <MenuLine row={{ label: page.backLabel ?? BACK_TO_HOME }} isActive={active === rows.length + 1} />
+          <MenuLine row={{ label: BACK_TO_HOME }} isActive={active === rows.length + 1} />
         </Box>
       )}
     </Frame>
@@ -385,7 +385,7 @@ function MenuLine({
   isHome?: boolean;
   labelWidth?: number;
 }>) {
-  const marker = !choice ? '' : choice.openOnToggle ? ' ↳  ' : choice.checked ? '[x] ' : '[ ] ';
+  const marker = !choice ? '' : choice.checked ? '[x] ' : '[ ] ';
   const label = safeText(row.label).replaceAll('\n', ' ');
   const detail = labelWidth > 0 && stringWidth(label) <= labelWidth ? row.detail : undefined;
   const emphasis = isActive ? { color: ACCENT, bold: true } : {};
@@ -437,21 +437,15 @@ function formatMenuHints(
     return fitHint(width, '↑↓ 移动  ' + keys, '↑↓  ' + keys, keys);
   }
   const row = page.rows[active];
-  const submit = page.backLabel === undefined ? '预览' : '确认';
-  const back = page.backLabel === undefined ? '返回' : '放弃';
   if (!row) {
-    const keys = isLastChoice ? `P ${submit}  Enter / Esc ${back}` : `Enter / P ${submit}  Esc ${back}`;
-    return fitHint(width, '↑↓ 移动  ' + keys, keys, `P ${submit}  Esc ${back}`);
+    const keys = isLastChoice ? 'P 预览  Enter / Esc 返回' : 'Enter / P 预览  Esc 返回';
+    return fitHint(width, '↑↓ 移动  ' + keys, keys, 'P 预览  Esc 返回');
   }
   const toggle = row.checked ? '取消勾选' : '勾选';
-  const action = row.openOnToggle
-    ? '空格/Enter 展开'
-    : row.editable
-      ? `空格 ${toggle}  Enter 编辑`
-      : '空格/Enter ' + toggle;
-  const all = page.rows.every(row => row.checked || row.openOnToggle) ? 'A 取消全选' : 'A 全选';
-  const keys = `P ${submit}  Esc ${back}`;
-  const compact = row.editable && !row.openOnToggle ? '空格切换 Enter 编辑' : action;
+  const action = row.editable ? '空格 ' + toggle + '  Enter 编辑' : '空格/Enter ' + toggle;
+  const all = page.rows.every(row => row.checked) ? 'A 取消全选' : 'A 全选';
+  const keys = 'P 预览  Esc 返回';
+  const compact = row.editable ? '空格切换 Enter 编辑' : action;
   return fitHint(width, `↑↓ 移动  ${action}  ${all}  ${keys}`, `${action}  ${keys}`, `${compact}  ${keys}`, keys);
 }
 

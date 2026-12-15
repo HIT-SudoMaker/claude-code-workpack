@@ -4,9 +4,9 @@ import { fileURLToPath } from 'node:url';
 import { SKILL_ENTRY, skillSourceFor } from './management-catalog.js';
 import type { SkillSuite } from './management-catalog.js';
 import { isObject, isGitRevision, errorCode } from './machine.js';
-import type { FileEntry, SkillSourceRequest, SkillSourceSnapshot, TreeFile } from './machine.js';
+import type { FileEntry, SkillSourceSnapshot, TreeFile } from './machine.js';
 import { json, object, success, normalizePath, unchanged, cancelled, isReadStop } from './model.js';
-import type { Change, Context, Prepared, Effect, SkillSelection } from './model.js';
+import type { Change, Context, Prepared, Effect } from './model.js';
 import {
   readSkillSources,
   ownsSkill,
@@ -22,116 +22,38 @@ import { jsonFingerprint } from './frozen-json.js';
 const ASSET_ROOT = fileURLToPath(new URL('../assets/', import.meta.url));
 const MAX_SKILL_DIRECTORY_LENGTH = 255;
 
-interface SkillSource {
+type SkillSource = {
   readonly repository: string;
   readonly revision: string;
   readonly address: string;
-  readonly folder?: string;
-  readonly stamp?: string | null;
-}
-
-type SkillMember = ReturnType<typeof normalizeMembers>[number];
-type RefreshSelection = { readonly member: string } | { readonly suite: SkillSuite; readonly choice?: SkillSelection };
-
-/** 划分主组与其他可选成员 */
-function groupMembers(available: readonly SkillMember[], group: string) {
-  const mainGroup = normalizeGroup(group);
-  const main = available.filter(member => normalizeGroup(member.group) === mainGroup);
-  if (!main.length) throw new Error('skill-group-missing');
-  const other = available.filter(member => !member.group || normalizeGroup(member.group) === 'general');
-  return { main, other };
-}
-
-/** 校验并筛选安装成员 */
-function selectMembers(available: readonly SkillMember[], selection: RefreshSelection): readonly SkillMember[] {
-  if ('member' in selection) return available.filter(member => member.directory === selection.member);
-  const { suite, choice } = selection;
-  if (suite.group !== undefined) {
-    const { main, other } = groupMembers(available, suite.group);
-    if (!choice) return main;
-    const requested = new Set(choice.other);
-    const extra = other.filter(member => requested.has(member.directory));
-    if (requested.size !== choice.other.length || extra.length !== requested.size)
-      throw new Error('skill-selection-invalid');
-    return [...(choice.main ? main : []), ...extra];
-  }
-  return Object.keys(suite.members).map(name => {
-    const match = available.find(member => member.directory === name && member.name === name);
-    if (!match) throw new SkillProblem('skill-required-missing', name);
-    return match;
-  });
-}
-
-/** 读取指定提交的技能分组 */
-export async function groupedSkillSource(ctx: Context, suite: SkillSuite) {
-  if (!suite.group) throw new Error('unknown-selection');
-  const source = await remoteSource(ctx, suite.repository, suite.folder);
-  const { available } = await discoverSkills(ctx, source);
-  const { main, other } = groupMembers(available, suite.group);
-  return {
-    revision: source.revision,
-    main: main.map(item => item.directory),
-    other: other.map(item => item.directory),
-  };
-}
-
-/** 发现技能并固定暂存来源 */
-async function discoverSkills(ctx: Context, source: SkillSource) {
-  const readSource = ctx.machine.skillSource;
-  if (!readSource) throw new Error('skill-source-unavailable');
-  const request: SkillSourceRequest = {
-    address: source.address,
-    ...(source.stamp === undefined ? { revision: source.revision, folder: source.folder ?? '' } : {}),
-  };
-  const available = normalizeMembers(await readSource(request));
-  const snapshot = (members: readonly SkillMember[]) => new Map(members.map(member => [member.directory, member]));
-  return {
-    available,
-    load: async (selected: readonly string[], signal?: AbortSignal) => {
-      const candidate = await readSource({ ...request, selected }, signal ? { signal } : undefined);
-      unchanged(snapshot(normalizeMembers(candidate)), snapshot(available));
-      return candidate.payloads;
-    },
-  };
-}
+} & (
+  | { readonly kind: 'bundled'; readonly name: string; readonly stamp: string | null }
+  | { readonly kind: 'remote'; readonly folder: string }
+);
 
 /** 创建技能安装器 */
 export function createSkillInstaller(ctx: Context) {
   return {
     /** 准备安装单个技能 */
-    async member(name: string) {
+    async prepareBundledSkill(name: string) {
       validateSkillName(name);
       const records = await readSkillSources(ctx);
       const record = records[path.join(ctx.claudeRoot, 'skills', name)];
       const origin = skillSourceFor(name, isObject(record) ? record.repository : undefined);
       if (!origin) throw new Error('not-in-update-catalog');
-      if (origin.kind === 'bundled') {
-        const address = path.dirname(path.join(ASSET_ROOT, origin.asset));
-        return prepareSkillRefresh(ctx, { ...origin, address, stamp: await ctx.machine.treeStamp(address) }, records, {
-          member: name,
-        });
-      }
-      if (!origin.canInstallSeparately) throw new Error('skill-suite-required');
-      return prepareSkillRefresh(ctx, await remoteSource(ctx, origin.repository, origin.folder), records, {
-        member: name,
-      });
+      if (origin.kind !== 'bundled') throw new Error('skill-suite-required');
+      const address = path.dirname(path.join(ASSET_ROOT, origin.asset));
+      return prepareSkillRefresh(
+        ctx,
+        { ...origin, name, address, stamp: await ctx.machine.treeStamp(address) },
+        records,
+      );
     },
-    /** 准备安装套件或选定分组 */
-    async suite(suite: SkillSuite, choice?: SkillSelection) {
-      if (
-        choice !== undefined &&
-        (!suite.group ||
-          !choice ||
-          typeof choice.main !== 'boolean' ||
-          !Array.isArray(choice.other) ||
-          typeof choice.revision !== 'string' ||
-          !isGitRevision(choice.revision))
-      )
-        throw new Error('skill-selection-invalid');
+    /** 准备安装完整套件 */
+    async prepareSuite(suite: SkillSuite) {
       const records = await readSkillSources(ctx);
-      const source = await remoteSource(ctx, suite.repository, suite.folder);
-      if (choice && choice.revision !== source.revision) throw new Error('skill-list-changed');
-      return prepareSkillRefresh(ctx, source, records, { suite, ...(choice ? { choice } : {}) });
+      const source = await resolveRemoteSource(ctx, suite.repository, suite.folder);
+      return prepareSkillRefresh(ctx, source, records);
     },
   };
 }
@@ -141,57 +63,42 @@ async function prepareSkillRefresh(
   ctx: Context,
   source: SkillSource,
   records: Readonly<Record<string, unknown>>,
-  selection: RefreshSelection,
 ): Promise<Prepared> {
-  const { available, load } = await discoverSkills(ctx, source);
-  const members = selectMembers(available, selection);
-  if (!members.length) throw new Error('skill-selection-invalid');
-  if (members.some(member => member.hasDuplicates)) throw new Error('skill-name-conflict');
-  if (members.some(skill => skill.name.startsWith('-') || skill.name === '*'))
-    throw new Error('skill-cli-output-invalid');
-  const installNames = new Map(members.map(skill => [skill.directory, skill.name]));
-  let staged: ReturnType<typeof load> | undefined;
-  const stage = (signal?: AbortSignal) => (staged ??= load([...installNames.values()], signal));
-
-  const { planned, verifyBefore, verifyRoot } = await freezeTargets(ctx, source, records, installNames);
-  // 判断预览是否需要候选文件
-  const needsCandidate = (target: RefreshTarget) =>
-    target.canOnlyConfirm ||
-    (target.link?.stamp !== undefined &&
-      target.record !== undefined &&
-      !ownsSkill(target.record, source.repository, target.link.stamp));
-  const stageCandidates = async (signal?: AbortSignal) => {
-    const payloads = await stage(signal);
-    const selected = planned.map(target => {
-      try {
-        const files = payloads.get(target.name);
-        if (!files) throw new Error('skill-payload-missing');
-        const stamp = skillFilesStamp(files);
-        return { target, files, record: { repository: source.repository, revision: source.revision, stamp } };
-      } catch (error) {
-        throw new SkillProblem(errorCode(error), target.name);
-      }
-    });
-    if (payloads.size !== selected.length) throw new Error('skill-payload-missing');
-    return selected;
-  };
-  const frozen = planned.some(needsCandidate) ? await stageCandidates() : undefined;
-  for (const { target, record } of frozen ?? [])
-    if (needsCandidate(target) && record.stamp !== (target.link?.stamp ?? target.before))
-      throw new SkillProblem('local-edits-preserved', target.name);
+  const readSource = ctx.machine.skillSource;
+  if (!readSource) throw new Error('skill-source-unavailable');
+  const snapshot = await readSource({
+    address: source.address,
+    ...(source.kind === 'remote' ? { revision: source.revision, folder: source.folder } : {}),
+  });
+  const directories = collectSkillDirectories(snapshot);
+  if (source.kind === 'bundled' && (directories.size !== 1 || !directories.has(source.name)))
+    throw new Error('skill-selection-invalid');
+  const { planned, verifyBefore, verifyRoot } = await freezeTargets(ctx, source, records, directories);
+  const candidates = planned.map(target => {
+    try {
+      const files = snapshot.payloads.get(target.name);
+      if (!files) throw new Error('skill-payload-missing');
+      const stamp = skillFilesStamp(files);
+      const needsMatch =
+        target.canOnlyConfirm ||
+        (target.link?.stamp !== undefined &&
+          target.record !== undefined &&
+          !ownsSkill(target.record, source.repository, target.link.stamp));
+      if (needsMatch && stamp !== (target.link?.stamp ?? target.before)) throw new Error('local-edits-preserved');
+      return { target, files, record: { repository: source.repository, revision: source.revision, stamp } };
+    } catch (error) {
+      throw new SkillProblem(errorCode(error), target.name);
+    }
+  });
+  if (snapshot.payloads.size !== candidates.length) throw new Error('skill-payload-missing');
   const operation = prepareStagedRefresh(ctx, {
-    changes: previewRefresh(source.repository, selection, planned),
+    changes: [
+      { code: source.kind === 'bundled' ? 'skill-source' : 'skills-refresh', detail: source.repository },
+      ...planned.flatMap(previewTarget),
+    ],
     verifyRoot,
     verifyBefore,
-    async stage(signal) {
-      const selected = await stageCandidates(signal);
-      if (frozen)
-        unchanged(
-          selected.map(item => item.record),
-          frozen.map(item => item.record),
-        );
-      return selected;
-    },
+    candidates,
   });
   return {
     ...operation,
@@ -205,10 +112,9 @@ async function freezeTargets(
   ctx: Context,
   source: SkillSource,
   records: Readonly<Record<string, unknown>>,
-  installNames: ReadonlyMap<string, string>,
+  installNames: ReadonlySet<string>,
 ) {
   const root = path.join(ctx.claudeRoot, 'skills');
-  const readEntryKinds = async () => new Map((await ctx.machine.entries(root)).map(entry => [entry.name, entry.kind]));
   const sharedLockFile = path.join(ctx.home, '.agents/.skill-lock.json');
   const ccwLockFile = path.join(ctx.storage, 'skills/.skill-lock.json');
   // 仅记录选中成员的锁信息
@@ -220,19 +126,17 @@ async function freezeTargets(
     return Promise.all([selectedLock(sharedLockFile), selectedLock(ccwLockFile)]);
   };
   const locks = await readLocks();
-  const entries = await readEntryKinds();
   const backupRoot = await skillBackupRoot(ctx, root);
   const planned: RefreshTarget[] = [];
-  for (const name of installNames.keys()) {
+  for (const name of installNames) {
     try {
-      validateSkillName(name);
       const directory = path.join(root, name);
       const record = records[directory];
       const origin = skillSourceFor(name, source.repository);
       if (origin && origin.repository !== source.repository) throw new Error('integration-source-conflict');
       checkSkillSource(record, source.repository);
       const before = await ctx.machine.treeStamp(directory);
-      const kind = entries.get(name);
+      const kind = await ctx.machine.readEntryKind(directory);
       const target = { name, directory, record, before, kind };
       if (before === null && kind === undefined) {
         planned.push(target);
@@ -261,12 +165,11 @@ async function freezeTargets(
     await verifyRoot();
     if (targets.some(target => target.backup))
       unchanged(await ctx.machine.volumeId(backupRoot), await ctx.machine.volumeId(root));
-    if (source.stamp !== undefined) unchanged(await ctx.machine.treeStamp(source.address), source.stamp);
+    if (source.kind === 'bundled') unchanged(await ctx.machine.treeStamp(source.address), source.stamp);
     unchanged(await readLocks(), locks);
     const current = await readSkillSources(ctx);
-    const currentEntries = await readEntryKinds();
     for (const target of targets) {
-      unchanged(currentEntries.get(target.name), target.kind);
+      unchanged(await ctx.machine.readEntryKind(target.directory), target.kind);
       unchanged(jsonFingerprint(current[target.directory]), jsonFingerprint(target.record));
       if (target.backup) unchanged(await ctx.machine.treeStamp(target.backup), null);
       if (target.link) {
@@ -278,22 +181,6 @@ async function freezeTargets(
     }
   };
   return { planned, verifyRoot, verifyBefore };
-}
-
-/** 生成技能更新预览 */
-function previewRefresh(repository: string, selection: RefreshSelection, planned: readonly RefreshTarget[]) {
-  const changes: Change[] = [];
-  const isGrouped = 'suite' in selection && Boolean(selection.suite.group);
-  if (isGrouped) {
-    const other = selection.choice?.other.length ?? 0;
-    const main = planned.length - other;
-    const counts = [main ? '主组 ' + main + ' 个' : '', other ? '其他 ' + other + ' 个' : ''];
-    changes.push({ code: 'skills-group-refresh', detail: counts.filter(Boolean).join(' · ') });
-  }
-  const code = 'suite' in selection && !isGrouped ? 'skills-refresh' : 'skill-source';
-  changes.push({ code, detail: repository });
-  changes.push(...planned.flatMap(previewTarget));
-  return changes;
 }
 
 /** 技能错误码与成员目录名 */
@@ -394,20 +281,17 @@ interface StagedRefresh {
   readonly changes: readonly Change[];
   readonly verifyBefore: (targets?: readonly RefreshTarget[]) => Promise<void>;
   readonly verifyRoot: () => Promise<void>;
-  readonly stage: (signal?: AbortSignal) => Promise<readonly Candidate[]>;
+  readonly candidates: readonly Candidate[];
 }
 
 /** 核验整套文件和登记后清理备份 */
 function prepareStagedRefresh(ctx: Context, refresh: StagedRefresh): Work {
-  const { changes, verifyBefore, verifyRoot, stage } = refresh;
+  const { changes, verifyBefore, verifyRoot, candidates } = refresh;
   const published: Candidate[] = [];
   let isRegistered = false;
   const matchesEntry = async (location: string, stamp: string, kind: FileEntry['kind'] | undefined) => {
     if ((await ctx.machine.treeStamp(location)) !== stamp) return false;
-    const entry = (await ctx.machine.entries(path.dirname(location))).find(
-      entry => entry.name === path.basename(location),
-    );
-    return entry?.kind === kind;
+    return (await ctx.machine.readEntryKind(location)) === kind;
   };
   const hasBackup = async ({ backup, before, kind }: RefreshTarget) =>
     backup !== undefined && before !== null && matchesEntry(backup, before, kind);
@@ -542,14 +426,13 @@ function prepareStagedRefresh(ctx: Context, refresh: StagedRefresh): Work {
 
       let failure: string | null = null;
       try {
-        const candidates = await stage(signal);
-        await verifyBefore();
+        for (const { files, record } of candidates) unchanged(skillFilesStamp(files), record.stamp);
         for (const candidate of candidates) await publish(candidate);
         cancelled(signal);
         await verify(verifyInstalled);
         await registerPublished();
         cancelled(signal);
-        if (isRegistered) await removeBackups();
+        if (isRegistered && recovery.size) await removeBackups();
       } catch (error) {
         failure = signal?.aborted ? 'cancelled' : errorCode(error);
         if (published.length && !isRegistered && !effects.some(effect => effect.code === 'source-metadata-unavailable'))
@@ -561,27 +444,18 @@ function prepareStagedRefresh(ctx: Context, refresh: StagedRefresh): Work {
   );
 }
 
-/** 规范化来源成员 */
-function normalizeMembers(snapshot: SkillSourceSnapshot) {
+/** 规范化目录并拒绝同名写入 */
+function collectSkillDirectories(snapshot: SkillSourceSnapshot) {
   const directories = new Set<string>();
-  return snapshot.members.map(member => {
+  for (const member of snapshot.members) {
+    if (member.name.startsWith('-') || member.name === '*') throw new Error('skill-cli-output-invalid');
     const directory = installedName(member.name);
     validateSkillName(directory);
-    if (directories.has(directory)) throw new Error('skill-name-conflict');
+    if (member.hasDuplicates || directories.has(directory)) throw new Error('skill-name-conflict');
     directories.add(directory);
-    return {
-      name: member.name,
-      directory,
-      group: member.group,
-      sourcePath: member.path,
-      hasDuplicates: member.hasDuplicates,
-    };
-  });
-}
-
-/** 规范化分组名称 */
-function normalizeGroup(group: string | undefined) {
-  return group?.toLowerCase().replace(/\s+/g, '-');
+  }
+  if (!directories.size) throw new Error('skill-selection-invalid');
+  return directories;
 }
 
 /** 按上游规则生成技能目录名 */
@@ -596,11 +470,11 @@ function installedName(name: string) {
 }
 
 /** 固定远程 HEAD 对应的提交 */
-async function remoteSource(ctx: Context, repository: string, folder: string): Promise<SkillSource> {
+async function resolveRemoteSource(ctx: Context, repository: string, folder: string): Promise<SkillSource> {
   const revision = success(await ctx.machine.execute('git', ['ls-remote', repository, 'HEAD'])).split(/\s+/)[0];
   if (!revision || !isGitRevision(revision)) throw new Error('source-unavailable');
   const root = `${repository}/tree/${revision}`;
-  return { repository, revision, address: folder ? root + '/' + folder : root, folder };
+  return { kind: 'remote', repository, revision, address: folder ? root + '/' + folder : root, folder };
 }
 
 /** 校验技能目录名 */

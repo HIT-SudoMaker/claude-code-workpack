@@ -1,10 +1,9 @@
 import { installSkills, resolveSource } from 'skills';
 
-// 在独立目录查询和暂存技能
-const [operation, address, revision, folder, ...selected] = process.argv.slice(2);
+// 在独立目录暂存全部技能
+const [address, revision, folder] = process.argv.slice(2);
 try {
-  if (!address || (operation !== 'inspect' && operation !== 'stage') || (operation === 'stage' && !selected.length))
-    throw new Error('invalid-source');
+  if (!address) throw new Error('invalid-source');
   const cwd = process.cwd();
   const source = await resolveSource(address, { cwd, ...(revision ? { ref: revision } : {}) });
   try {
@@ -13,10 +12,9 @@ try {
     const members = source.skills.map(skill => ({
       name: skill.name,
       path: skill.path,
-      group: skill.pluginName,
       hasDuplicates: Boolean(skill.duplicates?.length),
     }));
-    if (operation === 'stage') {
+    if (members.length) {
       const result = await installSkills(source, {
         cwd,
         scope: 'project',
@@ -26,9 +24,9 @@ try {
         telemetry: false,
         duplicates: 'error',
         symlinks: 'reject',
-        skills: selected,
+        skills: members.map(member => member.name),
       });
-      if (result.failed.length || result.skipped.length || result.installed.length !== selected.length)
+      if (result.failed.length || result.skipped.length || result.installed.length !== members.length)
         throw new Error('skill-command-failed');
     }
     await source.dispose();

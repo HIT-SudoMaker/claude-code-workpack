@@ -196,14 +196,18 @@ export async function claudeRunning(
 ): Promise<boolean | null> {
   const found = await machine.processes(signal ? { signal } : undefined);
   if (found === null) return null;
-  return found.some(entry => claudeProcessActive(entry.name, entry.command));
+  let hasUnknownCommand = false;
+  for (const { name, command } of found) {
+    if (/(?:^|[\\/])(?:claude|Claude Code)(?:\.exe)?$/i.test(name)) return true;
+    if (!/(?:^|[\\/])node(?:js)?(?:\.exe)?$/i.test(name)) continue;
+    if (!command.trim()) hasUnknownCommand = true;
+    if (/(?:^|[\\/\s"'])@anthropic-ai[\\/]claude-code(?:[\\/]|$)/i.test(command)) return true;
+  }
+  return hasUnknownCommand ? null : false;
 }
 
-/** 按进程名或命令行识别 Claude */
-function claudeProcessActive(name: string, command: string): boolean {
-  return (
-    /(?:^|[\\/])(?:claude|Claude Code)(?:\.exe)?$/i.test(name) ||
-    (/(?:^|[\\/])node(?:js)?(?:\.exe)?$/i.test(name) &&
-      /(?:^|[\\/\s"'])@anthropic-ai[\\/]claude-code(?:[\\/]|$)/i.test(command))
-  );
+/** 确认 Claude 已停止 */
+export async function requireClaudeStopped(ctx: Context, signal?: AbortSignal) {
+  const isRunning = await claudeRunning(ctx.machine, signal);
+  if (isRunning !== false) throw new Error(isRunning ? 'claude-running' : 'process-state-unconfirmed');
 }

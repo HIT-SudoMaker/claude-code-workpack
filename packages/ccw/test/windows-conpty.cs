@@ -93,7 +93,6 @@ internal static class ConPtyTest
             case "tiny": return new Coord { X = 13, Y = 10 };
             case "compact": return new Coord { X = 26, Y = 12 };
             case "narrow":
-            case "groups":
             case "notes":
             case "progress": return new Coord { X = 40, Y = 16 };
             default: return new Coord { X = 120, Y = 30 };
@@ -172,23 +171,11 @@ internal static class ConPtyTest
                 Send(input, "\x1b", "退出程序");
                 Send(input, "\x1b");
                 break;
-            case "groups":
+            case "suites":
                 WaitFor("安装配置");
-                Send(input, "\r", "Enter 编辑");
-                Send(input, "\r", "技能分组");
-                Send(input, "\x1b[B", "Enter 展开");
-                Send(input, " ", "extra-1", "PgUp/PgDn", "确认其他技能 · 1 项", "放弃修改，返回分组", "P 确认", "Esc 放弃");
-                AssertAbsent("extra-36");
-                Send(input, "\x1b[6~", "› [ ] extra-");
-                Send(input, "\x1b[5~", "extra-1 ");
-                Send(input, "\x1b[F", "–36/36");
-                Send(input, "\x1b[H", "extra-1 ");
-                Send(input, "\r", "0 项");
-                Send(input, "\x1b", "技能分组");
-                Send(input, "\r", "确认其他技能 · 1 项");
-                Send(input, " ", "0 项");
-                Send(input, "P", "确认选择 · 1 个技能");
-                Send(input, "p", "查看变更 · 1 项");
+                Send(input, "\r", "[x] Matt Pocock", "Software Engineering", "[x] SSRE2", "Design & Review", "P 预览");
+                Send(input, "\r", " ] Matt Pocock", "1 项 · 含 1 套技能");
+                AssertAbsent("选分组", "技能分组", "Enter 编辑", "整套");
                 Send(input, "P", "确认应用");
                 Send(input, "p\x1b", "查看变更");
                 Send(input, "\x1b", "退出程序");

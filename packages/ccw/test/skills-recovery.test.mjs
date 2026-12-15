@@ -26,11 +26,9 @@ async function scenario(testContext, { sharedRoot = false } = {}) {
   const hooks = {};
   const base = workspace.machine({
     execute: async () => ok(revision),
-    skillSource: async ({ selected }) => {
+    skillSource: async () => {
       const members = names.map(name => ({ name, path: name, hasDuplicates: false }));
-      if (!selected) return { members, payloads: new Map() };
       events.push('stage');
-      assert.deepEqual(selected, names);
       return { members, payloads: inputs };
     },
   });
@@ -123,10 +121,10 @@ for (const [label, task, id] of [
     assert.deepEqual(await run.read(run.records), before);
   });
 
-for (const [label, proof, content, staged] of [
-  ['共享树匹配旧登记', 'tree', 'old', false],
-  ['共享树仅匹配候选', 'old', names[0], true],
-  ['无登记但锁与共享路径一致', 'none', 'shared', false],
+for (const [label, proof, content] of [
+  ['共享树匹配旧登记', 'tree', 'old'],
+  ['共享树仅匹配候选', 'old', names[0]],
+  ['无登记但锁与共享路径一致', 'none', 'shared'],
 ])
   test(`${label}时预览链接转副本，执行保留共享目录和锁`, async testContext => {
     const run = await scenario(testContext);
@@ -135,7 +133,7 @@ for (const [label, proof, content, staged] of [
     const plan = await run.plan();
     assert.equal(plan.items[0].problem, null);
     assert.deepEqual(paths(plan.items[0].changes, 'skill-preview-copy'), [names[0]]);
-    assert.deepEqual(run.events, staged ? ['stage'] : []);
+    assert.deepEqual(run.events, ['stage']);
     assert.equal((await fs.lstat(run.entry)).isSymbolicLink(), true);
     assert.equal((await run.ccw.apply(plan.id)).state, 'done');
     assert.deepEqual(run.events, ['stage', ...names, 'record', 'cleanup']);
@@ -213,7 +211,9 @@ test('最后一个候选缺失时首个旧入口与登记均未移动', async te
   const run = await scenario(testContext);
   const before = await run.seedDirectories();
   run.inputs.delete(names[1]);
-  const result = await run.install();
+  const plan = await run.plan();
+  assert.equal(plan.items[0].problem, 'skill-payload-missing');
+  const result = await run.ccw.apply(plan.id);
   assert.equal(result.state, 'failed');
   assert.deepEqual(result.items[0].effects, [{ state: 'failed', code: 'skill-payload-missing' }]);
   assert.deepEqual(run.events, ['stage']);

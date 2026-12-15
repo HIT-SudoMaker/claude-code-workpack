@@ -3,7 +3,7 @@ import { knownTitle } from './management-catalog.js';
 import type { Context, Domain, Inspection, Prepared, Selection } from './model.js';
 import path from 'node:path';
 import { READ_COMMAND_TIMEOUT_MS, errorCode, isObject } from './machine.js';
-import { claudeRunning } from './claude-program.js';
+import { requireClaudeStopped } from './claude-program.js';
 import { isExactVersion, NPM_OFFICIAL, resolveNpmView } from './npm-registry.js';
 import type { NpmResolution } from './npm-registry.js';
 import {
@@ -88,7 +88,7 @@ async function prepareClaudeInstallation(
   const beforeStamp = await ctx.machine.fingerprint(binary);
   if (action === 'uninstall' && !program) throw new Error('program-not-installed');
   const release = action === 'uninstall' ? null : await stableClaudeVersion(ctx);
-  if (action === 'uninstall') await assertClaudeStopped(ctx);
+  if (action === 'uninstall') await requireClaudeStopped(ctx);
   const changeCode =
     action === 'uninstall' ? 'program-uninstall' : beforeVersion ? 'program-update' : 'program-install';
   const job = npmProgram(
@@ -103,7 +103,7 @@ async function prepareClaudeInstallation(
       registry: release?.registry ?? null,
       scope,
       args: CLAUDE_NPM_ARGS,
-      ...(action === 'uninstall' ? { assertReady: () => assertClaudeStopped(ctx) } : {}),
+      ...(action === 'uninstall' ? { assertReady: () => requireClaudeStopped(ctx) } : {}),
     },
     [{ code: changeCode, detail: release?.value ?? binary }, { code: 'keep-user-data' }],
   );
@@ -167,10 +167,4 @@ async function stableClaudeVersion(ctx: Context): Promise<NpmResolution<string>>
 /** 解析有效的 npm 版本号 */
 function exactVersion(value: unknown) {
   return isExactVersion(value) ? value : null;
-}
-
-/** 确认 Claude 已停止 */
-async function assertClaudeStopped(ctx: Context) {
-  const isRunning = await claudeRunning(ctx.machine);
-  if (isRunning !== false) throw new Error(isRunning ? 'claude-running' : 'process-state-unconfirmed');
 }

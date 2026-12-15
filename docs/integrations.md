@@ -58,21 +58,16 @@ Context7 自带[远程 MCP](https://github.com/anthropics/claude-plugins-officia
 
 每个仓库在 [`SKILL_SUITES`](../packages/ccw/src/management-catalog.ts) 登记一次。`folder` 留空表示仓库根。规范化后的目录名须唯一。
 
-用 `label` 设置菜单名称。分组套件填 `group`，整套安装填 `members` 和 `contents`。菜单和[安装请求](specs/operation-state-machine.md#技能套件)共用这份声明。
+用 `label` 和 `description` 设置菜单名称和用途。安装页直接显示目录，不扫描已安装技能。检查状态和移除程序时再读取本地入口。`knownMembers` 用于识别来源归属和兼容旧请求。
 
-| 套件 | 读取范围 | 停止条件 |
-| --- | --- | --- |
-| Matt Pocock | `group` 指定 `Mattpocock Skills` 主组。无分组或 `General` 成员归入“其他技能”，忽略未知组 | 缺少主组 |
-| SSRE2 | 从 `.agents/skills` 读取 `members` 中的 `ssre2-design` 和 `ssre2-review`，忽略新增成员 | 同一提交中必选成员缺失或重名 |
-
-Matt 仅[预选](../packages/ccw/src/skills.ts)同源登记且在用的成员。真实路径须为 Claude 技能目录或 `~/.agents/skills/` 下的同名入口，根部 `SKILL.md` 须为可读、非空的普通文件。
+Matt Pocock 安装来源仓库内发现的全部技能，SSRE2 安装 `.agents/skills` 下的全部技能。两套都跟随上游，无固定成员要求。来源为空、成员重名或目录冲突时停止该套安装。
 
 ### 安装路径与隔离
 
 各平台共用[随包的 `skills@1.9.0`](../packages/ccw/package.json)。见[原生验证范围](development.md#测试边界)。
 
 1. 用 `git ls-remote` 固定远程提交。随包技能读取本地资源。
-2. [来源进程](../packages/ccw/src/skill-source-worker.ts)在[独立临时目录](../packages/ccw/src/machine.ts)按名单复制文件，禁写锁文件，拒绝树内链接。
+2. [来源进程](../packages/ccw/src/skill-source-worker.ts)在[独立临时目录](../packages/ccw/src/machine.ts)一次暂存全部技能，禁写锁文件，拒绝树内链接。确认执行时复用预览文件。
 3. [安装模块](../packages/ccw/src/skill-install.ts)按入口路径核对仓库、版本和摘要。目录取文件树摘要，链接取指向文本摘要。仓库冲突时停止。
 
 | 入口 | 处理方式 |
@@ -89,7 +84,7 @@ Matt 仅[预选](../packages/ccw/src/skills.ts)同源登记且在用的成员。
 
 ### 套件选择与失败恢复
 
-只处理[本次选择](../README.md#选择技能)，保留未选和已退出分组的入口。普通预览合并同类操作和恢复目录，`--details` 展开逐项路径。
+只处理[本次选择](../README.md#选择技能)，保留未选套件和上游已移除的本地入口。普通预览合并同类操作和恢复目录，`--details` 展开逐项路径。
 
 | 遇到的情况 | 下一步 |
 | --- | --- |

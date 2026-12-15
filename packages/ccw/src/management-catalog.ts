@@ -33,16 +33,15 @@ export const PLUGIN_SPECS = {
 /** 技能入口文件名 */
 export const SKILL_ENTRY = 'SKILL.md';
 
-/** 套件来源与成员选择规则 */
-export type SkillSuite = {
+/** 套件来源与已知成员归属 */
+export interface SkillSuite {
   readonly title: string;
   readonly label: string;
+  readonly description: string;
   readonly repository: string;
   readonly folder: string;
-} & (
-  | { readonly group: string; readonly members?: never }
-  | { readonly group?: never; readonly members: Readonly<Record<string, string>>; readonly contents: string }
-);
+  readonly knownMembers?: readonly string[];
+}
 
 /** 远程技能套件目录 */
 export const SKILL_SUITES: Readonly<Record<string, SkillSuite>> = {
@@ -51,18 +50,15 @@ export const SKILL_SUITES: Readonly<Record<string, SkillSuite>> = {
     label: 'Matt Pocock',
     repository: 'https://github.com/mattpocock/skills',
     folder: '',
-    group: 'Mattpocock Skills',
+    description: 'Software Engineering',
   },
   ssre2: {
     title: 'HIT-SudoMaker/SSRE2',
     label: 'SSRE2',
-    contents: 'Design + Review',
+    description: 'Design & Review',
     repository: 'https://github.com/HIT-SudoMaker/ssre2-skills',
     folder: '.agents/skills',
-    members: {
-      'ssre2-design': 'ssre2-design',
-      'ssre2-review': 'ssre2-review',
-    },
+    knownMembers: ['ssre2-design', 'ssre2-review'],
   },
 };
 
@@ -79,9 +75,7 @@ export const BUNDLED_SKILLS = {
 const suites = Object.entries(SKILL_SUITES).map(([id, suite]) => ({ ...suite, id }));
 
 const suiteMembers = Object.fromEntries(
-  suites.flatMap(suite =>
-    Object.entries(suite.members ?? {}).map(([name, title]) => [name, { title, suite }] as const),
-  ),
+  suites.flatMap(suite => (suite.knownMembers ?? []).map(name => [name, { title: name, suite }] as const)),
 );
 
 /** 预定义技能目录名 */
@@ -91,6 +85,12 @@ export const CATALOG_SKILL_NAMES = [...Object.keys(suiteMembers), ...Object.keys
 export function skillSuiteFor(id: string) {
   const prefix = 'skill-set:';
   return id.startsWith(prefix) ? catalogEntry(SKILL_SUITES, id.slice(prefix.length)) : undefined;
+}
+
+/** 识别随包技能 */
+export function isBundledSkill(id: string) {
+  const prefix = 'skill:';
+  return id.startsWith(prefix) && Object.hasOwn(BUNDLED_SKILLS, id.slice(prefix.length));
 }
 
 /** 解析技能来源 */
@@ -110,8 +110,6 @@ export function skillSourceFor(name: string, recordedRepository: unknown) {
     kind: 'suite',
     id: suite.id,
     repository: suite.repository,
-    folder: suite.folder,
-    canInstallSeparately: suite.members === undefined,
   } as const;
 }
 

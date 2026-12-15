@@ -93,22 +93,25 @@ if (['home', 'narrow', 'compact', 'tiny'].includes(scenario)) {
     terminal,
   );
   assert.equal(planned, true);
-} else if (scenario === 'groups') {
-  const id = 'skill-set:mattpocock';
-  const item = { id, title: 'Matt Pocock', kind: 'skill', canInstall: true, facts: [] };
-  const other = Array.from({ length: 36 }, (_, i) => ({ name: 'extra-' + (i + 1), installed: i === 0 }));
+} else if (scenario === 'suites') {
+  const items = ['mattpocock', 'ssre2'].map(name => ({
+    id: 'skill-set:' + name,
+    title: name,
+    kind: 'skill',
+    canInstall: true,
+    facts: [],
+  }));
   let planned = false;
   await runTerminal(
     {
-      inspect: async () => ({ items: [item], problems: [] }),
-      skillOptions: async () => ({ revision: 'fixed', main: ['main'], other }),
+      inspect: async () => ({ items, problems: [] }),
       plan: async request => {
-        assert.deepEqual(request.selected, [{ id, skillSelection: { revision: 'fixed', main: true, other: [] } }]);
+        assert.deepEqual(request.selected, [{ id: 'skill-set:ssre2' }]);
         planned = true;
         return {
-          id: 'group-plan',
+          id: 'suite-plan',
           problem: null,
-          items: [{ id, title: item.title, action: 'install', changes: [], problem: null }],
+          items: [{ id: items[1].id, title: 'SSRE2', action: 'install', changes: [], problem: null }],
         };
       },
       apply: async () => {

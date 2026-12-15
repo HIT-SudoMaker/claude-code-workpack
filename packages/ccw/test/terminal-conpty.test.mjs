@@ -16,7 +16,7 @@ test('验证 Windows 终端交互', { skip: process.platform !== 'win32' }, asyn
     'inspection',
     'selection',
     'settings',
-    'groups',
+    'suites',
     'notes',
     'progress',
     'form',

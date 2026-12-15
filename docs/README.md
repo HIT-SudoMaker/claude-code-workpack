@@ -17,7 +17,7 @@
 | --- | --- |
 | 修改配置 | [配置路径](integrations.md#配置路径) · [权限与默认值](integrations.md#设置与默认值) |
 | 更新插件 | [安装命令](integrations.md#plugins) · [状态变化](specs/operation-state-machine.md#插件安装与更新) |
-| 安装技能 | [选择分组](../README.md#选择技能) · [排查目录冲突](specs/operation-state-machine.md#技能目录冲突) · [恢复旧版](integrations.md#套件选择与失败恢复) |
+| 安装技能 | [选择套件](../README.md#选择技能) · [排查目录冲突](specs/operation-state-machine.md#技能目录冲突) · [恢复旧版](integrations.md#套件选择与失败恢复) |
 | 移除接入 | [核对移除范围](../README.md#移除与数据清理) · [找回文件](integrations.md#本地接入) |
 | 新增工具或扩展 | [选择接入方式](integrations.md#选择接入方式) · [回归测试](development.md#按改动选择测试) |
 | 修改执行流程 | [计划](specs/operation-state-machine.md#检查和准备计划) · [取消与超时](specs/operation-state-machine.md#取消与超时) · [结果判定](specs/operation-state-machine.md#结果与进度) |

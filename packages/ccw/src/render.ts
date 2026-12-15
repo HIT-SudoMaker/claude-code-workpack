@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import stringWidth from 'string-width';
 import { MESSAGES } from './messages.js';
-import { skillSuiteFor } from './management-catalog.js';
+import { isBundledSkill, skillSuiteFor } from './management-catalog.js';
 import { errorCode, isObject } from './machine.js';
 import { MODEL_FIELDS } from './settings.js';
 import type {
@@ -149,11 +149,9 @@ const GROUPS: Readonly<Record<Kind, string>> = {
 /** 生成内容菜单行 */
 export function contentRow(item: Item, task: Request['task'] = 'install'): MenuRow {
   if (task === 'install' && !item.problem) {
+    if (isBundledSkill(item.id)) return { label: contentName(item), detail: '随包提供', group: GROUPS.skill };
     const suite = skillSuiteFor(item.id);
-    if (suite) {
-      const detail = suite.members ? suite.contents + ' · 整套' : '主组 · Enter 选分组';
-      return { label: suite.label, detail, group: GROUPS.skill };
-    }
+    if (suite) return { label: suite.label, detail: suite.description, group: GROUPS.skill };
   }
   return { label: contentName(item), detail: shortStatus(item), group: GROUPS[item.kind] };
 }
@@ -267,7 +265,7 @@ function summarizeChange(change: Change, action: Action) {
   if (
     code.startsWith('settings-field-') ||
     code.startsWith('plugin-preserve-') ||
-    ['settings-current', 'skills-group-refresh', 'data-delete', 'data-links-kept'].includes(code) ||
+    ['settings-current', 'data-delete', 'data-links-kept'].includes(code) ||
     (action === 'detach' && ['preserved-at', 'mcp-remove-registration', 'keep-plugin-files'].includes(code))
   )
     return describeChange(change);

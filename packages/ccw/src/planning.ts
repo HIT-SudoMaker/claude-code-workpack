@@ -3,12 +3,12 @@ import { freezeClaudeCommand } from './claude-program.js';
 import { knownTitle } from './management-catalog.js';
 import { createCcline } from './ccline.js';
 import { createClaudeDomain } from './claude.js';
-import { prepareDataCleanup } from './cleanup.js';
+import { createCleanupPlanner } from './cleanup.js';
 import { createPluginsDomain } from './plugins.js';
 import { createCommandsDomain } from './local-entries.js';
 import { createMcpDomain } from './mcp.js';
 import { createSettingsDomain } from './settings.js';
-import { combineRequiredSkills, createSkillsDomain } from './skills.js';
+import { combineSuiteMembers, createSkillsDomain } from './skills.js';
 import { SkillProblem } from './skill-install.js';
 import { createOfficecli } from './officecli.js';
 import { errorCode } from './machine.js';
@@ -88,12 +88,7 @@ export function createPlanner(ctx: Context, prepareInScope: PrepareInScope) {
       throw new Error('action-unavailable');
     if ('removeData' in snapshot || snapshot.selected.some(pick => 'action' in pick))
       throw new Error('action-unavailable');
-    if (
-      snapshot.selected.some(
-        pick => pick.skillSelection !== undefined && (snapshot.task !== 'install' || kindOf(pick.id) !== 'skill-set'),
-      )
-    )
-      throw new Error('skill-selection-invalid');
+    if (snapshot.selected.some(pick => 'skillSelection' in pick)) throw new Error('skill-selection-invalid');
     // 在当前计划内复用工具域
     const prepareDomains = new Map(
       CONTENT_DOMAINS.flatMap(([keys, , factory, actions]) => {
@@ -101,14 +96,13 @@ export function createPlanner(ctx: Context, prepareInScope: PrepareInScope) {
         return keys.map(key => [key, entry] as const);
       }),
     );
-    const selected = snapshot.task === 'install' ? combineRequiredSkills(snapshot.selected) : snapshot.selected;
+    const selected = snapshot.task === 'install' ? combineSuiteMembers(snapshot.selected) : snapshot.selected;
     const request: Selection[] = selected.map(pick => {
       const key = kindOf(pick.id);
       return {
         id: pick.id,
         action: selectionAction(snapshot.task, pick.id === key, prepareDomains.get(key)?.actions),
         ...(pick.fields ? { fields: pick.fields } : {}),
-        ...(pick.skillSelection !== undefined ? { skillSelection: pick.skillSelection } : {}),
       };
     });
     const claudeSelections = request.filter(selection => kindOf(selection.id) === 'claude');
@@ -122,6 +116,7 @@ export function createPlanner(ctx: Context, prepareInScope: PrepareInScope) {
       }
       return (existingCommand ??= freezeClaudeCommand(ctx));
     };
+    const prepareDataCleanup = createCleanupPlanner(ctx, request);
     const prepareItem = async (selection: Selection): Promise<PlanEntry<Prepared>> => {
       cancelled(signal);
       const title = planDisplayTitle(selection.id);
@@ -133,7 +128,7 @@ export function createPlanner(ctx: Context, prepareInScope: PrepareInScope) {
         scope.report('inspect');
         try {
           let work: Prepared;
-          if (snapshot.task === 'clean') work = await prepareDataCleanup(ctx, selection);
+          if (snapshot.task === 'clean') work = await prepareDataCleanup(selection);
           else {
             const entry = prepareDomains.get(kindOf(selection.id));
             if (!entry) throw new Error('unknown-selection');

@@ -45,7 +45,7 @@ node --test --test-timeout=120000 packages/ccw/test/plugin-stages.test.mjs packa
 | 单实例与启动提示 | [进程互斥和崩溃恢复](../packages/ccw/test/startup-instance.test.mjs) · [参数和诊断](../packages/ccw/test/startup-details.test.mjs) |
 | 设置 | [字段写入](../packages/ccw/test/settings-order.test.mjs) · [确认与取消](../packages/ccw/test/terminal-flow.test.mjs) · [预览脱敏](../packages/ccw/test/feedback.test.mjs) |
 | 插件与接入 | [启用状态](../packages/ccw/test/plugin-stages.test.mjs) · [文件保留](../packages/ccw/test/local-detach.test.mjs) |
-| 技能与 OfficeCLI | [分组预选](../packages/ccw/test/suite-menu.test.mjs) · [来源与目录冲突](../packages/ccw/test/skills.test.mjs) |
+| 技能与 OfficeCLI | [套件预选](../packages/ccw/test/suite-menu.test.mjs) · [来源与目录冲突](../packages/ccw/test/skills.test.mjs) |
 | 技能重装 | [暂存与取消](../packages/ccw/test/skills-staging.test.mjs) · [链接、登记与恢复](../packages/ccw/test/skills-recovery.test.mjs) |
 | [执行流程](specs/operation-state-machine.md#执行架构) | [准备](../packages/ccw/test/preparation.test.mjs) · [计划失效](../packages/ccw/test/state-lifecycle.test.mjs) · [回执丢失](../packages/ccw/test/transition.test.mjs) · [结果判定](../packages/ccw/test/settle.test.mjs) |
 | 数据清理 | [删除范围与链接保护](../packages/ccw/test/cleanup.test.mjs) |

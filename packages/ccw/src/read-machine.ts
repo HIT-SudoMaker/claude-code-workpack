@@ -28,7 +28,7 @@ export interface ReadScope {
 export function createReadMachine(
   machine: ReadMachine,
   current: () => ReadScope | undefined,
-  options: { readonly shouldShareReads?: boolean } = {},
+  options: { readonly shouldShareReads?: boolean; readonly getCleanupSession?: () => AbortSignal | undefined } = {},
 ): ScopedReadMachine {
   const nested = new AsyncLocalStorage<ReadScope>();
   const active = () => nested.getStore() ?? current();
@@ -113,12 +113,17 @@ export function createReadMachine(
       command('inspect', READ_COMMAND_TIMEOUT_MS, options, bounded => machine.userPathContains(directory, bounded)),
     read: shared(file => machine.read(file)),
     entries: shared(directory => machine.entries(directory)),
+    readEntryKind: file => read(() => machine.readEntryKind(file)),
     volumeId: directory => read(() => machine.volumeId(directory)),
     realpath: shared(file => machine.realpath(file)),
     locate: shared(name => machine.locate(name)),
     fingerprint: (file, signal) => read(active => machine.fingerprint(file, active), signal),
     treeStamp: (file, signal) => read(active => machine.treeStamp(file, active), signal),
-    processes: options => command('inspect', READ_COMMAND_TIMEOUT_MS, options, bounded => machine.processes(bounded)),
+    processes: input =>
+      command('inspect', READ_COMMAND_TIMEOUT_MS, input, bounded => {
+        const session = options.getCleanupSession?.();
+        return machine.processes(session ? { ...bounded, cleanupSession: session } : bounded);
+      }),
     npm: async (args, options) => {
       if (!isNpmObservation(args)) throw new Error('read-command-not-allowed');
       return command(args[0] === 'view' ? 'metadata' : 'inspect', READ_COMMAND_TIMEOUT_MS, options, bounded =>
