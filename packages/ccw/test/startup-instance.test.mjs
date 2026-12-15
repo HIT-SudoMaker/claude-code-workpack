@@ -2,21 +2,14 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { createServer } from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { createTemporaryDirectory } from './test-environment.mjs';
 
 const main = fileURLToPath(new URL('../dist/main.js', import.meta.url));
 const STARTUP_TIMEOUT_MS = 5_000;
 const SCENARIO_TIMEOUT_MS = 15_000;
-
-/** 创建并回收启动测试目录 */
-function temporaryRoot(testContext) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ccw-startup-'));
-  testContext.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  return root;
-}
 
 /** 以隔离用户和管道输入启动 CLI */
 function startCli(testContext, home, args = [], options = {}) {
@@ -120,7 +113,7 @@ function startCli(testContext, home, args = [], options = {}) {
 
 // 验证只读入口和锁释放
 test('已有实例运行时帮助和版本仍不接触用户环境', { timeout: SCENARIO_TIMEOUT_MS }, async testContext => {
-  const root = temporaryRoot(testContext);
+  const root = await createTemporaryDirectory(testContext);
   const first = startCli(testContext, root);
   await first.ready();
   for (const mode of ['--help', '--version']) {
@@ -133,7 +126,7 @@ test('已有实例运行时帮助和版本仍不接触用户环境', { timeout: 
 });
 
 test('正常关闭 CLI 后当前用户可以重新启动', { timeout: SCENARIO_TIMEOUT_MS }, async testContext => {
-  const root = temporaryRoot(testContext);
+  const root = await createTemporaryDirectory(testContext);
   const first = startCli(testContext, root);
   await first.ready();
   first.child.stdin.write('\u001b');
@@ -144,7 +137,7 @@ test('正常关闭 CLI 后当前用户可以重新启动', { timeout: SCENARIO_T
 });
 
 test('强制终止 CLI 后当前用户可以接管启动', { timeout: SCENARIO_TIMEOUT_MS }, async testContext => {
-  const root = temporaryRoot(testContext);
+  const root = await createTemporaryDirectory(testContext);
   const first = startCli(testContext, root);
   await first.ready();
   first.child.kill('SIGKILL');
@@ -154,7 +147,7 @@ test('强制终止 CLI 后当前用户可以接管启动', { timeout: SCENARIO_T
 
 // 验证并发实例和端口冲突
 test('崩溃后多个进程同时接管时仅一个进入菜单', { timeout: SCENARIO_TIMEOUT_MS }, async testContext => {
-  const root = temporaryRoot(testContext);
+  const root = await createTemporaryDirectory(testContext);
   const first = startCli(testContext, root);
   await first.ready();
   first.child.kill('SIGKILL');
@@ -181,13 +174,13 @@ test('崩溃后多个进程同时接管时仅一个进入菜单', { timeout: SCE
 });
 
 test('不同系统用户可同时打开菜单', { timeout: SCENARIO_TIMEOUT_MS }, async testContext => {
-  const root = temporaryRoot(testContext);
+  const root = await createTemporaryDirectory(testContext);
   await startCli(testContext, root).ready();
   await startCli(testContext, root, [], { account: 'other' }).ready();
 });
 
 test('同一用户的第二个 CLI 在初始化终端或配置前拒绝启动', { timeout: SCENARIO_TIMEOUT_MS }, async testContext => {
-  const root = temporaryRoot(testContext);
+  const root = await createTemporaryDirectory(testContext);
   const first = startCli(testContext, root);
   await first.ready();
   const second = startCli(testContext, root);
@@ -202,7 +195,7 @@ test('同一用户的第二个 CLI 在初始化终端或配置前拒绝启动', 
 });
 
 test('更换用户目录与 Claude 配置根不能绕过实例限制', { timeout: SCENARIO_TIMEOUT_MS }, async testContext => {
-  const root = temporaryRoot(testContext);
+  const root = await createTemporaryDirectory(testContext);
   const first = startCli(testContext, root);
   await first.ready();
   const otherHome = path.join(root, 'other');
@@ -227,21 +220,21 @@ async function startUnrelatedService(testContext) {
 }
 
 test('原 TCP 端口被其他程序占用时仍能打开菜单', { timeout: SCENARIO_TIMEOUT_MS }, async testContext => {
-  const root = temporaryRoot(testContext);
+  const root = await createTemporaryDirectory(testContext);
   const tcpPort = await startUnrelatedService(testContext);
   await startCli(testContext, root, ['--details'], { tcpPort }).ready();
   assert.deepEqual(fs.readdirSync(root), []);
 });
 
 test('系统拒绝 TCP 监听时仍能启动并互斥', { timeout: SCENARIO_TIMEOUT_MS }, async testContext => {
-  const root = temporaryRoot(testContext);
+  const root = await createTemporaryDirectory(testContext);
   await startCli(testContext, root, [], { shouldDenyTcp: true }).ready();
   const result = await startCli(testContext, root, ['--inspect', '--details'], { shouldDenyTcp: true }).closed;
   assert.match(result.stderr, /代码：instance-already-running/);
 });
 
 test('端点响应无法识别时保留现有锁且不误报已有实例', { timeout: SCENARIO_TIMEOUT_MS }, async testContext => {
-  const root = temporaryRoot(testContext);
+  const root = await createTemporaryDirectory(testContext);
   await startCli(testContext, root).ready();
   const probePort = await startUnrelatedService(testContext);
   const result = await startCli(testContext, root, ['--details'], { probePort }).closed;
@@ -253,7 +246,7 @@ test('端点响应无法识别时保留现有锁且不误报已有实例', { tim
 });
 
 test('创建单实例锁失败时按需显示脱敏的系统错误', { timeout: SCENARIO_TIMEOUT_MS }, async testContext => {
-  const root = temporaryRoot(testContext);
+  const root = await createTemporaryDirectory(testContext);
   const run = (listenError, args) => startCli(testContext, root, args, { listenError }).closed;
   const ordinary = await run('EACCES', []);
   assert.equal(ordinary.code, 1);

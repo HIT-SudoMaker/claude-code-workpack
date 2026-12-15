@@ -5,14 +5,15 @@ import { createMachine } from '../dist/machine.js';
 import { runTerminal } from '../dist/terminal.js';
 import { createTerminal } from '../dist/terminal-view.js';
 import { contentRow, describeRun } from '../dist/render.js';
+
 const interrupted = Promise.withResolvers();
-let cancelled = false;
+let wasCancelled = false;
 const terminal = createTerminal(() => {
-  cancelled = true;
+  wasCancelled = true;
   interrupted.resolve();
 });
 const scenario = process.argv[2];
-if (scenario === 'home' || scenario === 'narrow') {
+if (['home', 'narrow', 'compact', 'tiny'].includes(scenario)) {
   await runTerminal(
     {
       inspect: async () => ({ items: [], problems: [] }),
@@ -22,9 +23,6 @@ if (scenario === 'home' || scenario === 'narrow') {
     },
     terminal,
   );
-  await terminal.close();
-  assert.equal(process.stdin.isRaw, false);
-  console.log(scenario === 'home' ? 'HOME_DONE' : 'NARROW_DONE');
 } else if (scenario === 'inspection') {
   const lines = [
     'FIRST_ENTRY',
@@ -32,8 +30,6 @@ if (scenario === 'home' || scenario === 'narrow') {
     'LAST_ENTRY',
   ];
   await terminal.choose('检查状态\n' + lines.join('\n'), ['返回主菜单']);
-  await terminal.close();
-  console.log('INSPECTION_DONE');
 } else if (scenario === 'selection') {
   const checked = new Set();
   const items = [
@@ -64,9 +60,6 @@ if (scenario === 'home' || scenario === 'narrow') {
   });
   assert.equal(result, 'submit');
   assert.deepEqual([...checked], [0, 1, 2, 3, 4, 5, 6]);
-  await terminal.close();
-  assert.equal(process.stdin.isRaw, false);
-  console.log('SELECTION_DONE');
 } else if (scenario === 'settings') {
   let planned = false;
   await runTerminal(
@@ -100,8 +93,6 @@ if (scenario === 'home' || scenario === 'narrow') {
     terminal,
   );
   assert.equal(planned, true);
-  await terminal.close();
-  console.log('SETTINGS_DONE');
 } else if (scenario === 'groups') {
   const id = 'skill-set:mattpocock';
   const item = { id, title: 'Matt Pocock', kind: 'skill', canInstall: true, facts: [] };
@@ -127,8 +118,6 @@ if (scenario === 'home' || scenario === 'narrow') {
     terminal,
   );
   assert.equal(planned, true);
-  await terminal.close();
-  console.log('GROUPS_DONE');
 } else if (scenario === 'notes') {
   const page = {
     title: '清理数据\nFIRST_NOTE\nSECOND_NOTE\nLAST_NOTE',
@@ -144,8 +133,6 @@ if (scenario === 'home' || scenario === 'narrow') {
   });
   assert.equal(moved, true);
   assert.equal(response, 'cancel');
-  await terminal.close();
-  console.log('NOTES_DONE');
 } else if (scenario === 'progress') {
   const view = {
     title: '执行进度',
@@ -160,9 +147,6 @@ if (scenario === 'home' || scenario === 'narrow') {
   await interrupted.promise;
   const report = describeRun({ ...view, title: '运行结果 · 部分完成' });
   assert.equal(await terminal.choose(report, ['返回主菜单']), 0);
-  await terminal.close();
-  assert.equal(process.stdin.isRaw, false);
-  console.log('PROGRESS_DONE');
 } else if (scenario === 'form') {
   const values = await terminal.form(
     'FORM_INPUT',
@@ -173,9 +157,6 @@ if (scenario === 'home' || scenario === 'narrow') {
     values => (values.name ? null : { message: 'NAME_REQUIRED', field: 'name' }),
   );
   assert.deepEqual(values, { name: '中文 name', secret: 'private-token' });
-  await terminal.close();
-  assert.equal(process.stdin.isRaw, false);
-  console.log('FORM_DONE');
 } else if (scenario === 'handoff') {
   assert.equal(await terminal.choose('HANDOFF_START', ['Start', 'Back']), 0);
   const machine = createMachine(process.env, process.cwd(), terminal.handoff);
@@ -186,9 +167,6 @@ if (scenario === 'home' || scenario === 'narrow') {
   });
   assert.equal(result.code, 0);
   assert.equal(await terminal.choose('AFTER_CHILD', ['A', 'B']), 1);
-  await terminal.close();
-  assert.equal(process.stdin.isRaw, false);
-  console.log('HANDOFF_DONE');
 } else if (scenario === 'child') {
   const input = createInterface({ input: process.stdin });
   console.log('CHILD_READY');
@@ -199,20 +177,17 @@ if (scenario === 'home' || scenario === 'narrow') {
   console.log('CHILD_OK');
 } else if (scenario === 'cancel') {
   assert.equal(await terminal.form('CANCEL_READY', [{ key: 'value', label: '文本', value: '' }], () => null), null);
-  await terminal.close();
-  assert.equal(cancelled, true);
-  assert.equal(process.stdin.isRaw, false);
-  console.log('RAW_RESTORED');
+  assert.equal(wasCancelled, true);
   process.exitCode = 130;
 } else if (scenario === 'waiting') {
   const late = Promise.withResolvers();
-  let aborted = false;
+  let wasAborted = false;
   assert.equal(
     await terminal.wait('WAIT_READY', signal => {
       signal.addEventListener(
         'abort',
         () => {
-          aborted = true;
+          wasAborted = true;
         },
         { once: true },
       );
@@ -220,10 +195,13 @@ if (scenario === 'home' || scenario === 'narrow') {
     }),
     null,
   );
-  assert.equal(aborted, true);
+  assert.equal(wasAborted, true);
   late.reject(new Error('late inspection failure'));
   assert.equal(await terminal.choose('AFTER_WAIT', ['A', 'B']), 1);
+} else throw new Error('Unknown scenario');
+
+if (scenario !== 'child') {
   await terminal.close();
   assert.equal(process.stdin.isRaw, false);
-  console.log('WAIT_DONE');
-} else throw new Error('Unknown scenario');
+  console.log(scenario.toUpperCase() + '_DONE');
+}

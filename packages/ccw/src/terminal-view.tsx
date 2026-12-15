@@ -1,6 +1,6 @@
 import { Box, Text, render, useInput, usePaste, useWindowSize, useApp } from 'ink';
 import type { Instance, SuspendTerminal } from 'ink';
-import { useState, useRef, useLayoutEffect } from 'react';
+import { useState, useRef, useLayoutEffect, useMemo } from 'react';
 import type { ReactNode } from 'react';
 import wrapAnsi from 'wrap-ansi';
 import stringWidth from 'string-width';
@@ -16,7 +16,14 @@ const ACCENT = '#D97757';
 const MAX_RENDER_FPS = 30;
 const MINIMUM_DETAIL_COLUMNS = 8;
 const MINIMUM_LIST_ROWS = 8;
+const MENU_CURSOR_COLUMNS = 2;
+const MENU_MARKER_COLUMNS = 4;
+const MENU_COLUMN_GAP = 2;
 const TITLE_PREFIX = 'CCW  ';
+const HOME_VERSION = `v${BRAND.versionNumber}`;
+const HOME_CAPTION = `${BRAND.title}  ${HOME_VERSION}`;
+const minimumLogoColumns = Math.max(stringWidth(HOME_CAPTION), ...BRAND.logo.map(line => stringWidth(line)));
+const compactTitleColumns = stringWidth(TITLE_PREFIX + HOME_CAPTION);
 const FORM_DECORATION_COLUMNS = 5;
 
 /** 创建 Ink 终端接口 */
@@ -86,9 +93,9 @@ export function createTerminal(interrupt: () => void = () => {}): Terminal & { c
         <Menu
           key={++sequence}
           title={title}
-          choices={choices}
+          choices={choices.map(row => (typeof row === 'string' ? { label: row } : row))}
           focus={focus}
-          home={options?.home ?? false}
+          isHome={options?.home ?? false}
           interrupt={interrupt}
           done={result => done(result.kind === 'cancel' ? choices.length - 1 : result.index)}
         />
@@ -212,6 +219,32 @@ function Host({
   return children;
 }
 
+/** 折行菜单标题与正文 */
+function wrapMenuTitle(title: string, width: number) {
+  if (!title) return { name: '', details: [] };
+  const [heading = '', ...body] = safeText(title).split('\n');
+  const [name = '', ...continuation] = wrapAnsi(heading, Math.max(1, width - TITLE_PREFIX.length), {
+    hard: true,
+  }).split('\n');
+  return { name, details: [...continuation, ...body].flatMap(line => wrapLine(line, width)) };
+}
+
+/** 插入分组标题并计算菜单列宽 */
+function layoutMenuRows(rows: readonly MenuRow[], columns: number, isHome: boolean) {
+  const entries: { row: MenuRow; index: number | null }[] = [];
+  let labelColumns = MINIMUM_DETAIL_COLUMNS;
+  let detailColumns = MINIMUM_DETAIL_COLUMNS;
+  for (const [index, row] of rows.entries()) {
+    if (row.group && row.group !== rows[index - 1]?.group) entries.push({ row: { label: row.group }, index: null });
+    entries.push({ row, index });
+    labelColumns = Math.max(labelColumns, stringWidth(row.label));
+    if (isHome) detailColumns = Math.max(detailColumns, stringWidth(row.detail ?? ''));
+  }
+  const available = columns - detailColumns - MENU_COLUMN_GAP;
+  const canShowDetails = available >= (isHome ? labelColumns : MINIMUM_DETAIL_COLUMNS);
+  return { entries, labelWidth: canShowDetails ? Math.min(labelColumns, available) : 0 };
+}
+
 /** 处理菜单输入和分页 */
 function Menu({
   title,
@@ -219,21 +252,21 @@ function Menu({
   selection,
   change,
   focus,
-  home = false,
+  isHome = false,
   interrupt,
   done,
 }: Readonly<{
   title: string;
-  choices: readonly (string | MenuRow)[];
+  choices: readonly MenuRow[];
   selection?: SelectionPage;
   change?: (event: SelectionChange) => SelectionPage;
   focus: number;
-  home?: boolean;
+  isHome?: boolean;
   interrupt: () => void;
   done: (result: MenuResult) => void;
 }>) {
   const [page, setPage] = useState(selection);
-  const rows: readonly MenuRow[] = page?.rows ?? choices.map(row => (typeof row === 'string' ? { label: row } : row));
+  const rows = page?.rows ?? choices;
   const count = rows.length + (page ? 2 : 0);
   const [active, setActive] = useState(Math.max(0, Math.min(focus, count - 1)));
   const activeRef = useRef(active);
@@ -244,16 +277,10 @@ function Menu({
   const [offset, setOffset] = useState(0);
   const layout = useLayout();
   const { width, height, gap } = layout;
-  const [heading = '', ...body] = safeText(page?.title ?? title).split('\n');
-  const [name = '', ...continuation] = wrapAnsi(heading, Math.max(1, width - TITLE_PREFIX.length), {
-    hard: true,
-  }).split('\n');
-  const details = [...continuation, ...body].flatMap(line => wrapLine(line, width));
-  const entries: { row: MenuRow; index: number | null }[] = [];
-  for (const [index, row] of rows.entries()) {
-    if (row.group && row.group !== rows[index - 1]?.group) entries.push({ row: { label: row.group }, index: null });
-    entries.push({ row, index });
-  }
+  const menuTitle = isHome ? '' : (page?.title ?? title);
+  const columns = width - MENU_CURSOR_COLUMNS - (page ? MENU_MARKER_COLUMNS : 0);
+  const { name, details } = useMemo(() => wrapMenuTitle(menuTitle, width), [menuTitle, width]);
+  const { entries, labelWidth } = useMemo(() => layoutMenuRows(rows, columns, isHome), [rows, columns, isHome]);
 
   // 预留固定操作区
   const actionHeight = page ? 2 + gap : 0;
@@ -269,10 +296,6 @@ function Menu({
   const indices = shown.flatMap(entry => (entry.index === null ? [] : [entry.index]));
   const groupCount = entries.length - rows.length;
   const groupGap = entries.length + groupCount - 1 <= visible ? gap : 0;
-  const labelWidth = Math.min(
-    Math.max(MINIMUM_DETAIL_COLUMNS, ...rows.map(row => stringWidth(row.label))),
-    width - (page ? 6 : 2) - 2 - MINIMUM_DETAIL_COLUMNS,
-  );
   const shouldScrollList = isListPaged || !detailPages.hasOverflow;
   const toggle = (event: SelectionChange) => {
     if (change) setPage(change(event));
@@ -306,7 +329,12 @@ function Menu({
   });
 
   return (
-    <Frame layout={layout} title={name} home={home} footer={menuHints(width, page, active, count, home)}>
+    <Frame
+      layout={layout}
+      title={name}
+      homeRows={isHome ? entries.length : 0}
+      footer={formatMenuHints(width, page, active, count, isHome)}
+    >
       {details.length > 0 && (
         <Box flexDirection="column" height={page ? detailPages.height : undefined} marginBottom={gap}>
           <Report lines={details} pages={detailPages} width={width} keys={isListPaged ? '←→' : 'PgUp/PgDn'} />
@@ -324,7 +352,8 @@ function Menu({
             key={index}
             row={row}
             choice={page?.rows[index]}
-            active={active === index}
+            isActive={active === index}
+            isHome={isHome}
             labelWidth={labelWidth}
           />
         ),
@@ -334,8 +363,8 @@ function Menu({
       )}
       {page && (
         <Box flexDirection="column" marginTop={gap}>
-          <MenuLine row={{ label: page.submitLabel }} active={active === rows.length} />
-          <MenuLine row={{ label: page.backLabel ?? BACK_TO_HOME }} active={active === rows.length + 1} />
+          <MenuLine row={{ label: page.submitLabel }} isActive={active === rows.length} />
+          <MenuLine row={{ label: page.backLabel ?? BACK_TO_HOME }} isActive={active === rows.length + 1} />
         </Box>
       )}
     </Frame>
@@ -346,31 +375,37 @@ function Menu({
 function MenuLine({
   row,
   choice,
-  active,
+  isActive,
+  isHome = false,
   labelWidth = 0,
 }: Readonly<{
   row: MenuRow;
   choice?: SelectionPage['rows'][number] | undefined;
-  active: boolean;
+  isActive: boolean;
+  isHome?: boolean;
   labelWidth?: number;
 }>) {
   const marker = !choice ? '' : choice.openOnToggle ? ' ↳  ' : choice.checked ? '[x] ' : '[ ] ';
   const label = safeText(row.label).replaceAll('\n', ' ');
-  const detail = labelWidth >= MINIMUM_DETAIL_COLUMNS && stringWidth(label) <= labelWidth ? row.detail : undefined;
-  const emphasis = active ? { color: ACCENT, bold: true } : {};
+  const detail = labelWidth > 0 && stringWidth(label) <= labelWidth ? row.detail : undefined;
+  const emphasis = isActive ? { color: ACCENT, bold: true } : {};
   return (
     <Box height={1}>
       <Text {...emphasis}>
-        {active ? '› ' : '  '}
+        {isActive ? '› ' : '  '}
         {marker}
       </Text>
-      <Box width={detail ? labelWidth : undefined} flexShrink={detail ? 0 : 1} marginRight={detail ? 2 : 0}>
+      <Box
+        width={detail ? labelWidth : undefined}
+        flexShrink={detail ? 0 : 1}
+        marginRight={detail ? MENU_COLUMN_GAP : 0}
+      >
         <Text wrap="truncate-middle" {...emphasis}>
           {label}
         </Text>
       </Box>
       {detail && (
-        <Text dimColor={!active} wrap="truncate-end">
+        <Text dimColor={isHome || !isActive} wrap="truncate-end">
           {safeText(detail).replaceAll('\n', ' ')}
         </Text>
       )}
@@ -379,11 +414,25 @@ function MenuLine({
 }
 
 /** 生成当前菜单的按键提示 */
-function menuHints(width: number, page: SelectionPage | undefined, active: number, count: number, home: boolean) {
+function formatMenuHints(
+  width: number,
+  page: SelectionPage | undefined,
+  active: number,
+  count: number,
+  isHome: boolean,
+) {
+  if (isHome)
+    return fitHint(
+      width,
+      '↑↓ 选择  Enter 确认  Esc 退出',
+      '↑↓  Enter 确认  Esc 退出',
+      '↑↓  Enter  Esc',
+      'Enter Esc',
+      'Esc',
+    );
   const isLastChoice = active === count - 1;
   if (!page) {
-    const back = home ? '退出' : '返回';
-    const keys = isLastChoice ? 'Enter / Esc ' + back : `Enter ${home ? '进入' : '确认'}  Esc ${back}`;
+    const keys = isLastChoice ? 'Enter / Esc 返回' : 'Enter 确认  Esc 返回';
     if (count === 1) return keys;
     return fitHint(width, '↑↓ 移动  ' + keys, '↑↓  ' + keys, keys);
   }
@@ -671,27 +720,35 @@ function Frame({
   layout,
   title,
   footer,
-  home = false,
+  homeRows = 0,
   children,
 }: Readonly<{
   layout: ReturnType<typeof useLayout>;
   title: string;
   footer: string;
-  home?: boolean;
+  homeRows?: number;
   children: ReactNode;
 }>) {
-  const { width, gap } = layout;
-  const canShowTitle = stringWidth(`${TITLE_PREFIX}${BRAND.title}  v${BRAND.versionNumber}`) <= width;
+  const { width, height, gap } = layout;
+  const isHome = homeRows > 0;
+  const canShowLogo = isHome && width >= minimumLogoColumns && height >= homeRows + BRAND.logo.length + gap;
+  const canShowTitle = canShowLogo || width >= compactTitleColumns;
   const color = title.includes('失败') ? 'red' : title.includes('部分完成') ? 'yellow' : ACCENT;
   return (
     <Box flexDirection="column" width={width} marginLeft={1}>
-      <Text bold wrap="truncate-end">
-        <Text color={ACCENT}>{TITLE_PREFIX}</Text>
-        {home ? (
-          <>
-            {canShowTitle && BRAND.title + '  '}
-            <Text dimColor>v{BRAND.versionNumber}</Text>
-          </>
+      {canShowLogo && (
+        <Box flexDirection="column" marginBottom={gap}>
+          {BRAND.logo.map(line => (
+            <Text key={line} color={ACCENT}>
+              {line}
+            </Text>
+          ))}
+        </Box>
+      )}
+      <Text bold={!isHome} wrap="truncate-end">
+        {!canShowLogo && <Text color={ACCENT}>{TITLE_PREFIX}</Text>}
+        {isHome ? (
+          <Text dimColor>{canShowTitle ? HOME_CAPTION : HOME_VERSION}</Text>
         ) : (
           <Text color={color}>{title}</Text>
         )}

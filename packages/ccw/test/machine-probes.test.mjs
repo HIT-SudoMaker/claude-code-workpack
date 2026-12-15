@@ -47,13 +47,10 @@ test('识别 npm 启动的 Claude 进程', { timeout: 20_000 }, async testContex
     return;
   }
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ccw-process-'));
-  const file = path.join(root, 'node_modules/@anthropic-ai/claude-code/cli.js');
-  await fs.mkdir(path.dirname(file), { recursive: true });
-  await fs.writeFile(file, 'setInterval(() => {}, 1000); process.stdout.write("ready");');
-  const child = spawn(process.execPath, [file], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+  let child;
   testContext.after(async () => {
     try {
-      if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+      if (child?.pid !== undefined && child.exitCode === null && child.signalCode === null) {
         const exited = once(child, 'exit');
         child.kill();
         await exited;
@@ -62,6 +59,10 @@ test('识别 npm 启动的 Claude 进程', { timeout: 20_000 }, async testContex
       await fs.rm(root, { recursive: true, force: true });
     }
   });
+  const file = path.join(root, 'node_modules/@anthropic-ai/claude-code/cli.js');
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(file, 'setInterval(() => {}, 1000); process.stdout.write("ready");');
+  child = spawn(process.execPath, [file], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
   await Promise.race([
     once(child.stdout, 'data'),
     once(child, 'exit').then(() => {

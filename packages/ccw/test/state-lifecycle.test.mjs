@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 
-import { createTestEnvironment } from './test-environment.mjs';
+import { createTemporaryDirectory, createTestEnvironment } from './test-environment.mjs';
 import { createRunPresentation } from '../dist/render.js';
 import { CONTENT_DOMAINS } from '../dist/planning.js';
 import { transition } from '../dist/transition.js';
@@ -300,17 +300,17 @@ for (const kind of ['started', 'effect', 'finished'])
     assert.equal((await scenario.read(scenario.settingsFile)).enabledPlugins['serena@claude-plugins-official'], false);
   });
 
-test('隔离异步进度通知异常', () => {
+test('隔离异步进度通知异常', async testContext => {
+  const home = await createTemporaryDirectory(testContext);
   const script = `
     import assert from 'node:assert/strict';
     import path from 'node:path';
-    import os from 'node:os';
     import fs from 'node:fs/promises';
     import { createMachine } from ${JSON.stringify(new URL('../dist/machine.js', import.meta.url).href)};
     import { createCcw } from ${JSON.stringify(new URL('../dist/ccw.js', import.meta.url).href)};
-    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'ccw-observer-'));
+    const home = process.cwd();
     const claudeRoot = path.join(home, '.claude');
-    let settings = { enabledPlugins: { 'github@claude-plugins-official': true } };
+    const settings = { enabledPlugins: { 'github@claude-plugins-official': true } };
     const machine = createMachine({}, home);
     await fs.mkdir(claudeRoot, { recursive: true });
     await fs.writeFile(path.join(claudeRoot, 'settings.json'), JSON.stringify(settings));
@@ -319,11 +319,15 @@ test('隔离异步进度通知异常', () => {
     let notifications = 0;
     const result = await ccw.apply(plan.id, undefined, async () => { notifications++; throw new Error('observer-async-failed'); });
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(result.state, 'done'); assert.equal(notifications, 1);
+    assert.equal(result.state, 'done');
+    assert.equal(notifications, 1);
     assert.equal(JSON.parse(await fs.readFile(path.join(claudeRoot, 'settings.json'))).enabledPlugins['github@claude-plugins-official'], false);
-    await fs.rm(home, { recursive: true, force: true });
   `;
-  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 5000 });
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: home,
+    encoding: 'utf8',
+    timeout: 5000,
+  });
   assert.equal(child.status, 0, child.stderr);
 });
 

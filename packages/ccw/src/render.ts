@@ -68,7 +68,15 @@ export const BRAND = {
   title: 'Claude Code Workpack',
   versionNumber: packageVersion,
   credit: 'Designed By AMIRC',
-};
+  logo: [
+    ' ██████╗  ██████╗ ██╗    ██╗',
+    '██╔════╝ ██╔════╝ ██║    ██║',
+    '██║      ██║      ██║ █╗ ██║',
+    '██║      ██║      ██║███╗██║',
+    '╚██████╗ ╚██████╗ ╚███╔███╔╝',
+    ' ╚═════╝  ╚═════╝  ╚══╝╚══╝',
+  ],
+} as const;
 
 /** 命令行帮助 */
 export const HELP_TEXT = `CCW ${BRAND.versionNumber} · ${BRAND.credit}\n无参数：打开菜单\n--inspect：检查状态\n--version：查看版本\n--help：查看帮助\n--details：显示诊断代码与检查明细\n安装配置、移除程序、清理数据：选择后预览确认\n检查状态：只读查看\n`;

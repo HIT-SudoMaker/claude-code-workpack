@@ -24,11 +24,11 @@ import {
 import type { MenuRow, RunView, SettingsEditor } from './render.js';
 
 const HOME_ACTIONS = [
-  { label: '安装配置', id: 'install', detail: '安装或更新工具，调整偏好' },
-  { label: '检查状态', id: 'inspect', detail: '只读查看安装与配置' },
-  { label: '移除程序', id: 'uninstall', detail: '保留会话记录和个人文件' },
-  { label: '清理数据', id: 'clean', detail: '选择要删除的数据' },
-  { label: '退出程序', id: 'exit', detail: '关闭 CCW' },
+  { label: '安装配置', id: 'install', detail: '管理工具与偏好' },
+  { label: '检查状态', id: 'inspect', detail: '只读查看工具配置' },
+  { label: '移除程序', id: 'uninstall', detail: '保留会话和个人文件' },
+  { label: '清理数据', id: 'clean', detail: '永久删除所选数据' },
+  { label: '退出程序', id: 'exit', detail: '返回终端' },
 ] as const;
 
 const TASK_TEXT = {
