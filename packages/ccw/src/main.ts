@@ -26,11 +26,11 @@ async function main() {
     process.stdout.write(HELP_TEXT);
     return;
   }
+  if (process.platform !== 'win32' && process.platform !== 'darwin' && process.platform !== 'linux')
+    throw new Error('unsupported-platform');
   const instance = await acquireInstance();
   try {
     if (argument === undefined && !process.stdin.isTTY) throw new Error('interactive-terminal-required');
-    if (process.platform !== 'win32' && process.platform !== 'darwin' && process.platform !== 'linux')
-      throw new Error('unsupported-platform');
     const home = os.homedir();
     const claudeConfig = process.env.CLAUDE_CONFIG_DIR?.trim();
     const claudeRoot = path.resolve(claudeConfig || path.join(home, '.claude'));
@@ -84,6 +84,7 @@ function parseArguments(args: readonly string[]): { mode: Mode; hasDetails: bool
   for (const argument of args) {
     if (argument === '--details' && !hasDetails) hasDetails = true;
     else if (isMode(argument) && mode === undefined) mode = argument;
+    else if (argument === 'start') throw new Error('unsupported-start');
     else throw new Error('unknown-argument');
   }
   return { mode, hasDetails };
@@ -91,7 +92,9 @@ function parseArguments(args: readonly string[]): { mode: Mode; hasDetails: bool
 
 const isMode = (value: string): value is (typeof CLI_MODES)[number] => CLI_MODES.some(mode => mode === value);
 
-main().catch(error => {
-  process.stderr.write(`${startupFailure(errorCode(error), process.argv.slice(2).includes('--details'))}\n`);
+main().catch((error: unknown) => {
+  const hasDetails = process.argv.slice(2).includes('--details');
+  const cause = error instanceof Error ? error.cause : undefined;
+  process.stderr.write(`${startupFailure(errorCode(error), hasDetails, cause)}\n`);
   process.exitCode = 1;
 });

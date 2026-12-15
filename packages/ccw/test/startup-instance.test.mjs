@@ -19,21 +19,30 @@ function temporaryRoot(testContext) {
 }
 
 /** 以隔离用户和管道输入启动 CLI */
-function startCli(testContext, home, args = [], endpoint) {
+function startCli(testContext, home, args = [], options = {}) {
   const script = `
     import os from 'node:os';
     import net from 'node:net';
     import { syncBuiltinESMExports } from 'node:module';
     const user = os.userInfo();
-    os.userInfo = () => ({...user, username: user.username + '-ccw-startup-${process.pid}'});
-    const endpoint = ${JSON.stringify(endpoint ?? null)};
-    if (endpoint !== null) {
+    const {tcpPort, shouldDenyTcp, probePort, listenError, account = 'primary'} = ${JSON.stringify(options)};
+    os.userInfo = () => ({...user, username: user.username + '-ccw-startup-${process.pid}-' + account});
+    if (tcpPort || shouldDenyTcp || listenError || probePort) {
       const listen = net.Server.prototype.listen;
       net.Server.prototype.listen = function(options, ...rest) {
-        return listen.call(this, {...options, port: endpoint}, ...rest);
+        if (listenError || (shouldDenyTcp && !options.path)) {
+          const error = Object.assign(new Error('secret private-path'), {code: listenError ?? 'EACCES'});
+          queueMicrotask(() => this.emit('error', error));
+          return this;
+        }
+        return listen.call(this, options.path === undefined ? {...options, port: tcpPort} : options, ...rest);
       };
       const connect = net.createConnection;
-      net.createConnection = options => connect({...options, port: endpoint});
+      net.createConnection = options => {
+        if (probePort) return connect({host: '127.0.0.1', port: probePort});
+        if (shouldDenyTcp && !options.path) throw new Error('unexpected-tcp-probe');
+        return connect(options.path === undefined ? {...options, port: tcpPort} : options);
+      };
       syncBuiltinESMExports();
     }
     Object.defineProperty(process.stdin, 'isTTY', {value: true});
@@ -75,8 +84,10 @@ function startCli(testContext, home, args = [], endpoint) {
     child.on('close', (code, signal) => resolve({ code, signal, stdout, stderr }));
   });
   testContext.after(async () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-    await closed;
+    if (child.exitCode !== null || child.signalCode !== null) return closed;
+    const timer = setTimeout(() => child.kill('SIGKILL'), STARTUP_TIMEOUT_MS);
+    child.stdin.write('\u001b');
+    await closed.finally(() => clearTimeout(timer));
   });
   return {
     child,
@@ -142,6 +153,39 @@ test('强制终止 CLI 后当前用户可以接管启动', { timeout: SCENARIO_T
 });
 
 // 验证并发实例和端口冲突
+test('崩溃后多个进程同时接管时仅一个进入菜单', { timeout: SCENARIO_TIMEOUT_MS }, async testContext => {
+  const root = temporaryRoot(testContext);
+  const first = startCli(testContext, root);
+  await first.ready();
+  first.child.kill('SIGKILL');
+  await first.closed;
+  const contenders = Array.from({ length: 4 }, () => startCli(testContext, root, ['--details']));
+  const results = await Promise.all(
+    contenders.map(async cli => {
+      try {
+        await cli.ready();
+        return 'menu';
+      } catch (error) {
+        if (cli.child.exitCode === null) throw error;
+        const result = await cli.closed;
+        assert.equal(result.code, 1);
+        assert.match(result.stderr, /代码：instance-already-running/);
+        assert.doesNotMatch(result.stderr, /RAW_MODE/);
+        return 'blocked';
+      }
+    }),
+  );
+  assert.equal(results.filter(result => result === 'menu').length, 1);
+  const check = await startCli(testContext, root, ['--inspect', '--details']).closed;
+  assert.match(check.stderr, /代码：instance-already-running/);
+});
+
+test('不同系统用户可同时打开菜单', { timeout: SCENARIO_TIMEOUT_MS }, async testContext => {
+  const root = temporaryRoot(testContext);
+  await startCli(testContext, root).ready();
+  await startCli(testContext, root, [], { account: 'other' }).ready();
+});
+
 test('同一用户的第二个 CLI 在初始化终端或配置前拒绝启动', { timeout: SCENARIO_TIMEOUT_MS }, async testContext => {
   const root = temporaryRoot(testContext);
   const first = startCli(testContext, root);
@@ -153,7 +197,7 @@ test('同一用户的第二个 CLI 在初始化终端或配置前拒绝启动', 
   ]);
   assert.equal(result.code, 1);
   assert.equal(result.stdout, '');
-  assert.equal(result.stderr, 'CCW 启动失败：CCW 已在运行\n');
+  assert.equal(result.stderr, 'CCW 启动失败：CCW 已在运行，请切换到已有窗口或退出后重试。\n');
   assert.deepEqual(fs.readdirSync(root), []);
 });
 
@@ -166,25 +210,64 @@ test('更换用户目录与 Claude 配置根不能绕过实例限制', { timeout
   const result = await startCli(testContext, otherHome, ['--inspect', '--details']).closed;
   assert.equal(result.code, 1);
   assert.equal(result.stdout, '');
-  assert.match(result.stderr, /^CCW 启动失败：CCW 已在运行\n/);
+  assert.match(result.stderr, /^CCW 启动失败：CCW 已在运行，/);
   assert.match(result.stderr, /代码：instance-already-running/);
   assert.doesNotMatch(result.stderr, /RAW_MODE/);
   assert.deepEqual(fs.readdirSync(otherHome), []);
 });
 
-test('启动端点被无关程序占用时安全拒绝且不误报已有 CCW', { timeout: SCENARIO_TIMEOUT_MS }, async testContext => {
-  const root = temporaryRoot(testContext);
+/** 启动返回无关响应的本地服务 */
+async function startUnrelatedService(testContext) {
   const unrelated = createServer(socket => socket.end('unrelated service\n'));
   testContext.after(() => unrelated.close());
   await new Promise(resolve => unrelated.listen({ host: '127.0.0.1', port: 0 }, resolve));
   const address = unrelated.address();
   assert.ok(address && typeof address === 'object');
-  // 将网络调用重定向到已占用端口
-  const result = await startCli(testContext, root, ['--details'], address.port).closed;
+  return address.port;
+}
+
+test('原 TCP 端口被其他程序占用时仍能打开菜单', { timeout: SCENARIO_TIMEOUT_MS }, async testContext => {
+  const root = temporaryRoot(testContext);
+  const tcpPort = await startUnrelatedService(testContext);
+  await startCli(testContext, root, ['--details'], { tcpPort }).ready();
+  assert.deepEqual(fs.readdirSync(root), []);
+});
+
+test('系统拒绝 TCP 监听时仍能启动并互斥', { timeout: SCENARIO_TIMEOUT_MS }, async testContext => {
+  const root = temporaryRoot(testContext);
+  await startCli(testContext, root, [], { shouldDenyTcp: true }).ready();
+  const result = await startCli(testContext, root, ['--inspect', '--details'], { shouldDenyTcp: true }).closed;
+  assert.match(result.stderr, /代码：instance-already-running/);
+});
+
+test('端点响应无法识别时保留现有锁且不误报已有实例', { timeout: SCENARIO_TIMEOUT_MS }, async testContext => {
+  const root = temporaryRoot(testContext);
+  await startCli(testContext, root).ready();
+  const probePort = await startUnrelatedService(testContext);
+  const result = await startCli(testContext, root, ['--details'], { probePort }).closed;
   assert.equal(result.code, 1);
-  assert.equal(result.stdout, '');
-  assert.match(result.stderr, /^CCW 启动失败：无法取得启动资格\n/);
   assert.match(result.stderr, /代码：instance-lock-unavailable/);
-  assert.doesNotMatch(result.stderr, /CCW 已在运行|RAW_MODE/);
+  assert.doesNotMatch(result.stderr, /已在运行|RAW_MODE|unrelated service/);
+  const check = await startCli(testContext, root, ['--inspect', '--details']).closed;
+  assert.match(check.stderr, /代码：instance-already-running/);
+});
+
+test('创建单实例锁失败时按需显示脱敏的系统错误', { timeout: SCENARIO_TIMEOUT_MS }, async testContext => {
+  const root = temporaryRoot(testContext);
+  const run = (listenError, args) => startCli(testContext, root, args, { listenError }).closed;
+  const ordinary = await run('EACCES', []);
+  assert.equal(ordinary.code, 1);
+  assert.match(ordinary.stderr, /没有权限创建单实例锁.*ccw --details/);
+  assert.doesNotMatch(ordinary.stderr, /EACCES|RAW_MODE|secret|private-path/);
+  const explicit = await run('EACCES', ['--inspect', '--details']);
+  assert.equal(explicit.code, 1);
+  assert.equal(explicit.stdout, '');
+  assert.match(explicit.stderr, /代码：instance-lock-unavailable/);
+  assert.match(explicit.stderr, /系统错误：EACCES/);
+  assert.match(explicit.stderr, /锁定方式：(Windows 命名管道|Linux 抽象套接字|macOS 本地套接字)/);
+  assert.doesNotMatch(explicit.stderr, /RAW_MODE|secret|private-path|已在运行/);
+  const unknown = await run('SECRET_TOKEN', ['--details']);
+  assert.match(unknown.stderr, /无法创建单实例锁/);
+  assert.doesNotMatch(unknown.stderr, /SECRET_TOKEN|secret|private-path|系统错误：/);
   assert.deepEqual(fs.readdirSync(root), []);
 });

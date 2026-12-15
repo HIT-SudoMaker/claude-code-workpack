@@ -40,6 +40,17 @@ for (const mode of ['--help', '--version'])
     });
 
 // 验证无效参数与启动失败
+test('ccw start 提示直接运行 ccw，保留非零退出码', () => {
+  for (const args of [['start'], ['--details', 'start']]) {
+    const result = run(args);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /不支持 start 子命令，请直接运行 ccw 打开菜单/);
+    assert.match(result.stderr, /ccw --help/);
+    assert.equal(result.stderr.includes('代码：'), args.includes('--details'));
+  }
+});
+
 for (const args of [
   ['--bad'],
   ['--detials'],

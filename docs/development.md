@@ -42,6 +42,7 @@ node --test --test-timeout=120000 packages/ccw/test/plugin-stages.test.mjs packa
 
 | 改动 | 测试 |
 | --- | --- |
+| 单实例与启动提示 | [进程互斥和崩溃恢复](../packages/ccw/test/startup-instance.test.mjs) · [参数和诊断](../packages/ccw/test/startup-details.test.mjs) |
 | 设置 | [字段写入](../packages/ccw/test/settings-order.test.mjs) · [确认与取消](../packages/ccw/test/terminal-flow.test.mjs) · [预览脱敏](../packages/ccw/test/feedback.test.mjs) |
 | 插件与接入 | [启用状态](../packages/ccw/test/plugin-stages.test.mjs) · [文件保留](../packages/ccw/test/local-detach.test.mjs) |
 | 技能与 OfficeCLI | [分组预选](../packages/ccw/test/suite-menu.test.mjs) · [来源与目录冲突](../packages/ccw/test/skills.test.mjs) |
@@ -84,6 +85,15 @@ pnpm add --global --force (Join-Path .scratch $archive)
 使用 npm 时，最后一行换成 `npm install --global --force (Join-Path .scratch $archive)`。关闭旧窗口，重新运行 `ccw`。
 
 ## 发布候选检查
+
+### 0.6.1 启动验收
+
+1. 从 0.6.0 升级前退出所有旧实例。新旧版本使用不同的锁，避免在同一份配置上混用。保留原有配置和凭据。
+2. 在 Windows、Linux 和 macOS 分别运行 `npm run build` 和 `node --test packages/ccw/test/startup-instance.test.mjs packages/ccw/test/startup-details.test.mjs`。确认 TCP 端口冲突、禁用监听、并发启动、强制退出后接管和诊断脱敏用例都通过。
+3. 在隔离安装目录运行 `ccw --version` 和 `ccw`，核对版本与菜单。第二个终端运行 `ccw --inspect --details` 应报告 `instance-already-running`，`ccw --help` 仍可用。退出菜单后重试。
+4. 运行 `ccw start` 应提示直接运行 `ccw`。核对退出码为 1。记录各平台原生验证结果，区分模拟测试和实机测试。
+
+### 通用检查
 
 1. 同步根包、CCW 包和 `package-lock.json` 的版本。
 2. 完成[代码与运行包检查](#常用命令)、[作者核验](standards/typescript-csu.md#7-作者核验)和[文档检查](#验证文档)。排查失败与意外跳过，列明未实测的平台和接入。

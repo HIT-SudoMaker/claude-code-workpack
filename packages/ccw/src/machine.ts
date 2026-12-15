@@ -192,6 +192,7 @@ const OUTPUT_LIMIT_BYTES = 1024 * 1024;
 const TEXT_LIMIT_BYTES = 8 * 1024 * 1024;
 const DOWNLOAD_LIMIT_BYTES = 256 * 1024 * 1024;
 const SOURCE_LIMIT_BYTES = 256 * 1024 * 1024;
+const SOCKET_PUBLISH_RETRIES = 2;
 
 /** 创建本机访问接口 */
 export function createMachine(
@@ -503,6 +504,74 @@ export function errorCode(error: unknown): string {
 /** 排除 null、数组和非对象值 */
 export function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** 在 macOS 上原子发布已监听的私有套接字目录 */
+export async function publishInstanceSocket(
+  identity: string,
+  uid: number,
+  listen: (endpoint: string) => Promise<void>,
+  isAbandoned: (endpoint: string) => Promise<boolean>,
+): Promise<() => Promise<void>> {
+  const active = `/private/tmp/ccw-${identity.slice(0, 32)}`;
+  const staged = await fs.mkdtemp('/private/tmp/ccw-start-');
+  const name = `${randomUUID()}.sock`;
+  const endpoint = path.join(staged, name);
+  let isListening = false;
+  try {
+    await listen(endpoint);
+    isListening = true;
+    // 通过目录重命名争用实例锁
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await fs.rename(staged, active);
+        return () => removeInstanceSocket(active, name);
+      } catch (error) {
+        if (attempt >= SOCKET_PUBLISH_RETRIES || !['EEXIST', 'ENOTEMPTY'].includes(errorCode(error))) throw error;
+        if (!(await clearAbandonedSocket(active, uid, isAbandoned))) throw error;
+      }
+    }
+  } catch (error) {
+    if (isListening) await removeInstanceSocket(staged, name);
+    else await fs.rmdir(staged);
+    throw error;
+  }
+}
+
+/** 只清理本用户拒绝连接且身份未变的套接字 */
+async function clearAbandonedSocket(
+  directory: string,
+  uid: number,
+  isAbandoned: (endpoint: string) => Promise<boolean>,
+) {
+  try {
+    const owner = await fs.lstat(directory);
+    if (!owner.isDirectory() || owner.uid !== uid || (owner.mode & 0o077) !== 0) return false;
+    const entries = await fs.readdir(directory);
+    if (!entries.length) return true;
+    const name = entries[0];
+    if (entries.length !== 1 || !name || !/^[a-f0-9-]{36}\.sock$/.test(name)) return false;
+    const file = path.join(directory, name);
+    const before = await fs.lstat(file);
+    if (!before.isSocket() || before.uid !== uid || !(await isAbandoned(file))) return false;
+    const after = await fs.lstat(file);
+    if (!after.isSocket() || after.dev !== before.dev || after.ino !== before.ino) return false;
+    await fs.unlink(file);
+    return true;
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return true;
+    throw error;
+  }
+}
+
+/** 移除本实例的套接字并回收空目录 */
+async function removeInstanceSocket(directory: string, name: string) {
+  try {
+    await fs.unlink(path.join(directory, name));
+    await fs.rmdir(directory);
+  } catch (error) {
+    if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(errorCode(error))) throw error;
+  }
 }
 
 /** 按大小限制读取 UTF-8 文件 */

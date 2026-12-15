@@ -1,9 +1,10 @@
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import stringWidth from 'string-width';
 import { MESSAGES } from './messages.js';
 import { skillSuiteFor } from './management-catalog.js';
-import { isObject } from './machine.js';
+import { errorCode, isObject } from './machine.js';
 import { MODEL_FIELDS } from './settings.js';
 import type {
   Action,
@@ -424,8 +425,22 @@ export function describeRun(view: RunView) {
 }
 
 /** 生成启动失败提示 */
-export function startupFailure(code: string, details: boolean) {
-  return 'CCW 启动失败：' + describeChange({ code }, details);
+export function startupFailure(code: string, hasDetails: boolean, cause?: unknown) {
+  const prefix = 'CCW 启动失败：';
+  if (code !== 'instance-lock-unavailable') return prefix + describeChange({ code }, hasDetails);
+  const systemCode = errorCode(cause);
+  const isPermissionDenied = systemCode === 'EACCES' || systemCode === 'EPERM';
+  const message = prefix + reason(isPermissionDenied ? 'instance-lock-denied' : code);
+  if (!hasDetails) return message + '，请运行 ccw --details 查看原因。';
+  const method =
+    process.platform === 'win32'
+      ? 'Windows 命名管道'
+      : process.platform === 'linux'
+        ? 'Linux 抽象套接字'
+        : 'macOS 本地套接字';
+  const lines = [message, `代码：${code}`, `锁定方式：${method}`];
+  if (Object.hasOwn(os.constants.errno, systemCode)) lines.push(`系统错误：${systemCode}`);
+  return lines.join('\n');
 }
 
 /** 格式化单项检查结果 */

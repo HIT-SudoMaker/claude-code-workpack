@@ -2,13 +2,10 @@ import { createHash } from 'node:crypto';
 import { createConnection, createServer } from 'node:net';
 import os from 'node:os';
 
-import { errorCode } from './machine.js';
+import { errorCode, publishInstanceSocket } from './machine.js';
 
-const HOST = '127.0.0.1';
-const DYNAMIC_PORT_MIN = 49_152;
-const DYNAMIC_PORT_COUNT = 16_384;
-const PORT_HASH_HEX_LENGTH = 8;
 const OWNER_PROBE_TIMEOUT_MS = 500;
+type ProbeResult = 'owner' | 'refused' | 'unknown';
 
 /** 获取当前用户的单实例锁 */
 export async function acquireInstance(): Promise<{ release(): Promise<void> }> {
@@ -17,50 +14,73 @@ export async function acquireInstance(): Promise<{ release(): Promise<void> }> {
   const identity = createHash('sha256')
     .update(JSON.stringify([process.platform, user.uid, user.username, user.homedir]))
     .digest('hex');
-  const port = DYNAMIC_PORT_MIN + (Number.parseInt(identity.slice(0, PORT_HASH_HEX_LENGTH), 16) % DYNAMIC_PORT_COUNT);
   const signature = `ccw-instance:${identity}\n`;
   const server = createServer(socket => {
     socket.on('error', () => socket.destroy());
     socket.end(signature, () => socket.destroy());
   });
-  try {
-    await new Promise<void>((resolve, reject) => {
+  const listen = (endpoint: string) =>
+    new Promise<void>((resolve, reject) => {
       server.once('error', reject);
-      server.listen({ host: HOST, port, exclusive: true }, resolve);
+      server.listen({ path: endpoint, exclusive: true }, resolve);
     });
+  const isAbandoned = async (endpoint: string) => {
+    const result = await probeOwner(endpoint, signature);
+    if (result === 'owner') throw new Error('instance-already-running');
+    return result === 'refused';
+  };
+  let removeSocket: (() => Promise<void>) | undefined;
+  try {
+    if (process.platform === 'darwin') {
+      removeSocket = await publishInstanceSocket(identity, user.uid, listen, isAbandoned);
+    } else {
+      const endpoint = process.platform === 'win32' ? `\\\\.\\pipe\\ccw-${identity}` : `\0ccw-${identity}`;
+      await listen(endpoint).catch(async (error: unknown) => {
+        if (errorCode(error) === 'EADDRINUSE') await isAbandoned(endpoint);
+        throw error;
+      });
+    }
   } catch (error) {
-    const isOwned = errorCode(error) === 'EADDRINUSE' && (await isOwner(port, signature));
-    throw new Error(isOwned ? 'instance-already-running' : 'instance-lock-unavailable', { cause: error });
+    if (server.listening) server.close();
+    if (errorCode(error) === 'instance-already-running') throw error;
+    throw new Error('instance-lock-unavailable', { cause: error });
   }
   server.unref();
   return {
     /** 释放单实例锁 */
-    release: () =>
-      new Promise<void>((resolve, reject) => {
+    async release() {
+      await new Promise<void>((resolve, reject) => {
         server.close(error => {
           if (error) reject(error);
           else resolve();
         });
-      }),
+      });
+      await removeSocket?.();
+    },
   };
 }
 
-/** 核验端口占用者的身份 */
-function isOwner(port: number, signature: string): Promise<boolean> {
-  return new Promise(resolve => {
-    const socket = createConnection({ host: HOST, port });
+/** 核验本机端点的实例标识 */
+function probeOwner(endpoint: string, signature: string): Promise<ProbeResult> {
+  return new Promise((resolve, reject) => {
+    const socket = createConnection({ path: endpoint });
     let response = '';
-    const finish = (isMatch: boolean) => {
+    const finish = (result: ProbeResult) => {
+      clearTimeout(timer);
       socket.destroy();
-      resolve(isMatch);
+      resolve(result);
     };
     socket.setEncoding('utf8');
-    socket.setTimeout(OWNER_PROBE_TIMEOUT_MS, () => finish(false));
-    socket.on('error', () => finish(false));
-    socket.on('end', () => finish(response === signature));
+    const timer = setTimeout(() => finish('unknown'), OWNER_PROBE_TIMEOUT_MS);
+    socket.on('error', error => {
+      if (errorCode(error) === 'ECONNREFUSED') return finish('refused');
+      clearTimeout(timer);
+      reject(error);
+    });
+    socket.on('end', () => finish('unknown'));
     socket.on('data', (chunk: string) => {
       response += chunk;
-      if (response.length >= signature.length) finish(response === signature);
+      if (response.length >= signature.length) finish(response === signature ? 'owner' : 'unknown');
     });
   });
 }
