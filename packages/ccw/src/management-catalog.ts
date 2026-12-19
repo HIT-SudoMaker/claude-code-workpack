@@ -40,7 +40,7 @@ export interface SkillSuite {
   readonly description: string;
   readonly repository: string;
   readonly folder: string;
-  readonly knownMembers?: readonly string[];
+  readonly knownMembers?: Readonly<Record<string, string>>;
 }
 
 /** 远程技能套件目录 */
@@ -50,15 +50,18 @@ export const SKILL_SUITES: Readonly<Record<string, SkillSuite>> = {
     label: 'Matt Pocock',
     repository: 'https://github.com/mattpocock/skills',
     folder: '',
-    description: 'Software Engineering',
+    description: '软件工程设计与开发',
   },
   ssre2: {
     title: 'HIT-SudoMaker/SSRE2',
     label: 'SSRE2',
-    description: 'Design & Review',
+    description: '科学软件设计与评审',
     repository: 'https://github.com/HIT-SudoMaker/ssre2-skills',
     folder: '.agents/skills',
-    knownMembers: ['ssre2-design', 'ssre2-review'],
+    knownMembers: {
+      'ssre2-design': '实现前设计科学模型和验证方案',
+      'ssre2-review': '实现后评审科学方法与证据',
+    },
   },
 };
 
@@ -66,6 +69,8 @@ export const SKILL_SUITES: Readonly<Record<string, SkillSuite>> = {
 export const BUNDLED_SKILLS = {
   'amirc-research': {
     title: 'AMIRC Research Skill',
+    label: 'AMIRC',
+    description: '学术调研',
     asset: 'skills/amirc-research/SKILL.md',
     repository: 'ccw:amirc-research',
     revision: 'bundled',
@@ -75,7 +80,7 @@ export const BUNDLED_SKILLS = {
 const suites = Object.entries(SKILL_SUITES).map(([id, suite]) => ({ ...suite, id }));
 
 const suiteMembers = Object.fromEntries(
-  suites.flatMap(suite => (suite.knownMembers ?? []).map(name => [name, { title: name, suite }] as const)),
+  suites.flatMap(suite => Object.keys(suite.knownMembers ?? {}).map(name => [name, { title: name, suite }] as const)),
 );
 
 /** 预定义技能目录名 */
@@ -87,10 +92,10 @@ export function skillSuiteFor(id: string) {
   return id.startsWith(prefix) ? catalogEntry(SKILL_SUITES, id.slice(prefix.length)) : undefined;
 }
 
-/** 识别随包技能 */
-export function isBundledSkill(id: string) {
+/** 读取安装页技能名称和用途 */
+export function skillInstallOptionFor(id: string) {
   const prefix = 'skill:';
-  return id.startsWith(prefix) && Object.hasOwn(BUNDLED_SKILLS, id.slice(prefix.length));
+  return id.startsWith(prefix) ? catalogEntry(BUNDLED_SKILLS, id.slice(prefix.length)) : skillSuiteFor(id);
 }
 
 /** 解析技能来源 */

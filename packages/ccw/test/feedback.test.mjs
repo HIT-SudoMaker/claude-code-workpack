@@ -25,7 +25,7 @@ test('原因目录使用一份直接文案', () => {
     assert.ok(message.trim().length > 0, code);
   }
   assert.equal(MESSAGES['operation-unconfirmed'], '无法确认操作结果');
-  assert.equal(MESSAGES['target-changed'], '目标已变化');
+  assert.equal(MESSAGES['target-changed'], '目标已变化，请重新预览并核对');
   for (const key of ['constructor', 'toString', '__proto__']) {
     assert.equal(reason(key), '原因未知');
     assert.equal(knownTitle(key, '未知项目'), '未知项目');
@@ -66,6 +66,17 @@ test('结果文案区分失败、跳过和取消，正常保留不提示', () =>
   assert.match(details, /invalid-settings/);
   assert.match(details, /dependency-not-ready/);
   assert.doesNotMatch(details, /提示：/);
+  const failed = { state: 'failed', items: result.items.filter(item => item.state === 'failed') };
+  for (const [task, label] of [
+    ['install', '操作失败'],
+    ['uninstall', '移除失败'],
+    ['clean', '清理失败'],
+  ]) {
+    const report = createRunPresentation(plan, task).result(failed);
+    assert.equal(report.title, '运行结果 · ' + label);
+    assert.equal(report.summary, '共 1 项 · 完成 0 · 失败 1');
+    assert.equal(report.rows.length, 1, '结果页只列出实际返回的项目');
+  }
 });
 
 test('检查页按类别显示状态、模型和路径，省略来源与管理说明', () => {
@@ -113,6 +124,17 @@ test('检查页按类别显示状态、模型和路径，省略来源与管理�
   ])
     assert.ok(text.includes(value), value);
   assert.doesNotMatch(text, /代码：|program-exists|凭据|来源：|管理：/);
+});
+
+test('检查失败不能推断程序未安装、状态栏未配置或官方账号已连接', async testContext => {
+  const workspace = await createTestEnvironment(testContext);
+  const ccw = workspace.ccw(workspace.machine({ npm: async () => ({ failed: true }) }));
+  const inspection = await ccw.inspect();
+  const text = describeInspection(inspection);
+  assert.match(text, /Claude Code\s*：无法确认安装状态/);
+  assert.equal(inspection.items.find(item => item.id === 'claude').location, undefined);
+  assert.match(text, /模型配置\s*：未配置/);
+  assert.doesNotMatch(text, /官方连接|状态栏：未配置/);
 });
 
 test('检查页不把缺失入口、未配置状态栏或未知版本写成正常安装', () => {
@@ -236,6 +258,43 @@ test('选择列表使用简洁且符合对象含义的状态', () => {
     rows.map(row => row.detail),
     ['已安装', '已安装', '未安装'],
   );
+});
+
+test('安装与检查只读取程序入口类型，不计算程序文件摘要', async testContext => {
+  const workspace = await createTestEnvironment(testContext);
+  const npmRoot = path.join(workspace.root, 'node_modules');
+  const claude = path.join(npmRoot, '@anthropic-ai/claude-code');
+  await workspace.json(path.join(claude, 'package.json'), { bin: 'cli.js' });
+  await workspace.write(path.join(claude, 'cli.js'), 'claude');
+  await workspace.write(path.join(workspace.cclineRoot, 'ccline.exe'), 'ccline');
+  await workspace.write(path.join(workspace.home, 'AppData/Local/OfficeCli/officecli.exe'), 'officecli');
+  const dependencies = { '@anthropic-ai/claude-code': { version: '2.1.311' }, '@cometix/ccline': { version: '2.0.1' } };
+  const base = workspace.machine({
+    npm: async args => (args[0] === 'root' ? ok(npmRoot) : ok(JSON.stringify({ dependencies }))),
+  });
+  const hashes = [];
+  const ccw = workspace.ccw(
+    {
+      ...base,
+      fingerprint: file => {
+        hashes.push(file);
+        return base.fingerprint(file);
+      },
+      treeStamp: file => {
+        hashes.push(file);
+        return base.treeStamp(file);
+      },
+    },
+    { platform: 'win32' },
+  );
+  for (const scope of ['install', 'contents']) {
+    const view = await ccw.inspect(undefined, scope);
+    for (const id of ['claude', 'officecli', 'ccline']) {
+      const item = view.items.find(item => item.id === id);
+      assert.ok(item.facts.some(fact => fact.code === 'program-exists'));
+    }
+  }
+  assert.deepEqual(hashes, []);
 });
 
 test('CCometixLine 的 npm 记录不能代替实际程序入口', async testContext => {
@@ -380,7 +439,7 @@ test('版本只显示于 Claude，检查页不重复列出技能套件数量', (
   assert.doesNotMatch(text, /3\.1\.1|4\.1\.1|SSRE2 套件|已装 2 项|原生安装|版本未确认|管理：/);
 });
 
-test('变更预览分组对齐，合并重复配置路径和插件提示', () => {
+test('预览按计划顺序合并相邻类别，跨段去重配置路径和插件提示', () => {
   const file = 'C:\\Users\\someone\\.claude\\settings.json';
   const plugin = (name, action) => ({
     id: 'plugin:' + name + '@claude-plugins-official',
@@ -407,6 +466,7 @@ test('变更预览分组对齐，合并重复配置路径和插件提示', () =>
           { code: 'settings-edit', detail: file },
         ],
       },
+      plugin('Code Simplifier', 'update'),
       {
         id: 'settings',
         title: '模型配置',
@@ -414,20 +474,22 @@ test('变更预览分组对齐，合并重复配置路径和插件提示', () =>
         problem: null,
         changes: [{ code: 'settings-edit', detail: file }],
       },
-      plugin('Code Simplifier', 'update'),
       plugin('Frontend Design', 'update'),
       plugin('Context7', 'install'),
     ],
   };
   const text = describePlan(plan);
   assert.match(text, /^共 5 项 · 更新 3 · 配置 1 · 安装 1/);
-  assert.ok(text.indexOf('── 基础配置') < text.indexOf('── Plugins'));
+  const detailed = describePlan(plan, true);
+  for (const view of [text, detailed]) {
+    assert.deepEqual(view.match(/^── .+$/gm), ['── 基础配置', '── Plugins', '── 基础配置', '── Plugins']);
+    assert.match(view, /Claude Code.*Code Simplifier.*模型配置.*Frontend Design.*Context7/s);
+  }
   assert.match(text, /更新 +Claude Code +2\.1\.311/);
   assert.match(text, /安装 +Context7/);
   assert.equal(text.split(file).length - 1, 1);
   assert.equal(text.split('新会话或重新加载后生效').length - 1, 1);
   assert.doesNotMatch(text, /原因未知|@claude-plugins-official|保留用户数据|修改设置/);
-  const detailed = describePlan(plan, true);
   assert.match(detailed, /更新插件：Code Simplifier@claude-plugins-official/);
   assert.match(detailed, /代码：plugin-update/);
   assert.doesNotMatch(detailed, /原因未知/);
@@ -478,7 +540,8 @@ test('简洁预览保留不可执行原因、技能替换和移除范围', () =>
   });
   assert.match(text, /不可执行 1/);
   assert.match(text, /GitHub +无法执行：/);
-  assert.match(text, /安装全部技能/);
+  assert.match(text, /更新 +SSRE2/);
+  assert.doesNotMatch(text, /安装全部技能/);
   assert.match(text, /保留会话记录和个人文件/);
 });
 
@@ -521,11 +584,12 @@ test('简洁预览合并相同动作和恢复目录，详细预览和执行结�
   };
   const plan = { id: 'skills', items: [suite], problem: null };
   const compact = describePlan(plan);
-  assert.match(compact, /1 套 · 2 个技能/);
+  assert.match(compact, /共 2 个技能（含 1 套）/);
   assert.match(compact, /独立副本，保留共享目录：ssre2-design、ssre2-review/);
   assert.equal(compact.split(root).length, 2);
   assert.doesNotMatch(compact, /ccw-skill-backup/);
   const details = describePlan(plan, true);
+  for (const text of [compact, details]) assert.equal(text.split('不再跟随共享目录更新').length, 2);
   const result = describeRun(
     createRunPresentation(plan).result({
       state: 'partial',

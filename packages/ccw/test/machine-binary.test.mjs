@@ -4,8 +4,29 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { test } from 'node:test';
 
-import { createMachine } from '../dist/machine.js';
+import { createMachine, treeFilesStamp } from '../dist/machine.js';
 import { createTemporaryDirectory } from './test-environment.mjs';
+
+test('文件树摘要与待部署文件一致，链接目标内容不参与摘要', async testContext => {
+  const root = await createTemporaryDirectory(testContext);
+  const machine = createMachine({}, root);
+  const directory = path.join(root, 'skill');
+  const files = [
+    { path: 'assets/图.bin', data: Buffer.from([0, 128, 255]) },
+    { path: 'SKILL.md', data: Buffer.from('skill') },
+    { path: 'assets/empty', data: Buffer.alloc(0) },
+  ];
+  await fs.mkdir(path.join(directory, 'assets'), { recursive: true });
+  for (const file of files) await fs.writeFile(path.join(directory, file.path), file.data);
+  assert.equal(await machine.treeStamp(directory), treeFilesStamp(files));
+  const shared = path.join(root, 'shared');
+  await fs.mkdir(shared);
+  await fs.symlink(shared, path.join(directory, 'link'), process.platform === 'win32' ? 'junction' : 'dir');
+  const before = await machine.treeStamp(directory);
+  assert.notEqual(before, treeFilesStamp(files));
+  await fs.writeFile(path.join(shared, 'other'), 'unrelated');
+  assert.equal(await machine.treeStamp(directory), before);
+});
 
 test('移除空目录：目录非空时保留内容，清空后可以移除', async testContext => {
   const root = await createTemporaryDirectory(testContext);

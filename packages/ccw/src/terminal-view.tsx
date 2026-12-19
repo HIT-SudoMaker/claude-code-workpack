@@ -4,15 +4,16 @@ import { useState, useRef, useLayoutEffect, useMemo } from 'react';
 import type { ReactNode } from 'react';
 import wrapAnsi from 'wrap-ansi';
 import stringWidth from 'string-width';
-import { BACK_TO_HOME, BRAND, safeText, statusLine } from './render.js';
+import { BRAND, safeText, statusLine } from './render.js';
 import type { MenuRow, RunView } from './render.js';
 import type { SelectionPage, SelectionChange, FormField, FormProblem, Terminal } from './terminal.js';
 
 type SelectionResult = Awaited<ReturnType<Terminal['select']>>;
 
-type MenuResult = { readonly kind: 'confirm' | 'cancel' | 'edit'; readonly index: number };
+type MenuResult = { readonly kind: 'confirm' | 'cancel'; readonly index: number } | Exclude<SelectionResult, string>;
 
 const ACCENT = '#D97757';
+const BANNER_WIDTH = 62;
 const MAX_RENDER_FPS = 30;
 const MINIMUM_DETAIL_COLUMNS = 8;
 const MINIMUM_LIST_ROWS = 8;
@@ -32,7 +33,7 @@ export function createTerminal(interrupt: () => void = () => {}): Terminal & { c
   let suspension: SuspendTerminal | undefined;
   let rejectPending: ((error: Error) => void) | undefined;
   let isSuspended = false;
-  let progressView: RunView | undefined;
+  let progressView: ReactNode;
   let isClosed = false;
   let sequence = 0;
   const ready = (suspend: SuspendTerminal) => {
@@ -64,26 +65,24 @@ export function createTerminal(interrupt: () => void = () => {}): Terminal & { c
   };
   const prompt = <T,>(view: (done: (result: T) => void) => ReactNode): Promise<T> => {
     if (rejectPending) return Promise.reject(new Error('terminal-prompt-in-progress'));
+    progressView = undefined;
     return new Promise((resolve, reject) => {
       let isSettled = false;
-      rejectPending = error => {
-        if (!isSettled) {
+      const settle =
+        <Value,>(finish: (value: Value) => void) =>
+        (value: Value) => {
+          if (isSettled) return;
           isSettled = true;
           rejectPending = undefined;
-          reject(error);
-        }
-      };
-      const done = (result: T) => {
-        if (!isSettled) {
-          isSettled = true;
-          rejectPending = undefined;
-          resolve(result);
-        }
-      };
+          finish(value);
+        };
+      const fail = settle<Error>(reject);
+      rejectPending = fail;
+      const done = settle<T>(resolve);
       try {
         display(view(done));
       } catch (error) {
-        rejectPending(asError(error, 'terminal-failed'));
+        fail(asError(error, 'terminal-failed'));
       }
     });
   };
@@ -111,15 +110,7 @@ export function createTerminal(interrupt: () => void = () => {}): Terminal & { c
           change={change}
           focus={page.focus ?? 0}
           interrupt={interrupt}
-          done={result =>
-            done(
-              result.kind === 'edit'
-                ? { kind: 'edit', index: result.index }
-                : result.kind === 'cancel'
-                  ? 'cancel'
-                  : 'submit',
-            )
-          }
+          done={result => done(result.kind === 'edit' ? result : result.kind === 'cancel' ? 'cancel' : 'submit')}
         />
       ));
     },
@@ -181,14 +172,14 @@ export function createTerminal(interrupt: () => void = () => {}): Terminal & { c
         isSuspended = false;
         await ownership.resume();
         // 恢复最近的执行视图
-        if (progressView !== undefined) display(<RunScreen view={progressView} interrupt={interrupt} />);
+        if (progressView !== undefined) display(progressView);
         // 恢复终端输入监听
         process.stdin.read(0);
       }
     },
-    show(view) {
-      progressView = view;
-      if (!isSuspended) display(<RunScreen view={view} interrupt={interrupt} />);
+    show(view, stopBatch) {
+      progressView = <RunScreen view={view} stopBatch={stopBatch} />;
+      if (!isSuspended) display(progressView);
     },
     /** 终止输入并卸载界面 */
     async close() {
@@ -232,17 +223,34 @@ function wrapMenuTitle(title: string, width: number) {
 /** 插入分组标题并计算菜单列宽 */
 function layoutMenuRows(rows: readonly MenuRow[], columns: number, isHome: boolean) {
   const entries: { row: MenuRow; index: number | null }[] = [];
+  const groups: number[] = [];
+  const numbered = isHome && rows.every(row => stringWidth(row.label) + 3 <= columns);
   let labelColumns = MINIMUM_DETAIL_COLUMNS;
   let detailColumns = MINIMUM_DETAIL_COLUMNS;
-  for (const [index, row] of rows.entries()) {
-    if (row.group && row.group !== rows[index - 1]?.group) entries.push({ row: { label: row.group }, index: null });
+  for (const [index, item] of rows.entries()) {
+    if (item.group && item.group !== rows[index - 1]?.group) {
+      groups.push(index);
+      entries.push({ row: { label: groups.length + '  ' + item.group }, index: null });
+    }
+    const row = numbered ? { ...item, label: (index === rows.length - 1 ? 'Q' : index + 1) + '  ' + item.label } : item;
     entries.push({ row, index });
     labelColumns = Math.max(labelColumns, stringWidth(row.label));
     if (isHome) detailColumns = Math.max(detailColumns, stringWidth(row.detail ?? ''));
   }
   const available = columns - detailColumns - MENU_COLUMN_GAP;
   const canShowDetails = available >= (isHome ? labelColumns : MINIMUM_DETAIL_COLUMNS);
-  return { entries, labelWidth: canShowDetails ? Math.min(labelColumns, available) : 0 };
+  return { entries, groups, labelWidth: canShowDetails ? Math.min(labelColumns, available) : 0 };
+}
+
+/** 在重绘前同步连续按键产生的输入 */
+function useInputState<T>(initial: T | (() => T)) {
+  const [value, setValue] = useState(initial);
+  const current = useRef(value);
+  function update(next: T) {
+    current.current = next;
+    setValue(next);
+  }
+  return [value, current, update] as const;
 }
 
 /** 处理菜单输入和分页 */
@@ -268,19 +276,14 @@ function Menu({
   const [page, setPage] = useState(selection);
   const rows = page?.rows ?? choices;
   const count = rows.length + (page ? 2 : 0);
-  const [active, setActive] = useState(Math.max(0, Math.min(focus, count - 1)));
-  const activeRef = useRef(active);
-  const move = (index: number) => {
-    activeRef.current = index;
-    setActive(index);
-  };
+  const [active, activeRef, move] = useInputState(Math.max(0, Math.min(focus, count - 1)));
   const [offset, setOffset] = useState(0);
   const layout = useLayout();
   const { width, height, gap } = layout;
   const menuTitle = isHome ? '' : (page?.title ?? title);
   const columns = width - MENU_CURSOR_COLUMNS - (page ? MENU_MARKER_COLUMNS : 0);
   const { name, details } = useMemo(() => wrapMenuTitle(menuTitle, width), [menuTitle, width]);
-  const { entries, labelWidth } = useMemo(() => layoutMenuRows(rows, columns, isHome), [rows, columns, isHome]);
+  const { entries, groups, labelWidth } = useMemo(() => layoutMenuRows(rows, columns, isHome), [rows, columns, isHome]);
 
   // 预留固定操作区
   const actionHeight = page ? 2 + gap : 0;
@@ -294,8 +297,7 @@ function Menu({
   const start = Math.max(0, Math.min(current - Math.floor(visible / 2), entries.length - visible));
   const shown = entries.slice(start, start + visible);
   const indices = shown.flatMap(entry => (entry.index === null ? [] : [entry.index]));
-  const groupCount = entries.length - rows.length;
-  const groupGap = entries.length + groupCount - 1 <= visible ? gap : 0;
+  const groupGap = entries.length + groups.length - 1 <= visible ? gap : 0;
   const shouldScrollList = isListPaged || !detailPages.hasOverflow;
   const toggle = (event: SelectionChange) => {
     if (change) setPage(change(event));
@@ -309,7 +311,12 @@ function Menu({
       done({ kind: 'cancel', index });
     } else if (key.escape) done({ kind: 'cancel', index });
     else if (key.ctrl || key.meta) return;
-    else if (detailPages.hasOverflow && (key.leftArrow || key.rightArrow))
+    else if (isHome && input.toLowerCase() === 'q') done({ kind: 'cancel', index });
+    else if (/^[1-9]$/.test(input)) {
+      const shortcut = Number(input) - 1;
+      if (isHome && shortcut < rows.length - 1) done({ kind: 'confirm', index: shortcut });
+      else if (page && groups[shortcut] !== undefined) move(groups[shortcut]);
+    } else if (detailPages.hasOverflow && (key.leftArrow || key.rightArrow))
       setOffset(previous => detailPages.move(previous, key.leftArrow ? -1 : 1));
     else if (key.pageDown || key.pageUp) {
       const direction = key.pageUp ? -1 : 1;
@@ -333,7 +340,7 @@ function Menu({
       layout={layout}
       title={name}
       homeRows={isHome ? entries.length : 0}
-      footer={formatMenuHints(width, page, active, count, isHome)}
+      footer={formatMenuHints(width, page, active, choices, isHome, groups.length)}
     >
       {details.length > 0 && (
         <Box flexDirection="column" height={page ? detailPages.height : undefined} marginBottom={gap}>
@@ -348,14 +355,7 @@ function Menu({
             </Text>
           </Box>
         ) : (
-          <MenuLine
-            key={index}
-            row={row}
-            choice={page?.rows[index]}
-            isActive={active === index}
-            isHome={isHome}
-            labelWidth={labelWidth}
-          />
+          <MenuLine key={index} row={row} isActive={active === index} isHome={isHome} labelWidth={labelWidth} />
         ),
       )}
       {isListPaged && listRoom > 1 && (
@@ -364,7 +364,10 @@ function Menu({
       {page && (
         <Box flexDirection="column" marginTop={gap}>
           <MenuLine row={{ label: page.submitLabel }} isActive={active === rows.length} />
-          <MenuLine row={{ label: BACK_TO_HOME }} isActive={active === rows.length + 1} />
+          <MenuLine
+            row={{ label: fitHint(width - MENU_CURSOR_COLUMNS, page.backLabel, '返回主菜单') }}
+            isActive={active === rows.length + 1}
+          />
         </Box>
       )}
     </Frame>
@@ -374,18 +377,16 @@ function Menu({
 /** 按列宽排列菜单名称和说明 */
 function MenuLine({
   row,
-  choice,
   isActive,
   isHome = false,
   labelWidth = 0,
 }: Readonly<{
-  row: MenuRow;
-  choice?: SelectionPage['rows'][number] | undefined;
+  row: MenuRow & { readonly checked?: boolean };
   isActive: boolean;
   isHome?: boolean;
   labelWidth?: number;
 }>) {
-  const marker = !choice ? '' : choice.checked ? '[x] ' : '[ ] ';
+  const marker = row.checked === undefined ? '' : row.checked ? '[x] ' : '[ ] ';
   const label = safeText(row.label).replaceAll('\n', ' ');
   const detail = labelWidth > 0 && stringWidth(label) <= labelWidth ? row.detail : undefined;
   const emphasis = isActive ? { color: ACCENT, bold: true } : {};
@@ -418,35 +419,45 @@ function formatMenuHints(
   width: number,
   page: SelectionPage | undefined,
   active: number,
-  count: number,
+  choices: readonly MenuRow[],
   isHome: boolean,
+  groupCount: number,
 ) {
   if (isHome)
     return fitHint(
       width,
+      '1–4 直达  ↑↓ 选择  Enter 确认  Esc 退出',
       '↑↓ 选择  Enter 确认  Esc 退出',
       '↑↓  Enter 确认  Esc 退出',
       '↑↓  Enter  Esc',
       'Enter Esc',
       'Esc',
     );
-  const isLastChoice = active === count - 1;
   if (!page) {
-    const keys = isLastChoice ? 'Enter / Esc 返回' : 'Enter 确认  Esc 返回';
-    if (count === 1) return keys;
-    return fitHint(width, '↑↓ 移动  ' + keys, '↑↓  ' + keys, keys);
+    const back = safeText(choices.at(-1)?.label ?? '返回');
+    const keys = active === choices.length - 1 ? 'Enter / Esc ' + back : 'Enter 确认  Esc ' + back;
+    if (choices.length === 1) return fitHint(width, keys, 'Enter / Esc');
+    return fitHint(width, '↑↓ 移动  ' + keys, '↑↓  ' + keys, keys, '↑↓  Enter  Esc');
   }
   const row = page.rows[active];
   if (!row) {
-    const keys = isLastChoice ? 'P 预览  Enter / Esc 返回' : 'Enter / P 预览  Esc 返回';
+    const keys = active === page.rows.length ? 'Enter / P 预览  Esc 返回主菜单' : 'P 预览  Enter / Esc 返回主菜单';
     return fitHint(width, '↑↓ 移动  ' + keys, keys, 'P 预览  Esc 返回');
   }
   const toggle = row.checked ? '取消勾选' : '勾选';
   const action = row.editable ? '空格 ' + toggle + '  Enter 编辑' : '空格/Enter ' + toggle;
   const all = page.rows.every(row => row.checked) ? 'A 取消全选' : 'A 全选';
-  const keys = 'P 预览  Esc 返回';
+  const keys = 'P 预览  Esc 返回主菜单';
   const compact = row.editable ? '空格切换 Enter 编辑' : action;
-  return fitHint(width, `↑↓ 移动  ${action}  ${all}  ${keys}`, `${action}  ${keys}`, `${compact}  ${keys}`, keys);
+  const jump = groupCount > 1 ? `1–${groupCount} 跳组  ` : '';
+  return fitHint(
+    width,
+    `${jump}↑↓ 移动  ${action}  ${all}  ${keys}`,
+    `↑↓ 移动  ${action}  ${all}  ${keys}`,
+    `${action}  ${keys}`,
+    `${compact}  ${keys}`,
+    keys,
+  );
 }
 
 /** 编辑并校验表单 */
@@ -463,32 +474,24 @@ function InlineForm({
   interrupt: () => void;
   done: (result: Record<string, string> | null) => void;
 }>) {
-  const [values, setValues] = useState<Record<string, string>>(() =>
+  const [values, valuesRef, setValues] = useInputState<Record<string, string>>(() =>
     Object.fromEntries(fields.map(field => [field.key, field.value])),
   );
-  const valuesRef = useRef(values);
-  const cursorRef = useRef(Array.from(fields[0]?.value ?? '').length);
-  const [cursor, setCursor] = useState(cursorRef.current);
-  const position = (next: number) => {
-    cursorRef.current = next;
-    setCursor(next);
-  };
-  const replace = (field: FormField, text: string, next: number) => {
-    valuesRef.current = { ...valuesRef.current, [field.key]: text };
-    setValues(valuesRef.current);
-    position(next);
-    setProblem(null);
-  };
-  const [active, setActive] = useState(0);
-  const activeRef = useRef(active);
+  const [active, activeRef, setActive] = useInputState(0);
+  const [cursor, cursorRef, position] = useInputState(() => Array.from(fields[0]?.value ?? '').length);
   const move = (index: number) => {
-    activeRef.current = index;
     setActive(index);
     position(Array.from(valuesRef.current[fields[index]?.key ?? ''] ?? '').length);
   };
   const [problem, setProblem] = useState<FormProblem>(null);
+  const replace = (field: FormField, text: string, next: number) => {
+    setValues({ ...valuesRef.current, [field.key]: text });
+    position(next);
+    setProblem(null);
+  };
   const layout = useLayout();
-  const labelWidth = Math.max(0, ...fields.map(field => stringWidth(field.label)));
+  const labelWidth = useMemo(() => Math.max(0, ...fields.map(field => stringWidth(field.label))), [fields]);
+  const available = Math.max(1, layout.width - labelWidth - FORM_DECORATION_COLUMNS);
   const append = (text: string) => {
     const field = fields[activeRef.current];
     if (field) {
@@ -502,18 +505,17 @@ function InlineForm({
   useInput((input, key) => {
     const index = activeRef.current;
     const field = fields[index];
-    const characters = Array.from(valuesRef.current[field?.key ?? ''] ?? '');
+    const characters = () => Array.from(valuesRef.current[field?.key ?? ''] ?? '');
     if (key.ctrl && input === 'c') {
       interrupt();
       done(null);
     } else if (key.escape) done(null);
-    else if (key.upArrow) move(Math.max(0, index - 1));
-    else if (key.tab && key.shift) move(Math.max(0, index - 1));
+    else if (key.upArrow || (key.tab && key.shift)) move(Math.max(0, index - 1));
     else if (key.downArrow || key.tab) move(Math.min(fields.length + 1, index + 1));
     else if (field && key.leftArrow) position(Math.max(0, cursorRef.current - 1));
-    else if (field && key.rightArrow) position(Math.min(characters.length, cursorRef.current + 1));
+    else if (field && key.rightArrow) position(Math.min(characters().length, cursorRef.current + 1));
     else if (field && key.home) position(0);
-    else if (field && key.end) position(characters.length);
+    else if (field && key.end) position(characters().length);
     else if (field && key.ctrl && input === 'u') replace(field, '', 0);
     else if (key.return) {
       if (index === fields.length + 1) done(null);
@@ -530,12 +532,11 @@ function InlineForm({
           );
         } else done(valuesRef.current);
       }
-    } else if (key.backspace || key.delete) {
-      if (field) {
-        const next = Math.max(0, cursorRef.current - (key.backspace ? 1 : 0));
-        if (!key.backspace || cursorRef.current > 0) characters.splice(next, 1);
-        replace(field, characters.join(''), next);
-      }
+    } else if (field && (key.backspace || key.delete)) {
+      const next = Math.max(0, cursorRef.current - (key.backspace ? 1 : 0));
+      const text = characters();
+      if (!key.backspace || cursorRef.current > 0) text.splice(next, 1);
+      replace(field, text.join(''), next);
     } else if (!key.ctrl && !key.meta && input) append(input);
   });
   const problemLines = problem
@@ -552,10 +553,9 @@ function InlineForm({
     <Frame layout={layout} title={title} footer={footer}>
       {fields.slice(start, start + visible).map((field, offset) => {
         const index = start + offset;
-        const text = field.secret ? '•'.repeat(Array.from(values[field.key] ?? '').length) : (values[field.key] ?? '');
-        const characters = Array.from(text);
+        const characters = Array.from(values[field.key] ?? '');
+        if (field.secret) characters.fill('•');
         const caret = index === active ? cursor : characters.length;
-        const available = Math.max(1, layout.width - labelWidth - FORM_DECORATION_COLUMNS);
         let from = caret;
         while (from > 0 && stringWidth(characters.slice(from - 1, caret).join('')) < available) from--;
         let to = caret;
@@ -607,8 +607,9 @@ function Waiting({
 }
 
 /** 显示执行进度并响应 Ctrl+C */
-function RunScreen({ view, interrupt }: Readonly<{ view: RunView; interrupt: () => void }>) {
+function RunScreen({ view, stopBatch }: Readonly<{ view: RunView; stopBatch: (() => void) | undefined }>) {
   const [page, setPage] = useState(0);
+  const [stopping, setStopping] = useState(false);
   const layout = useLayout();
   const { width, height } = layout;
   const summary = wrapAnsi(view.summary, width, { hard: true })
@@ -617,12 +618,15 @@ function RunScreen({ view, interrupt }: Readonly<{ view: RunView; interrupt: () 
   const lines = view.rows.flatMap(row => wrapLine(statusLine(row), width));
   const pages = paginate(lines.length, height - summary.length, page);
   useInput((input, key) => {
-    if (key.ctrl && input === 'c') interrupt();
-    else if (key.home || key.end) setPage(key.home ? 0 : pages.last);
+    if (key.ctrl && input === 'c' && stopBatch && !stopping) {
+      setStopping(true);
+      stopBatch();
+    } else if (key.home || key.end) setPage(key.home ? 0 : pages.last);
     else if (key.pageDown || key.pageUp) setPage(previous => pages.move(previous, key.pageUp ? -1 : 1));
   });
+  const footer = !stopBatch ? '复核结束后显示最终结果' : stopping ? '正在停止后续操作，请稍候…' : 'Ctrl+C 停止后续操作';
   return (
-    <Frame layout={layout} title={view.title} footer="Ctrl+C 停止后续操作">
+    <Frame layout={layout} title={view.title} footer={footer}>
       <Text dimColor>{summary.join('\n')}</Text>
       <Report lines={lines} pages={pages} width={width} />
     </Frame>
@@ -725,28 +729,45 @@ function Frame({
 }>) {
   const { width, height, gap } = layout;
   const isHome = homeRows > 0;
-  const canShowLogo = isHome && width >= minimumLogoColumns && height >= homeRows + BRAND.logo.length + gap;
+  // 按菜单剩余行数调整首页标识
+  const spare = height - homeRows;
+  const framed = isHome && spare >= 2;
+  const inset = framed && spare >= 4 ? 1 : 0;
+  const canShowLogo = framed && width >= minimumLogoColumns && spare >= 4 + BRAND.logo.length + gap;
+  const rule = framed && <Text color={ACCENT}>{'═'.repeat(Math.min(BANNER_WIDTH, width))}</Text>;
   const canShowTitle = canShowLogo || width >= compactTitleColumns;
   const color = title.includes('失败') ? 'red' : title.includes('部分完成') ? 'yellow' : ACCENT;
   return (
     <Box flexDirection="column" width={width} marginLeft={1}>
-      {canShowLogo && (
-        <Box flexDirection="column" marginBottom={gap}>
-          {BRAND.logo.map(line => (
-            <Text key={line} color={ACCENT}>
-              {line}
-            </Text>
-          ))}
-        </Box>
-      )}
-      <Text bold={!isHome} wrap="truncate-end">
-        {!canShowLogo && <Text color={ACCENT}>{TITLE_PREFIX}</Text>}
-        {isHome ? (
-          <Text dimColor>{canShowTitle ? HOME_CAPTION : HOME_VERSION}</Text>
-        ) : (
-          <Text color={color}>{title}</Text>
+      {rule}
+      <Box flexDirection="column" marginY={inset}>
+        {canShowLogo && (
+          <Box flexDirection="column" marginBottom={gap}>
+            {BRAND.logo.map(line => (
+              <Text key={line} color={ACCENT}>
+                {line}
+              </Text>
+            ))}
+          </Box>
         )}
-      </Text>
+        <Text bold={!isHome} wrap="truncate-end">
+          {!canShowLogo && <Text color={ACCENT}>{TITLE_PREFIX}</Text>}
+          {isHome ? (
+            canShowTitle ? (
+              <Text bold>
+                {BRAND.title}
+                {'  '}
+                <Text dimColor>{HOME_VERSION}</Text>
+              </Text>
+            ) : (
+              <Text dimColor>{HOME_VERSION}</Text>
+            )
+          ) : (
+            <Text color={color}>{title}</Text>
+          )}
+        </Text>
+      </Box>
+      {rule}
       <Box flexDirection="column" marginY={gap}>
         {children}
       </Box>

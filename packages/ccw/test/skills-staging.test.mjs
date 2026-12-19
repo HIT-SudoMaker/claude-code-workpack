@@ -67,6 +67,7 @@ test('候选获取失败时未改动旧技能或登记', async testContext => {
     throw new Error('skill-source-unavailable');
   };
   const plan = await scenario.plan();
+  assert.equal(plan.items[0].problem, 'skill-source-unavailable');
   assert.match(describePlan(plan), /无法读取技能来源/);
   assert.equal((await scenario.ccw.apply(plan.id)).state, 'failed');
   assert.deepEqual(scenario.state.writes, []);
@@ -175,7 +176,7 @@ test('写入中取消只核验已提交目标，保留旧副本且不派发后�
   scenario.state.replace = undefined;
   scenario.state.writes.length = 0;
   const recovery = await scenario.plan();
-  assert.match(describePlan(recovery), /核对并登记现有技能/);
+  assert.match(describePlan(recovery), /仅补登记来源，保留现有文件/);
   assert.equal((await scenario.ccw.apply(recovery.id)).state, 'done');
   assert.deepEqual(scenario.state.writes, [scenario.target(names[1])]);
   assert.equal(await scenario.manifest(names[1]), names[1] + ' 2');
@@ -190,7 +191,7 @@ test('来源登记失败后重新计划可核对一致的文件，保留不同�
   assert.ok(first.items[0].effects.some(effect => effect.code === 'source-metadata-unavailable'));
   scenario.faults.editJson.delete(scenario.records);
   const plan = await scenario.plan(member);
-  assert.match(describePlan(plan), /核对并登记现有技能/);
+  assert.match(describePlan(plan), /仅补登记来源，保留现有文件/);
   scenario.state.writes.length = 0;
   assert.equal((await scenario.ccw.apply(plan.id)).state, 'done');
   assert.deepEqual(scenario.state.writes, []);

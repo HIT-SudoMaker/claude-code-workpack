@@ -1,10 +1,9 @@
-import type { Change } from './model.js';
 import { step, sequence } from './work.js';
 import { confirmation, transition } from './transition.js';
 import { knownTitle } from './management-catalog.js';
 import { isObject } from './machine.js';
 import { json, object, success } from './model.js';
-import type { Context, Domain, Item, Prepared, Selection, Json, ClaudeCommand } from './model.js';
+import type { Change, Context, Domain, Item, Prepared, Selection, Json, ClaudeCommand } from './model.js';
 import { applyFrozenJson, jsonField, jsonFingerprint as digest } from './frozen-json.js';
 
 interface OrderedField {
@@ -138,29 +137,21 @@ async function prepareSettings(
   const changes: Record<string, unknown> = {};
   const preferences: Record<string, unknown> = {};
   if (shouldLogIn && !loginCommand) throw new Error('claude-not-installed');
-  const shouldControlHelper = selection.action === 'detach' || fields.mode === 'official' || fields.mode === 'api';
-  if (selection.action === 'detach' || fields.mode === 'official') {
-    for (const key of connectionKeys) changes[key] = undefined;
-  }
+  const shouldDisconnect = selection.action === 'detach' || fields.mode === 'official';
+  if (shouldDisconnect) for (const key of connectionKeys) changes[key] = undefined;
   if (fields.mode === 'api') {
-    const selectedCredential = fields.auth === 'token' ? 'token' : 'key';
-    let base = fields.baseUrl?.trim();
-    let credential = fields.secret?.trim();
-    for (const [key, field] of envFields) {
-      const value = env[key];
-      if (typeof value !== 'string') continue;
-      if (field.role === 'base') base ??= value.trim();
-      if (field.role === selectedCredential) credential ||= value;
-    }
+    const auth = fields.auth === 'token' ? 'token' : 'key';
+    const current = readApiFields(env);
+    const base = (fields.baseUrl ?? current.base)?.trim();
+    const credential = fields.secret?.trim() || current[auth];
     const problem = apiConfigurationProblem(base, Boolean(credential?.trim()));
     if (problem) throw new Error(problem);
     for (const [key, field] of envFields) {
       if (field.role === 'base') changes[key] = base;
-      if (field.role === 'key' || field.role === 'token')
-        changes[key] = field.role === selectedCredential ? credential : undefined;
+      if (field.role === 'key' || field.role === 'token') changes[key] = field.role === auth ? credential : undefined;
     }
   }
-  if (shouldControlHelper) for (const key of helperKeys) preferences[key] = undefined;
+  if (shouldDisconnect || fields.mode === 'api') for (const key of helperKeys) preferences[key] = undefined;
   for (const [key, field] of envFields)
     if (field.role === 'model' && fields[field.modelField.key] !== undefined)
       changes[key] = fields[field.modelField.key]?.trim() || undefined;
@@ -243,38 +234,29 @@ function previewSetting(path: readonly string[], mode: SettingsPatch['mode'], be
   };
 }
 
+/** 提取本地连接的字符串字段 */
+function readApiFields(env: Readonly<Record<string, unknown>>) {
+  const fields: { base?: string; key?: string; token?: string } = {};
+  for (const [key, { role }] of envFields) {
+    const value = env[key];
+    if (typeof value === 'string' && (role === 'base' || role === 'key' || role === 'token')) fields[role] = value;
+  }
+  return fields;
+}
+
 /** 读取模型与偏好并隐藏凭据 */
 async function inspectSettings(ctx: Context): Promise<Item> {
   const settings = await json(ctx.machine, ctx.settingsFile);
   const env = object(settings.env);
-  const hasApiConfiguration = envFields.some(
-    ([key, field]) => ['base', 'key', 'token'].includes(field.role) && typeof env[key] === 'string',
-  );
-  const values: Record<string, string> = {};
-  if (hasApiConfiguration || Object.keys(settings).length > 0) values.mode = hasApiConfiguration ? 'api' : 'official';
-  // 从设置推断认证方式
-  values.auth = envFields.some(
-    ([key, field]) => field.role === 'token' && typeof env[key] === 'string' && env[key].trim() !== '',
-  )
-    ? 'token'
-    : 'key';
-  for (const [key, field] of envFields) {
-    const value = env[key];
-    if (typeof value === 'string') {
-      if (field.role === 'base') values.baseUrl = value;
-      if (field.role === 'model') values[field.modelField.key] = value;
-    }
-  }
+  const api = readApiFields(env);
+  const hasApiConfiguration = Object.keys(api).length > 0;
+  const values: Record<string, string> = { auth: api.token?.trim() ? 'token' : 'key' };
+  if (hasApiConfiguration || Object.keys(settings).length) values.mode = hasApiConfiguration ? 'api' : 'official';
+  if (api.base && parseApiBase(api.base)) values.baseUrl = api.base;
+  for (const [key, field] of envFields)
+    if (field.role === 'model' && typeof env[key] === 'string') values[field.modelField.key] = env[key];
   for (const [key, field] of rootFields)
     if (field.role === 'preference' && typeof settings[key] === 'string') values[key] = settings[key];
-  if (values.baseUrl !== undefined) {
-    try {
-      const url = new URL(values.baseUrl);
-      if (url.username || url.password || url.search || url.hash) delete values.baseUrl;
-    } catch {
-      delete values.baseUrl;
-    }
-  }
   return {
     id: 'settings',
     title: knownTitle('settings'),
@@ -282,9 +264,7 @@ async function inspectSettings(ctx: Context): Promise<Item> {
     canInstall: true,
     location: ctx.settingsFile,
     values,
-    hasCredential: envFields.some(
-      ([key, field]) => field.role === values.auth && typeof env[key] === 'string' && env[key].trim() !== '',
-    ),
+    hasCredential: Boolean(api.token?.trim() || api.key?.trim()),
     facts: [{ code: hasApiConfiguration ? 'api-configured' : 'official-connection' }],
     canUninstall: hasConnection(settings, env),
   };
@@ -374,15 +354,16 @@ function loginWork(claude: ClaudeCommand): Prepared {
 
 /** 按有效地址检查网关兼容设置 */
 function hasCustomBase(env: Readonly<Record<string, unknown>>) {
-  return envFields.some(([key, field]) => {
-    const base = env[key];
-    return (
-      field.role === 'base' &&
-      typeof base === 'string' &&
-      apiConfigurationProblem(base, true) === null &&
-      new URL(base).hostname !== 'api.anthropic.com'
-    );
-  });
+  const base = parseApiBase(env.ANTHROPIC_BASE_URL);
+  return base !== undefined && base.hostname !== 'api.anthropic.com';
+}
+
+/** 解析不含凭据、查询或片段的 HTTP 地址 */
+function parseApiBase(value: unknown) {
+  if (typeof value !== 'string') return;
+  const url = URL.parse(value.trim());
+  if (!url || url.username || url.password || url.search || url.hash) return;
+  if (url.protocol === 'https:' || url.protocol === 'http:') return url;
 }
 
 /** 重排配置字段并保留未知键顺序 */
@@ -417,12 +398,6 @@ function jsonValue(value: unknown): Json {
 /** 校验 API 地址和凭据 */
 export function apiConfigurationProblem(baseUrl: string | undefined, hasCredential: boolean): string | null {
   if (!baseUrl?.trim()) return hasCredential ? 'base-url-required' : 'api-fields-required';
-  try {
-    const url = new URL(baseUrl.trim());
-    if (!['http:', 'https:'].includes(url.protocol) || url.password || url.username || url.search || url.hash)
-      return 'invalid-base-url';
-  } catch {
-    return 'invalid-base-url';
-  }
+  if (!parseApiBase(baseUrl)) return 'invalid-base-url';
   return hasCredential ? null : 'credential-required';
 }

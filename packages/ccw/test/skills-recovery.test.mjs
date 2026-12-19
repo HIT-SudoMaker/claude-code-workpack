@@ -190,7 +190,7 @@ for (const change of ['目标内容', '链接指向', '同源锁', '登记', '�
     assert.deepEqual(run.events, ['stage']);
   });
 
-test('同版受管技能先移出再安装，缺登记的同内容目录仅补记', async testContext => {
+test('内容一致时跳过受管技能，仅补记缺少的登记，再次预览和执行均不写入', async testContext => {
   const run = await scenario(testContext);
   assert.equal((await run.install()).state, 'done');
   const records = await run.read(run.records);
@@ -200,11 +200,35 @@ test('同版受管技能先移出再安装，缺登记的同内容目录仅补�
   const plan = await run.plan();
   const changes = plan.items[0].changes;
   assert.deepEqual(paths(changes, 'skill-preview-confirm'), [names[0]]);
-  assert.deepEqual(paths(changes, 'skill-preview-replace'), [names[1]]);
-  assert.equal(paths(changes, 'skill-recovery-location').length, 1);
+  assert.deepEqual(paths(changes, 'skill-preview-current'), [names[1]]);
+  assert.equal(paths(changes, 'skill-recovery-location').length, 0);
   assert.equal((await run.ccw.apply(plan.id)).state, 'done');
-  assert.deepEqual(run.events, ['stage', names[1], 'record', 'cleanup']);
+  assert.deepEqual(run.events, ['stage', 'record']);
   assert.ok((await run.read(run.records))[run.entry]);
+  run.events.length = 0;
+  const again = await run.plan();
+  assert.deepEqual(paths(again.items[0].changes, 'skill-preview-current'), names);
+  assert.equal((await run.ccw.apply(again.id)).state, 'done');
+  assert.deepEqual(run.events, ['stage']);
+  const stale = await run.plan();
+  await run.write(path.join(run.entry, 'local'), 'edited');
+  assert.equal((await run.ccw.apply(stale.id)).state, 'failed');
+  assert.deepEqual(run.events, ['stage', 'stage']);
+});
+
+test('上游提交变化但文件相同只更新登记，不替换文件', async testContext => {
+  const run = await scenario(testContext);
+  await run.install();
+  const records = await run.read(run.records);
+  for (const record of Object.values(records)) record.revision = 'a'.repeat(40);
+  await run.json(run.records, records);
+  run.events.length = 0;
+  const plan = await run.plan();
+  assert.equal(plan.items[0].action, 'register');
+  assert.deepEqual(paths(plan.items[0].changes, 'skill-preview-confirm'), names);
+  assert.equal((await run.ccw.apply(plan.id)).state, 'done');
+  assert.deepEqual(run.events, ['stage', 'record']);
+  for (const record of Object.values(await run.read(run.records))) assert.equal(record.revision, revision);
 });
 
 test('最后一个候选缺失时首个旧入口与登记均未移动', async testContext => {

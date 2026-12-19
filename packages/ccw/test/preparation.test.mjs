@@ -5,6 +5,7 @@ import { test } from 'node:test';
 
 import { createTestEnvironment, exists, ok } from './test-environment.mjs';
 import { createSkillSourceFixture } from './skill-source-fixture.mjs';
+import { describePreparation } from '../dist/render.js';
 
 const revision = 'a'.repeat(40);
 const CANCELLATION_TIMEOUT_MS = 150;
@@ -100,6 +101,11 @@ test('准备技能：报告获取步骤', async testContext => {
     ['inspect', 'metadata', 'source'],
   );
   assert.ok(events.every(event => event.id === 'skill-set:ssre2'));
+  assert.deepEqual(events.map(describePreparation), [
+    '正在检查 · SSRE2',
+    '正在查询版本 · SSRE2',
+    '正在获取技能文件 · SSRE2',
+  ]);
   assert.equal(await exists(path.join(home, '.claude')), false);
 });
 
@@ -143,12 +149,12 @@ test('并行准备：限制两项并保留进度归属和结果顺序', { timeou
     plan.items.map(item => item.problem),
     [null, null, null],
   );
-  assert.equal(events.filter(event => event.stage === 'metadata').length, ids.length - 1);
+  assert.equal(events.filter(event => event.stage === 'metadata').length, 1);
   for (const item of plan.items) {
     const own = events.filter(event => event.id === item.id);
     assert.deepEqual(
       own.map(event => event.stage),
-      item.id === 'skill:amirc-research' ? ['inspect', 'source'] : ['inspect', 'metadata', 'source'],
+      item.id === 'skill-set:ssre2' ? ['inspect', 'metadata', 'source'] : ['inspect', 'source'],
     );
     assert.ok(own.every(event => event.title === item.title));
   }
@@ -281,7 +287,7 @@ test('取消并行准备：等待在途工作结束并停止后续项', async te
   let active = 0;
   testContext.after(() => controller.abort());
   const { ccw } = await createPreparationScenario(testContext, {
-    async execute(_file, _args, options) {
+    async skillSource(_request, options) {
       active++;
       if (++calls === 2) entered.resolve();
       try {

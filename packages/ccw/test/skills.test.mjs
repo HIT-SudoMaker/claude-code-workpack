@@ -3,27 +3,24 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { test } from 'node:test';
-import { createTestEnvironment, exists, ok, releaseContract, revision } from './test-environment.mjs';
+import { assertReadyPlan, createTestEnvironment, exists, ok, releaseContract, revision } from './test-environment.mjs';
 import { createSkillSourceFixture } from './skill-source-fixture.mjs';
-import { describeInspection, describePlan } from '../dist/render.js';
+import {
+  createRunPresentation,
+  describeInspection,
+  describePlan,
+  describeRun,
+  skillInspectionAction,
+} from '../dist/render.js';
 import { createMachine } from '../dist/machine.js';
-import { createCcw } from '../dist/ccw.js';
 import { readSkillSources } from '../dist/skill-files.js';
 
-for (const problem of ['cancelled', 'inspection-timeout', 'verification-timeout'])
-  test(`读取技能来源时保留 ${problem}`, async () => {
-    await assert.rejects(
-      readSkillSources({
-        storage: 'unused',
-        machine: {
-          read: async () => {
-            throw new Error(problem);
-          },
-        },
-      }),
-      { message: problem },
-    );
-  });
+test('读取技能来源保留取消和超时原因', async () => {
+  for (const message of ['cancelled', 'inspection-timeout', 'verification-timeout']) {
+    const machine = { read: () => Promise.reject(new Error(message)) };
+    await assert.rejects(readSkillSources({ storage: 'unused', machine }), { message });
+  }
+});
 
 /** 验证隔离目录中的技能安装 */
 async function createSkillsScenario(testContext) {
@@ -39,17 +36,16 @@ async function createSkillsScenario(testContext) {
     },
   });
   const ccw = workspace.ccw(machine);
+  const planSkill = id => ccw.plan({ task: 'install', selected: [{ id }] });
   const apply = async (selected, task = 'install') => {
     const plan = await ccw.plan({ task, selected: selected.map(id => ({ id })) });
-    assert.ok(
-      plan.items.every(item => item.problem === null),
-      JSON.stringify(plan),
-    );
+    assertReadyPlan(plan, selected);
     return ccw.apply(plan.id);
   };
   return {
     ...workspace,
     ...fixture,
+    planSkill,
     machine,
     ccw,
     apply,
@@ -58,7 +54,58 @@ async function createSkillsScenario(testContext) {
   };
 }
 
-test('固定套件拒绝单项，明确选齐两项归并为一次安装', async testContext => {
+for (const reason of ['cancelled', 'verification-timeout', 'EACCES']) {
+  test(`移出技能后来源登记读取发生 ${reason}，保留移动结果和原因`, async testContext => {
+    const scenario = await createSkillsScenario(testContext);
+    assert.equal((await scenario.apply(['skill-set:ssre2'])).state, 'done');
+    const { ccw, machine, records, claudeRoot } = scenario;
+    const ids = ['skill:ssre2-design'];
+    if (reason === 'cancelled') ids.push('skill:ssre2-review');
+    const plan = await ccw.plan({ task: 'uninstall', selected: ids.map(id => ({ id })) });
+    assertReadyPlan(plan, ids);
+
+    // 中断移出入口或清除登记后的首次来源读取
+    const write = testContext.mock.method(machine, reason === 'verification-timeout' ? 'editJson' : 'removeTree');
+    const controller = new AbortController();
+    const pending = Promise.withResolvers();
+    const interrupt = testContext.mock.fn(async () => {
+      if (reason !== 'cancelled') throw new Error(reason);
+      controller.abort();
+      return pending.promise;
+    });
+    const { read } = machine;
+    testContext.mock.method(machine, 'read', file => {
+      if (file === records && write.mock.callCount() > 0 && interrupt.mock.callCount() === 0) return interrupt();
+      return read(file);
+    });
+
+    const progress = [];
+    const result = await ccw.apply(plan.id, controller.signal, event => {
+      if (event.id === ids[0] && event.result) progress.push(event.result);
+    });
+    pending.resolve(null);
+    const item = result.items[0];
+    assert.equal(interrupt.mock.callCount(), 1);
+    assert.deepEqual(progress, [item, item]);
+    assert.ok(item.effects.some(effect => effect.code === 'entry-disabled'));
+    assert.equal(await exists(path.join(claudeRoot, 'skills/ssre2-design')), false);
+    assert.equal(await exists(path.join(claudeRoot, 'skills/ssre2-review')), true);
+    const report = describeRun(createRunPresentation(plan, 'uninstall').result(result));
+    assert.match(report, /已移出，原内容保留在/);
+    if (reason === 'EACCES') {
+      assert.equal(item.state, 'done');
+      assert.match(report, /无法读取或保存来源记录/);
+    } else {
+      assert.equal(item.state, 'partial');
+      assert.equal(result.state, reason === 'cancelled' ? 'cancelled' : 'partial');
+      assert.ok(item.effects.some(effect => effect.code === reason));
+      assert.match(report, reason === 'cancelled' ? /停止后续操作/ : /核验超时/);
+      assert.doesNotMatch(report, /无法读取或保存来源记录/);
+    }
+  });
+}
+
+test('兼容按名称选择 SSRE2 的请求，选齐已知成员才合并为一次套件安装', async testContext => {
   const scenario = await createSkillsScenario(testContext);
   const selected = ['ssre2-review', 'ssre2-design'].map(name => ({ id: 'skill:' + name }));
   for (const pick of selected) {
@@ -72,12 +119,9 @@ test('固定套件拒绝单项，明确选齐两项归并为一次安装', async
     ['skill-set:ssre2'],
   );
   assert.equal((await scenario.ccw.apply(plan.id)).state, 'done');
-  assert.equal(scenario.state.requests.length, 1);
-  assert.ok(
-    scenario.state.requests.every(
-      request =>
-        request.address === 'https://github.com/HIT-SudoMaker/ssre2-skills/tree/' + revision + '/.agents/skills',
-    ),
+  assert.deepEqual(
+    scenario.state.requests.map(request => request.address),
+    ['https://github.com/HIT-SudoMaker/ssre2-skills/tree/' + revision + '/.agents/skills'],
   );
 });
 
@@ -95,83 +139,106 @@ test('真实来源进程一次暂存本地目录的全部技能', async testCont
   for (const files of snapshot.payloads.values()) assert.ok(files.some(file => file.path === 'SKILL.md'));
 });
 
-test('Matt 默认安装所有成员，保留资源文件，无需 npm exec', async testContext => {
+test('Matt 预览直接暂存整仓，执行复用已确认的文件和提交', async testContext => {
   const scenario = await createSkillsScenario(testContext);
-  await scenario.apply(['skill-set:mattpocock']);
+  await scenario.ccw.inspect();
+  assert.deepEqual(scenario.state.requests, []);
+  const plan = await scenario.planSkill('skill-set:mattpocock');
+  assert.match(describePlan(plan), /3 个技能/);
+  assert.deepEqual(scenario.state.requests, [{ address: 'https://github.com/mattpocock/skills' }]);
+  scenario.state.failSource = true;
+  assert.equal((await scenario.ccw.apply(plan.id)).state, 'done');
   const root = path.join(scenario.claudeRoot, 'skills');
   assert.deepEqual((await fs.readdir(root)).sort(), ['code-review', 'setup-pre-commit', 'tdd']);
   assert.deepEqual(await fs.readFile(path.join(root, 'tdd/assets/icon.bin')), Buffer.from([0, 128, 255]));
   assert.equal(scenario.state.requests.length, 1);
-  const [staged] = scenario.state.requests;
-  assert.equal(staged.address, 'https://github.com/mattpocock/skills/tree/' + revision);
-  assert.ok(!('selected' in staged));
+  assert.ok(!scenario.calls.some(call => call.kind === 'execute'));
   assert.equal((await scenario.read(scenario.records))[path.join(root, 'tdd')].revision, revision);
   assert.ok(!scenario.calls.some(call => call.kind === 'npm' && call.args[0] === 'exec'));
 });
 
-test('安装页不读取已装技能和登记，不查询上游', async testContext => {
+test('Matt 暂存无法确定提交时不写入技能', async testContext => {
   const scenario = await createSkillsScenario(testContext);
-  const root = path.join(scenario.claudeRoot, 'skills');
-  await scenario.write(path.join(root, 'tdd/SKILL.md'), 'local');
-  const reads = [];
   const ccw = scenario.createCcw({
     ...scenario.machine,
-    read: async file => {
-      reads.push(file);
-      return scenario.machine.read(file);
-    },
-    readEntryKind: async file => {
-      reads.push(file);
-      return scenario.machine.readEntryKind(file);
-    },
-    entries: async directory => {
-      reads.push(directory);
-      return scenario.machine.entries(directory);
-    },
+    skillSource: async request => ({ ...(await scenario.machine.skillSource(request)), revision: undefined }),
   });
-  const view = await ccw.inspect(undefined, 'install');
-  assert.deepEqual(
-    view.items.filter(item => item.kind === 'skill').map(item => item.id),
-    ['skill:amirc-research', 'skill-set:mattpocock', 'skill-set:ssre2'],
-  );
-  assert.ok(!reads.some(file => file === scenario.records || file === root || file.startsWith(path.join(root, 'tdd'))));
-  assert.deepEqual(scenario.state.requests, []);
+  const plan = await ccw.plan({ task: 'install', selected: [{ id: 'skill-set:mattpocock' }] });
+  assert.equal(plan.items[0].problem, 'source-version-unavailable');
+  assert.equal((await ccw.apply(plan.id)).state, 'failed');
+  assert.equal(await exists(path.join(scenario.claudeRoot, 'skills')), false);
 });
 
-test('预览一次暂存全套，执行复用已确认的文件', async testContext => {
+test('混选独立技能与套件时预览统计全部技能，排除受阻项', async testContext => {
   const scenario = await createSkillsScenario(testContext);
-  await scenario.ccw.inspect();
-  assert.deepEqual(scenario.state.requests, []);
-  const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'skill-set:mattpocock' }] });
-  assert.equal(scenario.state.requests.length, 1);
-  assert.match(describePlan(plan), /3 个技能/);
-  scenario.state.failSource = true;
-  assert.equal((await scenario.ccw.apply(plan.id)).state, 'done');
-  assert.equal(scenario.state.requests.length, 1);
-  assert.deepEqual((await fs.readdir(path.join(scenario.claudeRoot, 'skills'))).sort(), [
-    'code-review',
-    'setup-pre-commit',
-    'tdd',
-  ]);
+  const selected = ['skill:amirc-research', 'skill-set:mattpocock', 'skill:unknown'].map(id => ({ id }));
+  const plan = await scenario.ccw.plan({ task: 'install', selected });
+  assert.equal(plan.items[2].problem, 'not-in-update-catalog');
+  for (const details of [false, true]) {
+    const text = describePlan(plan, details);
+    assert.match(text, /共 4 个技能（含 1 套）/);
+    assert.match(text, /安装 +AMIRC\n/);
+    assert.match(text, /安装 +Matt Pocock\n/);
+    assert.match(text, /仅执行可用项目/);
+    assert.doesNotMatch(text, /安装全部技能/);
+  }
 });
 
-for (const damaged of ['broken', 'empty', 'missing'])
-  test('Matt 检查识别无效链接 ' + damaged, async testContext => {
-    const scenario = await createSkillsScenario(testContext);
-    const name = 'setup-pre-commit';
-    const entry = path.join(scenario.claudeRoot, 'skills', name);
+test('整套仅补登记时，预览明确保留本地文件', async testContext => {
+  const scenario = await createSkillsScenario(testContext);
+  await scenario.apply(['skill-set:mattpocock']);
+  await scenario.json(scenario.records, {});
+  const plan = await scenario.planSkill('skill-set:mattpocock');
+  for (const details of [false, true]) {
+    const text = describePlan(plan, details);
+    assert.match(text, /补登记 +Matt Pocock/);
+    assert.match(text, /保留.*文件/);
+    assert.doesNotMatch(text, /安装全部技能|更新 +Matt Pocock/);
+  }
+});
+
+test('SSRE2 区分登记、文件核验和本地改动，检查不访问来源', async testContext => {
+  const scenario = await createSkillsScenario(testContext);
+  const id = 'skill-set:ssre2';
+  await scenario.apply([id]);
+  const inspect = async () => describeInspection(await scenario.ccw.inspect());
+  const okText = await inspect();
+  assert.match(okText, /ssre2-review\s*：已核验 · 0123456789ab/);
+  const directory = path.join(scenario.claudeRoot, 'skills', 'ssre2-review');
+  await fs.unlink(path.join(directory, 'assets/icon.bin'));
+  const changed = await inspect();
+  assert.match(changed, /ssre2-review\s*：内容有变化/);
+  assert.match(changed, /SSRE2\s*：.*内容有变化/);
+  await scenario.json(scenario.records, {});
+  const external = await inspect();
+  assert.match(external, /SSRE2\s*：.*未登记/);
+  assert.doesNotMatch(external, /SSRE2\s*：未安装/);
+  assert.equal(scenario.state.requests.length, 1);
+  const suite = (await scenario.ccw.inspect()).items.find(item => item.id === id);
+  assert.equal(suite.canUninstall, false);
+  const blocked = await scenario.planSkill(id);
+  assert.equal(blocked.items[0].problem, 'local-edits-preserved');
+  assert.match(describePlan(blocked), /核对本地修改.*移除程序.*单个技能/);
+});
+
+test('一次检查识别无效链接、空清单与缺失清单', async testContext => {
+  const scenario = await createSkillsScenario(testContext);
+  const records = {};
+  const root = path.join(scenario.claudeRoot, 'skills');
+  await fs.mkdir(root, { recursive: true });
+  for (const name of ['broken', 'empty', 'missing']) {
+    const entry = path.join(root, name);
     const shared = path.join(scenario.home, '.agents', 'skills', name);
-    await fs.mkdir(path.dirname(entry), { recursive: true });
-    await fs.mkdir(shared, { recursive: true });
+    if (name !== 'broken') await fs.mkdir(shared, { recursive: true });
+    if (name === 'empty') await scenario.write(path.join(shared, 'SKILL.md'), '  \n');
     await fs.symlink(shared, entry, process.platform === 'win32' ? 'junction' : 'dir');
-    if (damaged === 'broken') await fs.rmdir(shared);
-    if (damaged === 'empty') await scenario.write(path.join(shared, 'SKILL.md'), '  \n');
-    await scenario.json(scenario.records, {
-      [entry]: { repository: 'https://github.com/mattpocock/skills', revision, stamp: 'old' },
-    });
-    const view = await scenario.ccw.inspect();
-    assert.equal(view.items.find(item => item.id === 'skill:' + name).problem, 'skill-entry-missing');
-  });
+    records[entry] = { repository: 'https://github.com/mattpocock/skills', revision, stamp: 'old' };
+  }
+  await scenario.json(scenario.records, records);
+  const view = await scenario.ccw.inspect();
+  for (const name of ['broken', 'empty', 'missing'])
+    assert.equal(view.items.find(item => item.id === 'skill:' + name).problem, 'skill-entry-missing', name);
+});
 
 test('拒绝旧分组请求，避免静默扩大安装范围', async testContext => {
   const scenario = await createSkillsScenario(testContext);
@@ -199,12 +266,17 @@ test('SSRE2 按实际来源安装所有技能，不要求固定成员', async te
   assert.equal(await fs.readFile(path.join(root, 'officecli/SKILL.md'), 'utf8'), 'version-matched OfficeCLI');
   for (const member of scenario.state.names.ssre2)
     assert.match(await fs.readFile(path.join(root, member, 'SKILL.md'), 'utf8'), /second/);
+  const inspectSuite = async () => (await scenario.ccw.inspect()).items.find(item => item.id === id);
+  assert.equal(skillInspectionAction(await inspectSuite()).label, '检查更新 · SSRE2');
+  assert.equal((await scenario.planSkill(id)).items[0].action, 'keep');
+  await fs.rename(path.join(root, 'new-skill'), path.join(root, '.moved'));
+  assert.equal(skillInspectionAction(await inspectSuite()).label, '核对来源 · SSRE2');
 });
 
 test('套件状态与计划使用相同的登记归属，同名来源冲突仍可单项移出', async testContext => {
   const scenario = await createSkillsScenario(testContext);
   scenario.state.names.mattpocock.push('ssre2-review');
-  const collision = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'skill-set:mattpocock' }] });
+  const collision = await scenario.planSkill('skill-set:mattpocock');
   assert.equal(collision.items[0].problem, 'integration-source-conflict');
   const directory = path.join(scenario.claudeRoot, 'skills', 'ssre2-review');
   await scenario.write(path.join(directory, 'SKILL.md'), 'existing skill');
@@ -228,50 +300,45 @@ test('套件状态与计划使用相同的登记归属，同名来源冲突仍�
 test('套件状态按实际文件确认，删除后的旧来源记录不代表已安装', async testContext => {
   const scenario = await createSkillsScenario(testContext);
   const empty = await scenario.ccw.inspect();
-  assert.match(describeInspection(empty), /Matt Pocock\/Skills\s*：未安装/);
+  assert.match(describeInspection(empty), /Matt Pocock\s*：未安装/);
   await scenario.apply(['skill-set:mattpocock']);
   const installed = await scenario.ccw.inspect();
-  assert.doesNotMatch(describeInspection(installed), /Matt Pocock\/Skills\s*：/);
+  assert.doesNotMatch(describeInspection(installed), /Matt Pocock\s*：/);
   assert.equal(installed.items.find(item => item.id === 'skill-set:mattpocock').canUninstall, true);
   await fs.rm(path.join(scenario.claudeRoot, 'skills'), { recursive: true });
   const removed = await scenario.ccw.inspect();
   const suite = removed.items.find(item => item.id === 'skill-set:mattpocock');
   assert.equal(suite.canUninstall, false);
   assert.deepEqual(suite.facts, [{ code: 'not-installed' }]);
-  assert.match(describeInspection(removed), /Matt Pocock\/Skills\s*：未安装/);
+  assert.match(describeInspection(removed), /Matt Pocock\s*：未安装/);
 });
 
-for (const damage of ['missing', 'empty', 'unreadable'])
-  test(`技能状态检查入口文件并隔离单项错误：${damage}`, async testContext => {
-    const scenario = await createSkillsScenario(testContext);
-    await scenario.apply(['skill-set:mattpocock', 'skill-set:ssre2']);
-    const file = path.join(scenario.claudeRoot, 'skills/tdd/SKILL.md');
-    if (damage === 'missing') await fs.unlink(file);
-    if (damage === 'empty') await scenario.write(file, '  \n');
-    const machine = {
-      ...scenario.machine,
-      read: async target => {
-        if (target === file && damage === 'unreadable') throw Object.assign(new Error('fixture'), { code: 'EACCES' });
-        return scenario.machine.read(target);
-      },
-    };
-    const view = await createCcw({
-      machine,
-      home: scenario.home,
-      claudeRoot: scenario.claudeRoot,
-      cclineRoot: scenario.cclineRoot,
-      platform: process.platform,
-    }).inspect();
-    const broken = view.items.find(item => item.id === 'skill:tdd');
-    assert.equal(broken.problem, damage === 'unreadable' ? 'EACCES' : 'skill-entry-missing');
-    assert.ok(!broken.facts.some(fact => fact.code === 'entry-exists'));
-    assert.ok(
-      view.items.find(item => item.id === 'skill:code-review').facts.some(fact => fact.code === 'entry-exists'),
-    );
-    assert.equal(view.items.find(item => item.id === 'skill-set:ssre2').problem, undefined);
-    assert.equal(view.items.find(item => item.id === 'skill-set:mattpocock').problem, broken.problem);
-    assert.match(describeInspection(view), /Matt Pocock\/Skills\s*：/);
+test('同批检查隔离缺失、空白和不可读的技能入口，保留其他成员和套件状态', async testContext => {
+  const scenario = await createSkillsScenario(testContext);
+  scenario.state.names.mattpocock.push('unreadable');
+  await scenario.apply(['skill-set:mattpocock', 'skill-set:ssre2']);
+  const manifest = name => path.join(scenario.claudeRoot, 'skills', name, 'SKILL.md');
+  await fs.unlink(manifest('tdd'));
+  await scenario.write(manifest('setup-pre-commit'), '  \n');
+  const ccw = scenario.createCcw({
+    ...scenario.machine,
+    read: async file => {
+      if (file === manifest('unreadable')) throw Object.assign(new Error('fixture'), { code: 'EACCES' });
+      return scenario.machine.read(file);
+    },
   });
+  const view = await ccw.inspect();
+  const find = id => view.items.find(item => item.id === id);
+  for (const name of ['tdd', 'setup-pre-commit', 'unreadable']) {
+    const broken = find('skill:' + name);
+    assert.equal(broken.problem, name === 'unreadable' ? 'EACCES' : 'skill-entry-missing', name);
+    assert.ok(!broken.facts.some(fact => fact.code === 'entry-exists'), name);
+  }
+  assert.ok(find('skill:code-review').facts.some(fact => fact.code === 'entry-exists'));
+  assert.equal(find('skill-set:ssre2').problem, undefined);
+  assert.equal(find('skill-set:mattpocock').problem, 'skill-entry-missing');
+  assert.match(describeInspection(view), /Matt Pocock\s*：/);
+});
 
 test('Matt 更新全部当前成员，保留已退出来源的本地技能和记录', async testContext => {
   const scenario = await createSkillsScenario(testContext);
@@ -298,20 +365,10 @@ test('Matt 来源为空时保留已有技能，停止安装', async testContext 
   const root = path.join(scenario.claudeRoot, 'skills');
   const before = await scenario.machine.treeStamp(root);
   scenario.state.names.mattpocock = [];
-  const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'skill-set:mattpocock' }] });
+  const plan = await scenario.planSkill('skill-set:mattpocock');
   assert.equal(plan.items[0].problem, 'skill-selection-invalid');
   await scenario.ccw.apply(plan.id);
   assert.equal(await scenario.machine.treeStamp(root), before);
-});
-
-test('来源读取失败时，旧技能不先清空', async testContext => {
-  const scenario = await createSkillsScenario(testContext);
-  await scenario.apply(['skill-set:mattpocock']);
-  const before = await scenario.machine.treeStamp(path.join(scenario.claudeRoot, 'skills'));
-  scenario.state.failSource = true;
-  const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'skill-set:mattpocock' }] });
-  assert.equal(plan.items[0].problem, 'skill-source-unavailable');
-  assert.equal(await scenario.machine.treeStamp(path.join(scenario.claudeRoot, 'skills')), before);
 });
 
 for (const owned of [false, true])
@@ -320,7 +377,7 @@ for (const owned of [false, true])
     if (owned) await scenario.apply(['skill-set:mattpocock']);
     const file = path.join(scenario.claudeRoot, 'skills/tdd/SKILL.md');
     await scenario.write(file, 'user content');
-    const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'skill-set:mattpocock' }] });
+    const plan = await scenario.planSkill('skill-set:mattpocock');
     assert.equal(plan.items[0].problem, 'local-edits-preserved');
     await scenario.ccw.apply(plan.id);
     assert.equal(await fs.readFile(file, 'utf8'), 'user content');
@@ -346,28 +403,23 @@ test('旧链接入口刷新为拷贝，共享目标保持原样', async testCont
 });
 
 test('首次安装 Skill：预览后来源记录漂移时不写入文件', async testContext => {
-  const workspace = await createTestEnvironment(testContext);
-  const directory = path.join(workspace.claudeRoot, 'skills/ssre2-design');
-  const sources = path.join(workspace.home, '.ccw/sources.json');
-  const fixture = createSkillSourceFixture();
-  const base = workspace.machine({ execute: async () => ok(revision), skillSource: fixture.skillSource });
-  const ccw = workspace.ccw(base);
-  const plan = await ccw.plan({ task: 'install', selected: [{ id: 'skill-set:ssre2' }] });
+  const scenario = await createSkillsScenario(testContext);
+  const directory = path.join(scenario.claudeRoot, 'skills/ssre2-design');
+  const plan = await scenario.planSkill('skill-set:ssre2');
   assert.equal(plan.items[0].problem, null);
   const foreign = { repository: 'https://example.test/foreign', revision: 'foreign', stamp: 'foreign' };
-  await workspace.json(sources, { [directory]: foreign });
-  const result = await ccw.apply(plan.id);
-  assert.equal(result.state, 'failed');
-  assert.equal(fixture.state.requests.length, 1);
-  assert.equal(await base.treeStamp(directory), null);
-  assert.deepEqual((await workspace.read(sources))[directory], foreign);
+  await scenario.json(scenario.records, { [directory]: foreign });
+  assert.equal((await scenario.ccw.apply(plan.id)).state, 'failed');
+  assert.equal(scenario.state.requests.length, 1);
+  assert.equal(await scenario.machine.treeStamp(directory), null);
+  assert.deepEqual((await scenario.read(scenario.records))[directory], foreign);
 });
 
 test('预览后来源记录或目录改变，执行前拒绝清理', async testContext => {
   const scenario = await createSkillsScenario(testContext);
   await scenario.apply(['skill-set:mattpocock']);
   const file = path.join(scenario.claudeRoot, 'skills/tdd/SKILL.md');
-  const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'skill-set:mattpocock' }] });
+  const plan = await scenario.planSkill('skill-set:mattpocock');
   await scenario.write(file, 'changed after preview');
   const beforeCalls = scenario.state.requests.length;
   assert.equal((await scenario.ccw.apply(plan.id)).state, 'failed');
@@ -455,7 +507,7 @@ test('OfficeCLI 配套技能与套件成员同目录时，双方均不执行，�
 test('来源元数据不可读时不删除任何技能', async testContext => {
   const scenario = await createSkillsScenario(testContext);
   await scenario.write(scenario.records, '{broken');
-  const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'skill-set:mattpocock' }] });
+  const plan = await scenario.planSkill('skill-set:mattpocock');
   assert.equal(plan.items[0].problem, 'source-metadata-unavailable');
   assert.equal(scenario.state.requests.length, 0);
 });
@@ -475,7 +527,7 @@ test('显示名包含空格时使用规范目录名，别名碰撞在清理前�
   assert.ok((await scenario.read(scenario.records))[path.join(scenario.claudeRoot, 'skills/release-notes')]);
   const before = await scenario.machine.treeStamp(path.join(scenario.claudeRoot, 'skills'));
   scenario.state.names.mattpocock = ['A B', 'a-b'];
-  const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'skill-set:mattpocock' }] });
+  const plan = await scenario.planSkill('skill-set:mattpocock');
   assert.equal(plan.items[0].problem, 'skill-name-conflict');
   assert.equal(await scenario.machine.treeStamp(path.join(scenario.claudeRoot, 'skills')), before);
 });
@@ -486,7 +538,7 @@ test('Skills 根目录是共享链接时不写入', async testContext => {
   await scenario.write(path.join(shared, 'keep'), 'external');
   await fs.mkdir(scenario.claudeRoot, { recursive: true });
   await fs.symlink(shared, path.join(scenario.claudeRoot, 'skills'), process.platform === 'win32' ? 'junction' : 'dir');
-  const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'skill-set:mattpocock' }] });
+  const plan = await scenario.planSkill('skill-set:mattpocock');
   assert.equal(plan.items[0].problem, 'linked-parent');
   assert.equal(scenario.state.requests.length, 0);
   assert.equal(await fs.readFile(path.join(shared, 'keep'), 'utf8'), 'external');
@@ -521,7 +573,7 @@ test('旧链接需要传统共享位置和对应锁记录同时匹配', async te
     version: 3,
     skills: { tdd: { source: 'mattpocock/skills', sourceType: 'github' } },
   });
-  const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'skill-set:mattpocock' }] });
+  const plan = await scenario.planSkill('skill-set:mattpocock');
   assert.equal(plan.items[0].problem, 'local-edits-preserved');
   await scenario.ccw.apply(plan.id);
   assert.equal(await fs.realpath(directory), await fs.realpath(shared));
@@ -534,14 +586,27 @@ test('同批 AMIRC 和两套远程技能可反复安装，互不污染来源记�
   for (let attempt = 0; attempt < 2; attempt++) {
     const result = await scenario.apply(selected);
     assert.equal(result.state, 'done', JSON.stringify(result));
-    assert.ok(result.items.every(item => item.state === 'done'));
+    assert.deepEqual(
+      result.items.map(item => item.id),
+      selected,
+    );
+    const records = await scenario.read(scenario.records);
+    for (const [name, repository, expectedRevision] of [
+      ['amirc-research', 'ccw:amirc-research', 'bundled'],
+      ['tdd', 'https://github.com/mattpocock/skills', revision],
+      ['ssre2-design', 'https://github.com/HIT-SudoMaker/ssre2-skills', revision],
+    ]) {
+      const record = records[path.join(scenario.claudeRoot, 'skills', name)];
+      assert.equal(record.repository, repository, name);
+      assert.equal(record.revision, expectedRevision, name);
+    }
   }
 });
 
 test('准备后当前技能对应的官方锁来源改变时仍拒绝重装', async testContext => {
   const scenario = await createSkillsScenario(testContext);
   await scenario.apply(['skill-set:mattpocock']);
-  const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'skill-set:mattpocock' }] });
+  const plan = await scenario.planSkill('skill-set:mattpocock');
   const lockFile = path.join(scenario.home, '.ccw/skills/.skill-lock.json');
   const lock = { skills: { tdd: { sourceType: 'github', source: 'different/owner' } } };
   await scenario.json(lockFile, lock);

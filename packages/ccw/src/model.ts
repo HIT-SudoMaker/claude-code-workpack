@@ -6,9 +6,11 @@ import { isObject, succeeded } from './machine.js';
 import type { CommandResult, Machine, ReadMachine, ScopedReadMachine, EffectMachine } from './machine.js';
 
 /** 计划操作 */
-export type Action = 'install' | 'update' | 'configure' | 'detach' | 'uninstall' | 'clean';
+export type Action =
+  'install' | 'update' | 'register' | 'keep' | 'configure' | 'detach' | 'uninstall' | 'restore' | 'clean';
 /** 工具类别 */
-export type Kind = 'claude' | 'settings' | 'plugin' | 'mcp' | 'skill' | 'command' | 'officecli' | 'ccline' | 'data';
+export type Kind =
+  'claude' | 'settings' | 'plugin' | 'mcp' | 'skill' | 'command' | 'officecli' | 'ccline' | 'data' | 'restore';
 /** 检查结果与可用操作 */
 export interface Item {
   /** 条目标识 */
@@ -20,6 +22,7 @@ export interface Item {
   /** 允许安装或配置 */
   readonly canInstall?: boolean;
   readonly canUninstall?: boolean;
+  readonly canRestore?: boolean;
   readonly canClean?: boolean;
   readonly location?: string;
   /** 关联 npm 启动脚本 */
@@ -46,7 +49,7 @@ export interface Selection extends Pick {
 }
 /** 批量操作请求 */
 export interface Request {
-  readonly task: 'install' | 'uninstall' | 'clean';
+  readonly task: 'install' | 'uninstall' | 'clean' | 'restore';
   readonly selected: readonly Pick[];
 }
 /** 已发生的操作及状态 */
@@ -91,6 +94,7 @@ export type Progress =
   | { readonly kind: 'started'; readonly id: string }
   | { readonly kind: 'effect'; readonly id: string; readonly effect: Effect }
   | { readonly kind: 'checked'; readonly id: string; readonly result: ItemResult }
+  | { readonly kind: 'verifying' }
   | { readonly kind: 'finished'; readonly id: string; readonly result: ItemResult };
 /** 资源准备阶段 */
 export type PreparationStage = 'inspect' | 'metadata' | 'download' | 'source';
@@ -126,10 +130,11 @@ export interface Context extends Omit<CcwOptions, 'machine'> {
 type ContextBase = Omit<Context, 'machine' | 'effects'>;
 /** 待执行操作及其依赖 */
 export interface Prepared extends Work {
+  readonly title?: string;
   readonly action?: Action;
   readonly claude?: ClaudeCommand;
-  /** 声明操作涉及的技能目录 */
-  readonly skillDirectories?: readonly string[];
+  /** 声明需要检查写入冲突的入口路径 */
+  readonly entryPaths?: readonly string[];
 }
 
 /** 绑定 Claude 入口及读写命令 */
@@ -154,6 +159,17 @@ export interface Domain {
   inspect(scope?: 'install' | 'contents'): Promise<Inspection>;
   /** 准备工具变更及核验步骤 */
   prepare(selection: Selection, claude?: () => Promise<ClaudeCommand>): Promise<Prepared>;
+}
+
+/** 解析命令行环境中的配置目录和状态文件 */
+export function resolveConfigPaths(home: string, env: Readonly<NodeJS.ProcessEnv>) {
+  const customRoot = env.CLAUDE_CONFIG_DIR?.trim();
+  const claudeRoot = path.resolve(customRoot || path.join(home, '.claude'));
+  return {
+    claudeRoot,
+    claudeState: path.join(customRoot ? claudeRoot : home, '.claude.json'),
+    cclineRoot: path.resolve(env.CCLINE_HOME?.trim() || path.join(home, '.claude/ccline')),
+  };
 }
 
 /** 校验配置根并解析存储路径 */
@@ -182,7 +198,8 @@ export const userBinary = (ctx: Context, name: string) =>
 
 /** 提取标识中的类别 */
 export function kindOf(id: string): string {
-  return id.split(':')[0] ?? id;
+  const index = id.indexOf(':');
+  return index === -1 ? id : id.slice(0, index);
 }
 
 /** 提取标识中的名称或路径 */
@@ -191,9 +208,22 @@ export function restOf(id: string): string | undefined {
   return index === -1 ? undefined : id.slice(index + 1);
 }
 
+/** 按平台规则统一路径大小写 */
+export function normalizePathCase(platform: Context['platform'], name: string) {
+  return platform === 'win32' ? name.toLowerCase() : name;
+}
+
 /** 按平台规则规范化绝对路径 */
 export function normalizePath(platform: Context['platform'], file: string) {
-  return platform === 'win32' ? path.resolve(file).toLowerCase() : path.resolve(file);
+  return normalizePathCase(platform, path.resolve(file));
+}
+
+/** 校验技能目录与共享目录相互独立 */
+export function verifySkillSeparation(ctx: Context) {
+  const target = normalizePath(ctx.platform, path.join(ctx.claudeRoot, 'skills'));
+  const shared = normalizePath(ctx.platform, path.join(ctx.home, '.agents', 'skills'));
+  if (target === shared || target.startsWith(shared + path.sep) || shared.startsWith(target + path.sep))
+    throw new Error('invalid-config-root');
 }
 
 /** 读取并解析 JSON 对象 */

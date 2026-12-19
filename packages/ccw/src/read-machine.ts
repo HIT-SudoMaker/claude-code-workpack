@@ -9,11 +9,27 @@ import {
 } from './machine.js';
 import type { CommandOptions, ReadMachine, ScopedReadMachine } from './machine.js';
 import { cancelled } from './model.js';
-import type { PreparationStage } from './model.js';
+import type { PreparationStage, Request } from './model.js';
 
-/** 读取期限、取消信号和准备进度 */
-export interface ReadScope {
+/** 预览期间的只读快照与进度 */
+export interface PreparationScope {
   readonly signal?: AbortSignal;
+  readonly directoryReads?: Map<string, ReturnType<ReadMachine['entries']>>;
+  readonly volumeReads?: Map<string, ReturnType<ReadMachine['volumeId']>>;
+  readonly report?: (stage: PreparationStage) => void;
+}
+
+/** 按任务限定预览内可复用的查询 */
+export function createPreparationScope({ task, selected }: Request, signal?: AbortSignal): PreparationScope {
+  return {
+    ...(signal ? { signal } : {}),
+    ...(task === 'clean' && selected.length > 1 ? { directoryReads: new Map() } : {}),
+    ...(task === 'uninstall' ? { volumeReads: new Map() } : {}),
+  };
+}
+
+/** 读取期限与核验限制 */
+export interface ReadScope extends PreparationScope {
   /** 基于 performance.now() 的毫秒截止时间 */
   readonly deadlineMs?: number;
   /** 单次命令时限 */
@@ -21,7 +37,6 @@ export interface ReadScope {
   readonly timeoutCode?: 'verification-timeout';
   /** 禁止核验阶段写入 */
   readonly denyWrites?: true;
-  readonly report?: (stage: PreparationStage) => void;
 }
 
 /** 限制查询命令并管理读取时限 */
@@ -69,17 +84,19 @@ export function createReadMachine(
       remainingMs();
     }
   };
-  const shared = <T>(load: (key: string) => Promise<T>) => {
-    const values = new Map<string, Promise<T>>();
+  const shared = <T>(load: (key: string) => Promise<T>, scopedReads?: () => Map<string, Promise<T>> | undefined) => {
+    const inspectionReads = options.shouldShareReads ? new Map<string, Promise<T>>() : undefined;
     return (key: string): Promise<T> =>
       read(async () => {
-        if (!options.shouldShareReads) return load(key);
+        const values = inspectionReads ?? scopedReads?.();
+        if (!values) return load(key);
         let value = values.get(key);
         if (!value) {
           value = load(key);
           values.set(key, value);
         }
-        return structuredClone(await value);
+        const result = await value;
+        return result !== null && typeof result === 'object' ? structuredClone(result) : result;
       });
   };
   const command = async <T>(
@@ -112,9 +129,15 @@ export function createReadMachine(
     userPathContains: (directory, options) =>
       command('inspect', READ_COMMAND_TIMEOUT_MS, options, bounded => machine.userPathContains(directory, bounded)),
     read: shared(file => machine.read(file)),
-    entries: shared(directory => machine.entries(directory)),
-    readEntryKind: file => read(() => machine.readEntryKind(file)),
-    volumeId: directory => read(() => machine.volumeId(directory)),
+    entries: shared(
+      directory => machine.entries(directory),
+      () => active()?.directoryReads,
+    ),
+    readEntryKind: (file, match) => read(() => machine.readEntryKind(file, match)),
+    volumeId: shared(
+      directory => machine.volumeId(directory),
+      () => active()?.volumeReads,
+    ),
     realpath: shared(file => machine.realpath(file)),
     locate: shared(name => machine.locate(name)),
     fingerprint: (file, signal) => read(active => machine.fingerprint(file, active), signal),

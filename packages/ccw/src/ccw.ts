@@ -5,9 +5,7 @@ import { cancelled, context } from './model.js';
 import type {
   CcwOptions,
   Context,
-  Domain,
   Inspection,
-  ItemResult,
   Plan,
   PreparationProgress,
   Progress,
@@ -19,6 +17,7 @@ import type { ReadScope } from './read-machine.js';
 import { createEffectMachine, createEffectScope } from './effect-machine.js';
 import { settleItem, settleRun } from './settle.js';
 import type { ItemExecution } from './settle.js';
+import type { WorkResult } from './work.js';
 import { inspectClaudeData } from './cleanup.js';
 import { CONTENT_DOMAINS, createPlanner } from './planning.js';
 import type { ApprovedPlan } from './planning.js';
@@ -67,47 +66,53 @@ export function createCcw({ machine, ...options }: CcwOptions): Ccw {
       getCleanupSession: () => cleanupSession?.signal,
     }),
   };
-  const plan = createPlanner(preparationContext, (scope, prepare) => readScope.run(scope, prepare));
+  const preparePlan = createPlanner(preparationContext, (scope, prepare) => readScope.run(scope, prepare));
 
-  /** 收集各工具的检查结果 */
-  async function inspect(signal?: AbortSignal, scope: InspectionScope = 'contents'): Promise<Inspection> {
-    cancelled(signal);
-    const deadlineMs = performance.now() + INSPECTION_TIMEOUT_MS;
-    const reading: Context = {
-      ...base,
-      effects: createEffectMachine(machine, () => false),
-      machine: createReadMachine(machine, () => ({ deadlineMs, ...(signal ? { signal } : {}) }), {
-        shouldShareReads: true,
-      }),
-    };
-    // 记录单项检查错误
-    const guard = async (name: string, domain: Domain): Promise<Inspection> => {
+  return {
+    async inspect(signal, scope = 'contents') {
+      cancelled(signal);
+      const deadline = { deadlineMs: performance.now() + INSPECTION_TIMEOUT_MS, ...(signal ? { signal } : {}) };
+      const reading: Context = {
+        ...base,
+        effects: createEffectMachine(machine, () => false),
+        machine: createReadMachine(machine, () => deadline, { shouldShareReads: true }),
+      };
+      const inspection = scope === 'data' ? await inspectClaudeData(reading) : await inspectContents(reading, scope);
+      cancelled(signal);
+      return inspection;
+    },
+    async plan(input, signal, progress) {
+      if (planState.phase === 'busy') throw new Error('operation-in-progress');
+      planState = { phase: 'busy' };
       try {
-        return await domain.inspect(scope === 'install' ? 'install' : 'contents');
+        const current = await preparePlan(input, signal, progressGuard(progress));
+        const preview = structuredClone({
+          id: current.id,
+          items: current.items.map(item => item.preview),
+          problem: current.items.length ? null : 'empty-selection',
+        });
+        planState = { phase: 'prepared', plan: current };
+        return preview;
       } catch (error) {
-        return { items: [], problems: [{ code: errorCode(error), detail: name }] };
+        planState = { phase: 'idle' };
+        throw error;
       }
-    };
-    const results =
-      scope === 'data'
-        ? [await inspectClaudeData(reading)]
-        : await Promise.all(CONTENT_DOMAINS.map(([, label, factory]) => guard(label, factory(reading))));
-    cancelled(signal);
-    return { items: results.flatMap(result => result.items), problems: results.flatMap(result => result.problems) };
-  }
+    },
+    apply: (id, signal, progress) =>
+      readScope.run(signal ? { signal } : {}, () => executePlan(id, signal, progressGuard(progress))),
+  };
 
   /** 执行计划并复核已启动的项目 */
-  async function apply(
+  async function executePlan(
     planId: string,
-    signal?: AbortSignal,
-    progress?: (event: Progress) => void | Promise<void>,
+    signal: AbortSignal | undefined,
+    notify: (event: Progress) => void,
   ): Promise<RunResult> {
     if (planState.phase === 'busy') return failedRun('operation-in-progress');
     if (planState.phase !== 'prepared' || planState.plan.id !== planId) return failedRun('plan-unavailable');
     const current = planState.plan;
     planState = { phase: 'busy' };
     if (current.items.some(item => item.preview.action === 'clean')) cleanupSession = new AbortController();
-    const notify = progressGuard(progress);
     const items = current.items.map<RunItem>(item => ({ ...item, execution: { state: 'pending' } }));
     let wasCancelled = false;
     const verify = <T>(read: () => Promise<T>): Promise<T> =>
@@ -120,22 +125,21 @@ export function createCcw({ machine, ...options }: CcwOptions): Ccw {
         },
         read,
       );
-    const resultFor = ({ preview, work, execution, verificationFailure }: RunItem): ItemResult =>
+    const resultFor = ({ preview, work, execution, verificationFailure }: RunItem, outcome = work?.result()) =>
       settleItem({
         id: preview.id,
         title: preview.title,
         problem: preview.problem,
-        outcome: work?.result(),
+        outcome,
         execution,
         verificationFailure,
         cancelled: wasCancelled,
       });
     try {
       for (const item of items) {
-        const {
-          preview: { id },
-          work,
-        } = item;
+        const { work } = item;
+        const { id } = item.preview;
+        let outcome: WorkResult | undefined;
         if (work && signal?.aborted) {
           wasCancelled = true;
         } else if (work) {
@@ -152,16 +156,18 @@ export function createCcw({ machine, ...options }: CcwOptions): Ccw {
               report: effect => notify({ kind: 'effect', id, effect }),
             });
             item.execution = { state: 'returned' };
-            wasCancelled = work.result().problems.includes('cancelled');
+            outcome = work.result();
+            wasCancelled = outcome.problems.includes('cancelled');
           } catch (error) {
             const problem = errorCode(error);
             item.execution = { state: 'threw', problem };
             wasCancelled = problem === 'cancelled';
           }
         }
-        notify({ kind: 'checked', id, result: resultFor(item) });
+        notify({ kind: 'checked', id, result: resultFor(item, outcome) });
         if (wasCancelled) break;
       }
+      if (items.some(item => item.execution.state !== 'pending')) notify({ kind: 'verifying' });
       for (const item of items) {
         const { work } = item;
         if (!work || item.execution.state === 'pending') continue;
@@ -176,8 +182,7 @@ export function createCcw({ machine, ...options }: CcwOptions): Ccw {
         notify({ kind: 'finished', id: item.preview.id, result });
         return result;
       });
-      const result: RunResult = { state: settleRun(results, wasCancelled), items: results };
-      return result;
+      return { state: settleRun(results, wasCancelled), items: results };
     } catch (error) {
       return failedRun(errorCode(error));
     } finally {
@@ -186,30 +191,20 @@ export function createCcw({ machine, ...options }: CcwOptions): Ccw {
       planState = { phase: 'idle' };
     }
   }
+}
 
-  return {
-    inspect,
-    async plan(input, signal, progress) {
-      if (planState.phase === 'busy') throw new Error('operation-in-progress');
-      planState = { phase: 'busy' };
+/** 汇总各工具的检查结果和读取失败原因 */
+async function inspectContents(ctx: Context, scope: 'install' | 'contents'): Promise<Inspection> {
+  const results = await Promise.all(
+    CONTENT_DOMAINS.map(async ([, name, factory]): Promise<Inspection> => {
       try {
-        const current = await plan(input, signal, progressGuard(progress));
-        const preview: Plan = {
-          id: current.id,
-          items: current.items.map(item => item.preview),
-          problem: current.items.length ? null : 'empty-selection',
-        };
-        const snapshot = structuredClone(preview);
-        planState = { phase: 'prepared', plan: current };
-        return snapshot;
+        return await factory(ctx).inspect(scope);
       } catch (error) {
-        planState = { phase: 'idle' };
-        throw error;
+        return { items: [], problems: [{ code: errorCode(error), detail: name }] };
       }
-    },
-    apply: (id, signal, progress) =>
-      readScope.run({ ...(signal ? { signal } : {}) }, () => apply(id, signal, progress)),
-  };
+    }),
+  );
+  return { items: results.flatMap(result => result.items), problems: results.flatMap(result => result.problems) };
 }
 
 const failedRun = (problem: string): RunResult => ({

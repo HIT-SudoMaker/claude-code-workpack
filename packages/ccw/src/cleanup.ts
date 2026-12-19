@@ -3,14 +3,14 @@ import { knownTitle } from './management-catalog.js';
 import { requireClaudeStopped } from './claude-program.js';
 import { errorCode } from './machine.js';
 import type { FileEntry } from './machine.js';
-import { cancelled, normalizePath, unchanged } from './model.js';
+import { mapReads } from './concurrent-reads.js';
+import { cancelled, normalizePath, normalizePathCase, unchanged } from './model.js';
 import type { Context, Effect, Inspection, Prepared, Selection } from './model.js';
 import { step } from './work.js';
 
 const CATEGORIES = ['cache', 'history', 'memory', 'backups', 'runtime'] as const;
 type Category = (typeof CATEGORIES)[number];
 type ProjectOwner = 'history' | 'memory';
-const HASH_CONCURRENCY = 8;
 const PROCESS_CHECK_INTERVAL_MS = 1000;
 const PROCESS_CHECK_BATCH_SIZE = 64;
 const SIZE_UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB'] as const;
@@ -31,10 +31,14 @@ const FILES: Record<Category, readonly string[]> = {
 };
 
 interface CleanupInventory {
-  readonly files: readonly string[];
-  readonly directories: readonly string[];
-  readonly links: readonly string[];
-  readonly totalSizeBytes: bigint;
+  readonly files: string[];
+  readonly directories: string[];
+  readonly links: string[];
+  totalSizeBytes: bigint;
+}
+
+function createEmptyInventory(): CleanupInventory {
+  return { files: [], directories: [], links: [], totalSizeBytes: 0n };
 }
 
 /** 格式化字节数 */
@@ -57,10 +61,7 @@ async function collectCleanupInventory(
   projectOwner?: ProjectOwner,
   phase: 'preview' | 'current' = 'current',
 ): Promise<CleanupInventory> {
-  const files: string[] = [];
-  const directories: string[] = [];
-  const links: string[] = [];
-  let totalSizeBytes = 0n;
+  const inventory = createEmptyInventory();
   const canonicalRoot = await ctx.machine.realpath(ctx.claudeRoot);
   if (
     canonicalRoot !== null &&
@@ -68,49 +69,71 @@ async function collectCleanupInventory(
   )
     throw new Error('linked-parent');
   const shouldAssumeOtherRemoved = phase === 'preview' && projectOwner === category;
+  const entryKey = (name: string) => normalizePathCase(ctx.platform, name);
   const visitEntry = async (
     file: string,
     entry: FileEntry,
     level: 'projects' | 'project' | 'content' | 'other',
+    output: CleanupInventory,
   ): Promise<boolean> => {
     const { kind, sizeBytes } = entry;
     const isContainer = level === 'project' || level === 'projects';
     const isInCategory = level === 'content' || (isContainer && category === 'history');
     if (kind === 'link') {
-      if (isInCategory) links.push(file);
+      if (isInCategory) output.links.push(file);
       return false;
     }
     if (kind === 'file') {
       if (isInCategory) {
-        files.push(file);
-        totalSizeBytes += sizeBytes;
+        output.files.push(file);
+        output.totalSizeBytes += sizeBytes;
       }
       return isInCategory || level === 'other' || shouldAssumeOtherRemoved;
     }
     // 由最后执行的类别清理共用目录
     let canRemoveDirectory = !isContainer || category === (projectOwner ?? 'history');
-    for (const child of await ctx.machine.entries(file)) {
-      const isOther = level === 'project' && (child.name === 'memory') !== (category === 'memory');
-      if (isOther && !shouldAssumeOtherRemoved) {
-        canRemoveDirectory = false;
-        continue;
+    const children = await ctx.machine.entries(file);
+    if (level === 'projects') {
+      const projects = await mapReads(children, async child => {
+        const contents = createEmptyInventory();
+        const canRemoveProject = await visitEntry(path.join(file, child.name), child, 'project', contents);
+        return { contents, canRemoveProject };
+      });
+      for (const { contents, canRemoveProject } of projects) {
+        if (!canRemoveProject) canRemoveDirectory = false;
+        for (const target of contents.files) output.files.push(target);
+        for (const target of contents.directories) output.directories.push(target);
+        for (const target of contents.links) output.links.push(target);
+        output.totalSizeBytes += contents.totalSizeBytes;
       }
-      const nextLevel = level === 'projects' ? 'project' : isOther || level === 'other' ? 'other' : 'content';
-      if (!(await visitEntry(path.join(file, child.name), child, nextLevel))) canRemoveDirectory = false;
+    } else {
+      for (const child of children) {
+        const isOther = level === 'project' && (entryKey(child.name) === 'memory') !== (category === 'memory');
+        if (isOther && !shouldAssumeOtherRemoved) {
+          canRemoveDirectory = false;
+          continue;
+        }
+        const nextLevel = isOther || level === 'other' ? 'other' : 'content';
+        if (!(await visitEntry(path.join(file, child.name), child, nextLevel, output))) canRemoveDirectory = false;
+      }
     }
-    if (canRemoveDirectory && level !== 'other') directories.push(file);
+    if (canRemoveDirectory && level !== 'other') output.directories.push(file);
     return canRemoveDirectory;
   };
-  const parents = new Map<string, readonly FileEntry[]>();
+  const rootEntries = await ctx.machine.entries(ctx.claudeRoot);
+  const rootNames = new Set(rootEntries.map(entry => entryKey(entry.name)));
+  const parents = new Map([[ctx.claudeRoot, rootEntries]]);
   for (const [kind, names] of [
     ['directory', DIRECTORIES[category]],
     ['file', FILES[category]],
   ] as const)
     for (const name of names) {
+      const [first] = name.split('/');
+      if (!first || !rootNames.has(entryKey(first))) continue;
       const file = path.join(ctx.claudeRoot, name);
       const canonicalPath = await ctx.machine.realpath(file);
       if (canonicalPath !== null && normalizePath(ctx.platform, canonicalPath) !== normalizePath(ctx.platform, file)) {
-        links.push(file);
+        inventory.links.push(file);
         continue;
       }
       const parent = path.dirname(file);
@@ -122,9 +145,9 @@ async function collectCleanupInventory(
       const entry = siblings.find(entry => entry.name === path.basename(file));
       if (!entry) continue;
       if (entry.kind !== 'link' && entry.kind !== kind) throw new Error('cleanup-type-changed');
-      await visitEntry(file, entry, name === 'projects' ? 'projects' : 'content');
+      await visitEntry(file, entry, name === 'projects' ? 'projects' : 'content', inventory);
     }
-  return { files, directories, links, totalSizeBytes };
+  return inventory;
 }
 
 /** 格式化清理明细 */
@@ -175,22 +198,14 @@ function createBatchCheck(ctx: Context, signal?: AbortSignal) {
   };
 }
 
-/** 分批计算清理目标摘要 */
+/** 按清单顺序收集清理目标摘要 */
 async function fingerprintFiles(ctx: Context, files: readonly string[], signal?: AbortSignal) {
-  const fingerprints: string[] = [];
-  for (let index = 0; index < files.length; index += HASH_CONCURRENCY) {
+  return mapReads(files, async file => {
     cancelled(signal);
-    const batch = files.slice(index, index + HASH_CONCURRENCY);
-    const stamps = await Promise.all(
-      batch.map(async file => {
-        const stamp = await ctx.machine.fingerprint(file, signal);
-        if (stamp === null) throw new Error('target-changed');
-        return stamp;
-      }),
-    );
-    fingerprints.push(...stamps);
-  }
-  return fingerprints;
+    const stamp = await ctx.machine.fingerprint(file, signal);
+    if (stamp === null) throw new Error('target-changed');
+    return stamp;
+  });
 }
 
 /** 创建共享进程检查的清理计划器 */

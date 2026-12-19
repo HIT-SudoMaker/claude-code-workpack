@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -13,11 +14,25 @@ export const ok = (stdout = '') => ({ code: 0, stdout, failed: false });
 export const fail = () => ({ code: 1, stdout: '', failed: false });
 export const revision = '0123456789abcdef0123456789abcdef01234567';
 /** 跟随链接检查目标是否存在 */
-export const exists = file =>
-  fs.stat(file).then(
-    () => true,
-    () => false,
+export async function exists(file) {
+  try {
+    await fs.stat(file);
+    return true;
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+/** 核对可执行计划的项目、顺序和阻断原因 */
+export function assertReadyPlan(plan, ids) {
+  assert.equal(plan.problem, null);
+  assert.deepEqual(
+    plan.items.map(({ id, problem }) => [id, problem]),
+    ids.map(id => [id, null]),
   );
+}
+
 /** 模拟 npm 公共配置查询 */
 export function npmConfig(args, registry = 'https://registry.npmjs.org') {
   if (args.length !== 3 || args[0] !== 'config' || args[1] !== 'get') throw new Error('unexpected npm config command');
@@ -80,7 +95,7 @@ export async function createTestEnvironment(testContext, { layout = 'home', seed
       editJson: async (file, edit) => {
         calls.push({ kind: 'editJson', target: file, args: [] });
         await intercept(faults.editJson.get(file));
-        return (overrides.editJson ?? ((target, change) => base.editJson(target, change)))(file, edit);
+        return overrides.editJson ? overrides.editJson(file, edit, base) : base.editJson(file, edit);
       },
     };
   }

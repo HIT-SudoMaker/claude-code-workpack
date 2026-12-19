@@ -35,14 +35,14 @@ export async function claudePrograms(
         binary,
         version,
         npmRoot,
-        isMissing: (await ctx.machine.treeStamp(binary)) === null,
+        isMissing: (await ctx.machine.readEntryKind(binary)) === undefined,
       });
     }
   } catch (error) {
     problems.push(errorCode(error));
   }
   const native = userBinary(ctx, 'claude');
-  if ((await ctx.machine.treeStamp(native)) !== null)
+  if ((await ctx.machine.readEntryKind(native)) !== undefined)
     values.set(kind + ':external:' + native, { channel: 'manual', binary: native, version: null });
   for (const binary of await ctx.machine.locate(kind)) {
     const canonical = await ctx.machine.realpath(binary);

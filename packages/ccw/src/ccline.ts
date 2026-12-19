@@ -22,16 +22,18 @@ export function createCcline(ctx: Context): Domain {
     value.type === 'command' &&
     typeof value.command === 'string' &&
     ['ccline', 'ccline.exe', binary].includes(value.command);
-  const inspect = async () => {
+  const readState = async () => {
     const settings = await json(ctx.machine, ctx.settingsFile);
     const version = await npmVersion(ctx, PACKAGE);
-    const stamp = await ctx.machine.fingerprint(binary);
-    return { statusLine: settings.statusLine, version, stamp };
+    return { statusLine: settings.statusLine, version };
   };
   return {
     async inspect() {
       try {
-        const state = await inspect();
+        const state = await readState();
+        const kind = await ctx.machine.readEntryKind(binary);
+        if (kind !== undefined && kind !== 'file') throw new Error('not-regular-file');
+        const hasBinary = kind === 'file';
         return {
           items: [
             {
@@ -39,20 +41,15 @@ export function createCcline(ctx: Context): Domain {
               title: knownTitle('ccline'),
               kind: 'ccline',
               location: config,
-              canInstall: state.version !== null || state.stamp === null,
+              canInstall: state.version !== null || !hasBinary,
               canUninstall: state.version !== null,
               facts: [
                 {
-                  code:
-                    state.stamp !== null
-                      ? 'program-exists'
-                      : state.version !== null
-                        ? 'program-missing'
-                        : 'not-installed',
+                  code: hasBinary ? 'program-exists' : state.version !== null ? 'program-missing' : 'not-installed',
                 },
                 ...(state.version ? [{ code: 'program-version', detail: state.version }] : []),
                 { code: connected(state.statusLine) ? 'connected' : 'not-connected' },
-                ...(state.stamp !== null && state.version === null ? [{ code: 'external-program-preserved' }] : []),
+                ...(hasBinary && state.version === null ? [{ code: 'external-program-preserved' }] : []),
               ],
             },
           ],
@@ -78,7 +75,7 @@ export function createCcline(ctx: Context): Domain {
     async prepare(selection: Selection): Promise<Prepared> {
       if (selection.id !== 'ccline') throw new Error('unknown-selection');
       if (!samePath(ctx, ctx.cclineRoot, directory)) throw new Error('external-program-preserved');
-      const before = await inspect();
+      const before = { ...(await readState()), stamp: await ctx.machine.fingerprint(binary) };
       const isUninstall = selection.action === 'uninstall';
       if (before.stamp !== null && before.version === null) throw new Error('channel-not-supported');
       if (isUninstall && before.version === null) throw new Error('program-not-installed');

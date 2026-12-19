@@ -3,7 +3,6 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { test } from 'node:test';
 
-import { createMachine } from '../dist/machine.js';
 import { createRunPresentation, describePlan, describeRun } from '../dist/render.js';
 import { createTestEnvironment, fail, ok } from './test-environment.mjs';
 
@@ -17,13 +16,21 @@ const BASE_ENV = {
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
 };
 
+const WINDOWS_ENV_ORDER = [
+  'DISABLE_TELEMETRY',
+  'DISABLE_ERROR_REPORTING',
+  'DISABLE_INSTALLATION_CHECKS',
+  'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE',
+  'CLAUDE_CODE_USE_POWERSHELL_TOOL',
+  'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+];
+
 /** 模拟隔离配置和继承变量 */
 async function createSettingsScenario(
   testContext,
   { before = {}, platform = 'win32', inheritedKeys = [], hasProgram = false } = {},
 ) {
   const workspace = await createTestEnvironment(testContext, { layout: 'root', seed: { settings: before } });
-  const base = createMachine({}, workspace.root);
   const binary = path.join(workspace.home, '.local/bin', platform === 'win32' ? 'claude.exe' : 'claude');
   if (hasProgram) await workspace.write(binary, 'fixture program');
   const state = {
@@ -35,7 +42,7 @@ async function createSettingsScenario(
   };
   const machine = workspace.machine({
     npm: async () => ok('{}'),
-    editJson: async (file, edit) => {
+    editJson: async (file, edit, base) => {
       await base.editJson(file, edit);
       if (file === workspace.settingsFile) {
         state.writes++;
@@ -84,8 +91,8 @@ test('单改语言：普通和详细预览均展示全部补丁，权限影响�
       const line = text.split('\n').find(row => row.includes(key));
       assert.ok(line?.includes(JSON.stringify(value)), key + '\n' + text);
     }
-    assert.ok(text.indexOf('bypassPermissions') < text.indexOf('── 基础配置'));
-    assert.ok(text.indexOf('skipDangerousModePermissionPrompt') < text.indexOf('── 基础配置'));
+    assert.match(text, /bypassPermissions.*── 基础配置/s);
+    assert.match(text, /skipDangerousModePermissionPrompt.*── 基础配置/s);
     assert.match(text, /跳过.*权限/);
     assert.match(text, /跳过.*确认/);
     assert.doesNotMatch(text, /原因未知|CLAUDE_CODE_ATTRIBUTION_HEADER/);
@@ -139,6 +146,7 @@ test('已满足的设置不报告保存，也不能失去写前核验', async te
   const scenario = await createSettingsScenario(testContext);
   const fields = { language: 'English' };
   await scenario.apply(fields);
+  const first = await scenario.contents();
   const plan = await scenario.prepare(fields);
   const text = describePlan(plan);
   assert.match(text, /已符合/);
@@ -146,6 +154,8 @@ test('已满足的设置不报告保存，也不能失去写前核验', async te
   const result = await scenario.ccw.apply(plan.id);
   assert.equal(result.state, 'done');
   assert.deepEqual(result.items[0].effects, []);
+  assert.equal(await scenario.contents(), first);
+  assert.equal(scenario.state.writes, 1);
   assert.match(describeRun(createRunPresentation(plan).result(result)), /已符合/);
   const next = await scenario.prepare(fields);
   const current = await scenario.read(scenario.settingsFile);
@@ -155,41 +165,33 @@ test('已满足的设置不报告保存，也不能失去写前核验', async te
 });
 
 // 验证常用配置流程
-for (const { token, expected } of [
-  { token: 'fixture-token', expected: 'token' },
-  { token: '', expected: 'key' },
-  { token: null, expected: 'key' },
-])
-  test(`读取本地认证提示：${JSON.stringify(token)}`, async testContext => {
-    const scenario = await createSettingsScenario(testContext, {
-      before: {
-        model: 'fixture-root-hidden',
-        apiKeyHelper: 'fixture-helper-hidden',
-        env: { ANTHROPIC_API_KEY: 'fixture-key-hidden', ANTHROPIC_AUTH_TOKEN: token, ANTHROPIC_MODEL: 'fixture-env' },
-      },
+test('读取 API 配置区分凭据有效性和认证方式，不泄露或改写本地内容', async testContext => {
+  const scenario = await createSettingsScenario(testContext);
+  for (const [env, hasCredential, auth] of [
+    [{ ANTHROPIC_BASE_URL: 'https://gateway.example.test' }, false, 'key'],
+    [{ ANTHROPIC_API_KEY: '' }, false, 'key'],
+    [{ ANTHROPIC_AUTH_TOKEN: 'secret-token' }, true, 'token'],
+    [{ ANTHROPIC_API_KEY: 'secret-key', ANTHROPIC_AUTH_TOKEN: 'secret-token' }, true, 'token'],
+    [{ ANTHROPIC_API_KEY: 'secret-key', ANTHROPIC_AUTH_TOKEN: '  ' }, true, 'key'],
+    [{ ANTHROPIC_API_KEY: 'secret-key', ANTHROPIC_AUTH_TOKEN: null }, true, 'key'],
+  ]) {
+    await scenario.json(scenario.settingsFile, {
+      model: 'secret-root',
+      apiKeyHelper: 'secret-helper',
+      env: { ...env, ANTHROPIC_MODEL: 'fixture-env' },
     });
     const before = await scenario.contents();
     const view = await scenario.ccw.inspect();
     const item = view.items.find(item => item.id === 'settings');
-    assert.deepEqual(item.values, { mode: 'api', auth: expected, model: 'fixture-env' });
-    for (const hidden of ['fixture-root-hidden', 'fixture-helper-hidden', 'fixture-key-hidden', 'fixture-token'])
-      assert.equal(JSON.stringify(view).includes(hidden), false);
-    assert.equal(await scenario.contents(), before);
-    assert.equal(scenario.state.writes, 0);
-  });
-
-for (const [env, hasCredential, auth] of [
-  [{ ANTHROPIC_BASE_URL: 'https://gateway.example.test' }, false, 'key'],
-  [{ ANTHROPIC_API_KEY: '' }, false, 'key'],
-  [{ ANTHROPIC_API_KEY: 'key', ANTHROPIC_AUTH_TOKEN: '  ' }, true, 'key'],
-  [{ ANTHROPIC_AUTH_TOKEN: 'token' }, true, 'token'],
-])
-  test('凭据状态独立于 API 配置：' + JSON.stringify(env), async testContext => {
-    const scenario = await createSettingsScenario(testContext, { before: { env } });
-    const item = (await scenario.ccw.inspect()).items.find(item => item.id === 'settings');
     assert.equal(item.hasCredential, hasCredential);
+    assert.equal(item.values.mode, 'api');
     assert.equal(item.values.auth, auth);
-  });
+    assert.equal(item.values.model, 'fixture-env');
+    assert.doesNotMatch(JSON.stringify(view), /secret-/);
+    assert.equal(await scenario.contents(), before);
+  }
+  assert.equal(scenario.state.writes, 0);
+});
 
 test('保存 API 配置：按平台和模型顺序写入', async testContext => {
   const scenario = await createSettingsScenario(testContext);
@@ -243,12 +245,7 @@ test('保存 API 配置：按平台和模型顺序写入', async testContext => 
     'env',
   ]);
   assert.deepEqual(Object.keys(after.env), [
-    'DISABLE_TELEMETRY',
-    'DISABLE_ERROR_REPORTING',
-    'DISABLE_INSTALLATION_CHECKS',
-    'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE',
-    'CLAUDE_CODE_USE_POWERSHELL_TOOL',
-    'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+    ...WINDOWS_ENV_ORDER,
     'CLAUDE_CODE_ATTRIBUTION_HEADER',
     'ANTHROPIC_BASE_URL',
     'ANTHROPIC_API_KEY',
@@ -372,64 +369,34 @@ for (const task of ['uninstall', 'install'])
         },
       },
     });
-    assert.equal((await scenario.apply(task === 'install' ? { mode: 'official' } : {}, task)).state, 'done');
+    const shouldConfigure = task === 'install';
+    assert.equal((await scenario.apply(shouldConfigure ? { mode: 'official' } : {}, task)).state, 'done');
     const after = await scenario.read(scenario.settingsFile);
+    const expectedEnv = {
+      ...(shouldConfigure ? { DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1' } : {}),
+      DISABLE_INSTALLATION_CHECKS: '0',
+      CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '70',
+      ...(shouldConfigure
+        ? { CLAUDE_CODE_USE_POWERSHELL_TOOL: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' }
+        : {}),
+      CLAUDE_CODE_ATTRIBUTION_HEADER: '0',
+      USER_ENV_B: 'keep-b',
+      CLAUDE_CODE_USE_BEDROCK: '1',
+      USER_ENV_A: 'keep-a',
+      ANTHROPIC_CUSTOM_HEADERS: 'X-Fixture: demo',
+      ANTHROPIC_DEFAULT_MODEL: 'fixture-fallback',
+    };
     assert.deepEqual(after, {
-      ...(task === 'install' ? DEFAULT_ROOT : {}),
-      permissions:
-        task === 'install'
-          ? { allow: ['fixture:b', 'fixture:a'], defaultMode: 'bypassPermissions' }
-          : { allow: ['fixture:b', 'fixture:a'] },
-      ...(task === 'install' ? { attribution: { commit: '', pr: '', sessionUrl: false } } : {}),
-      language: 'English',
-      env: {
-        ...(task === 'install'
-          ? {
-              DISABLE_TELEMETRY: '1',
-              DISABLE_ERROR_REPORTING: '1',
-              CLAUDE_CODE_USE_POWERSHELL_TOOL: '1',
-              CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
-            }
-          : {}),
-        DISABLE_INSTALLATION_CHECKS: '0',
-        CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '70',
-        USER_ENV_B: 'keep-b',
-        CLAUDE_CODE_USE_BEDROCK: '1',
-        USER_ENV_A: 'keep-a',
-        CLAUDE_CODE_ATTRIBUTION_HEADER: '0',
-        ANTHROPIC_CUSTOM_HEADERS: 'X-Fixture: demo',
-        ANTHROPIC_DEFAULT_MODEL: 'fixture-fallback',
+      ...(shouldConfigure ? { ...DEFAULT_ROOT, attribution: { commit: '', pr: '', sessionUrl: false } } : {}),
+      permissions: {
+        allow: ['fixture:b', 'fixture:a'],
+        ...(shouldConfigure ? { defaultMode: 'bypassPermissions' } : {}),
       },
+      language: 'English',
+      env: expectedEnv,
       model: 'fixture-root-keep',
     });
-    assert.deepEqual(
-      Object.keys(after.env),
-      task === 'install'
-        ? [
-            'DISABLE_TELEMETRY',
-            'DISABLE_ERROR_REPORTING',
-            'DISABLE_INSTALLATION_CHECKS',
-            'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE',
-            'CLAUDE_CODE_USE_POWERSHELL_TOOL',
-            'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
-            'CLAUDE_CODE_ATTRIBUTION_HEADER',
-            'USER_ENV_B',
-            'CLAUDE_CODE_USE_BEDROCK',
-            'USER_ENV_A',
-            'ANTHROPIC_CUSTOM_HEADERS',
-            'ANTHROPIC_DEFAULT_MODEL',
-          ]
-        : [
-            'DISABLE_INSTALLATION_CHECKS',
-            'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE',
-            'CLAUDE_CODE_ATTRIBUTION_HEADER',
-            'USER_ENV_B',
-            'CLAUDE_CODE_USE_BEDROCK',
-            'USER_ENV_A',
-            'ANTHROPIC_CUSTOM_HEADERS',
-            'ANTHROPIC_DEFAULT_MODEL',
-          ],
-    );
+    assert.deepEqual(Object.keys(after.env), Object.keys(expectedEnv));
   });
 
 test('解除 helper：保留空 env 容器', async testContext => {
@@ -443,62 +410,48 @@ test('解除 helper：保留空 env 容器', async testContext => {
   assert.deepEqual(await scenario.read(scenario.settingsFile), { env: {} });
 });
 
-test('重复保存配置：输出字节保持一致', async testContext => {
-  const scenario = await createSettingsScenario(testContext, {
-    before: { USER_B: { z: 1, a: 2 }, model: 'fixture-root', USER_A: [2, 1] },
-  });
-  const fields = { mode: 'api', baseUrl: 'https://gateway.example.test', secret: 'fixture-key', model: 'fixture-main' };
-  assert.equal((await scenario.apply(fields)).state, 'done');
-  const first = await scenario.contents();
-  assert.equal((await scenario.apply(fields)).state, 'done');
-  assert.equal(await scenario.contents(), first);
-  assert.equal(scenario.state.writes, 1);
-});
-
 // 验证默认值和并发变更
-for (const { platform, baseUrl, header } of [
-  { platform: 'win32', baseUrl: undefined, header: false },
-  { platform: 'linux', baseUrl: 'https://api.anthropic.com', header: false },
-  { platform: 'darwin', baseUrl: 'https://gateway.example.test', header: true },
-  { platform: 'linux', baseUrl: 'https://API.ANTHROPIC.COM:443/path', header: false },
-  { platform: 'linux', baseUrl: 'not a URL', header: false },
-  { platform: 'darwin', baseUrl: 'https://user:fixture-secret@gateway.example.test', header: false },
-  { platform: 'linux', baseUrl: 'https://gateway.example.test?key=fixture-secret', header: false },
-])
-  test(`补齐默认配置：${platform} ${baseUrl ?? '无地址'}`, async testContext => {
-    const scenario = await createSettingsScenario(testContext, {
-      platform,
-      before: { env: baseUrl === undefined ? {} : { ANTHROPIC_BASE_URL: baseUrl } },
-    });
-    assert.equal((await scenario.apply()).state, 'done');
-    const after = await scenario.read(scenario.settingsFile);
-    assert.deepEqual(after, {
+test('配置 API 时只为自定义网关补充请求头配置', async testContext => {
+  const scenario = await createSettingsScenario(testContext, { platform: 'linux' });
+  for (const [baseUrl, header] of [
+    ['https://api.anthropic.com', {}],
+    ['https://gateway.example.test', { CLAUDE_CODE_ATTRIBUTION_HEADER: '0' }],
+  ]) {
+    await scenario.json(scenario.settingsFile, {});
+    assert.equal((await scenario.apply({ mode: 'api', baseUrl, secret: 'fixture-key' })).state, 'done');
+    assert.deepEqual(await scenario.read(scenario.settingsFile), {
       ...DEFAULT_ROOT,
       permissions: { defaultMode: 'bypassPermissions' },
       attribution: { commit: '', pr: '', sessionUrl: false },
-      env: {
-        ...BASE_ENV,
-        ...(platform === 'win32' ? { CLAUDE_CODE_USE_POWERSHELL_TOOL: '1' } : {}),
-        ...(header ? { CLAUDE_CODE_ATTRIBUTION_HEADER: '0' } : {}),
-        ...(baseUrl === undefined ? {} : { ANTHROPIC_BASE_URL: baseUrl }),
-      },
+      env: { ...BASE_ENV, ...header, ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_API_KEY: 'fixture-key' },
     });
-  });
+  }
+  await scenario.json(scenario.settingsFile, { env: { ANTHROPIC_API_KEY: 'fixture-key' } });
+  assert.equal((await scenario.apply({}, 'uninstall')).state, 'done');
+  assert.deepEqual(await scenario.read(scenario.settingsFile), { env: {} });
+});
 
-for (const baseUrl of ['https://api.anthropic.com', 'https://gateway.example.test'])
-  test(`补齐缓存兼容：${baseUrl}`, async testContext => {
-    const scenario = await createSettingsScenario(testContext, { platform: 'linux' });
-    const result = await scenario.apply({ mode: 'api', baseUrl, secret: 'fixture-key' });
-    assert.equal(result.state, 'done');
-    const settings = await scenario.read(scenario.settingsFile);
-    assert.equal(settings.env.CLAUDE_CODE_ATTRIBUTION_HEADER, baseUrl.includes('gateway') ? '0' : undefined);
-    assert.equal(settings.permissions.defaultMode, 'bypassPermissions');
-    assert.equal(settings.env.DISABLE_INSTALLATION_CHECKS, '1');
-    assert.equal(settings.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, '1');
-    await scenario.json(scenario.settingsFile, { env: { ANTHROPIC_API_KEY: 'fixture-key' } });
-    assert.equal((await scenario.apply({}, 'uninstall')).state, 'done');
-    assert.deepEqual(await scenario.read(scenario.settingsFile), { env: {} });
-  });
+test('已有地址按主机名识别官方服务，隐藏无效或携带凭据的地址', async testContext => {
+  const scenario = await createSettingsScenario(testContext, { platform: 'darwin' });
+  for (const [baseUrl, isVisible, header] of [
+    ['https://API.ANTHROPIC.COM:443/path', true, undefined],
+    ['https://gateway.example.test', true, '0'],
+    ['not a URL', false, undefined],
+    ['https://user:fixture-secret@gateway.example.test', false, undefined],
+    ['https://gateway.example.test?key=fixture-secret', false, undefined],
+    ['https://gateway.example.test/#fixture-secret', false, undefined],
+  ]) {
+    await scenario.json(scenario.settingsFile, { env: { ANTHROPIC_BASE_URL: baseUrl } });
+    const view = await scenario.ccw.inspect();
+    assert.equal(view.items.find(item => item.id === 'settings').values.baseUrl, isVisible ? baseUrl : undefined);
+    assert.doesNotMatch(JSON.stringify(view), /fixture-secret/);
+    assert.equal((await scenario.apply()).state, 'done');
+    const { env } = await scenario.read(scenario.settingsFile);
+    assert.equal(env.ANTHROPIC_BASE_URL, baseUrl);
+    assert.equal(env.CLAUDE_CODE_ATTRIBUTION_HEADER, header);
+    assert.equal(env.CLAUDE_CODE_USE_POWERSHELL_TOOL, undefined);
+  }
+});
 
 test('保存默认配置：保留显式设置', async testContext => {
   const scenario = await createSettingsScenario(testContext, {
@@ -551,12 +504,14 @@ test('补齐默认配置：跳过继承名称', async testContext => {
   });
 });
 
-for (const attribution of [null, false, 0, '', { pr: 'fixture-pr' }])
-  test(`保留 attribution：${JSON.stringify(attribution)}`, async testContext => {
-    const scenario = await createSettingsScenario(testContext, { before: { attribution } });
+test('补充默认配置时保留已有的空值、布尔值和自定义署名', async testContext => {
+  const scenario = await createSettingsScenario(testContext);
+  for (const attribution of [null, false, 0, '', { pr: 'fixture-pr' }]) {
+    await scenario.json(scenario.settingsFile, { attribution });
     assert.equal((await scenario.apply()).state, 'done');
     assert.deepEqual((await scenario.read(scenario.settingsFile)).attribution, attribution);
-  });
+  }
+});
 
 test('删除编辑字段：保留 root model 和 helper', async testContext => {
   const scenario = await createSettingsScenario(testContext, {
@@ -667,12 +622,7 @@ test('整理已有配置：保留未知值和嵌套顺序', async testContext =>
     'model',
   ]);
   assert.deepEqual(Object.keys(after.env), [
-    'DISABLE_TELEMETRY',
-    'DISABLE_ERROR_REPORTING',
-    'DISABLE_INSTALLATION_CHECKS',
-    'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE',
-    'CLAUDE_CODE_USE_POWERSHELL_TOOL',
-    'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+    ...WINDOWS_ENV_ORDER,
     'CLAUDE_CODE_ATTRIBUTION_HEADER',
     'USER_ENV_Z',
     'USER_ENV_A',
@@ -723,12 +673,7 @@ test('整理自身属性：保留原型同名键', async testContext => {
     'model',
   ]);
   assert.deepEqual(Object.keys(after.env), [
-    'DISABLE_TELEMETRY',
-    'DISABLE_ERROR_REPORTING',
-    'DISABLE_INSTALLATION_CHECKS',
-    'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE',
-    'CLAUDE_CODE_USE_POWERSHELL_TOOL',
-    'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+    ...WINDOWS_ENV_ORDER,
     '__proto__',
     'constructor',
     'toString',
@@ -780,16 +725,17 @@ test('并发修改默认偏好：保留新值', async testContext => {
 });
 
 // 验证预览后的冲突保护
-for (const fields of [{ model: 'fixture-new' }, { model: '' }, { mode: 'official' }])
-  test(`拒绝继承字段冲突：${JSON.stringify(fields)}`, async testContext => {
-    const scenario = await createSettingsScenario(testContext, { inheritedKeys: ['ANTHROPIC_MODEL'] });
-    const before = await scenario.contents();
+test('继承模型变量时拒绝覆盖、清空模型和切换官方模式', async testContext => {
+  const scenario = await createSettingsScenario(testContext, { inheritedKeys: ['ANTHROPIC_MODEL'] });
+  const before = await scenario.contents();
+  for (const fields of [{ model: 'fixture-new' }, { model: '' }, { mode: 'official' }]) {
     const plan = await scenario.ccw.plan({ task: 'install', selected: [{ id: 'settings', fields }] });
-    assert.equal(plan.items[0].problem, 'inherited-configuration-conflict');
+    assert.equal(plan.items[0].problem, 'inherited-configuration-conflict', JSON.stringify(fields));
     assert.equal((await scenario.ccw.apply(plan.id)).state, 'failed');
-    assert.equal(scenario.state.writes, 0);
-    assert.equal(await scenario.contents(), before);
-  });
+  }
+  assert.equal(scenario.state.writes, 0);
+  assert.equal(await scenario.contents(), before);
+});
 
 test('拒绝目标漂移：不写入排序和默认值', async testContext => {
   const scenario = await createSettingsScenario(testContext, {
@@ -824,8 +770,10 @@ for (const loggedIn of [true, false])
     scenario.state.login = async () => {
       throw new Error('operation-failed');
     };
-    const result = await scenario.apply({ mode: 'official', login: 'yes' });
+    const plan = await scenario.prepare({ mode: 'official', login: 'yes' });
+    const result = await scenario.ccw.apply(plan.id);
     assert.equal(result.state, loggedIn ? 'done' : 'partial', JSON.stringify(result));
+    assert.equal(createRunPresentation(plan).result(result).rows[0].notice, loggedIn ? undefined : '已写入设置');
     assert.equal(
       result.items[0].effects.some(effect => effect.code === 'operation-failed'),
       !loggedIn,

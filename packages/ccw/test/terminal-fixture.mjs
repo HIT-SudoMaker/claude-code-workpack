@@ -1,17 +1,15 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { createCcw } from '../dist/ccw.js';
 import { createMachine } from '../dist/machine.js';
 import { runTerminal } from '../dist/terminal.js';
 import { createTerminal } from '../dist/terminal-view.js';
 import { contentRow, describeRun } from '../dist/render.js';
 
-const interrupted = Promise.withResolvers();
-let wasCancelled = false;
-const terminal = createTerminal(() => {
-  wasCancelled = true;
-  interrupted.resolve();
-});
+const session = new AbortController();
+const terminal = createTerminal(() => session.abort());
 const scenario = process.argv[2];
 if (['home', 'narrow', 'compact', 'tiny'].includes(scenario)) {
   await runTerminal(
@@ -43,6 +41,7 @@ if (['home', 'narrow', 'compact', 'tiny'].includes(scenario)) {
   ].map(([kind, title]) => ({ id: kind, kind, title, facts: [] }));
   const page = () => ({
     title: 'SELECTION',
+    backLabel: '返回主菜单',
     rows: items.map((item, index) => ({
       ...contentRow(item),
       checked: checked.has(index),
@@ -61,7 +60,15 @@ if (['home', 'narrow', 'compact', 'tiny'].includes(scenario)) {
   assert.equal(result, 'submit');
   assert.deepEqual([...checked], [0, 1, 2, 3, 4, 5, 6]);
 } else if (scenario === 'settings') {
-  let planned = false;
+  const pending = Promise.withResolvers();
+  let reads = 0;
+  const ccw = createCcw({
+    platform: 'win32',
+    home: 'C:/fixture',
+    claudeRoot: 'C:/fixture/.claude',
+    cclineRoot: 'C:/fixture/.ccline',
+    machine: { read: () => (++reads === 1 ? pending.promise : Promise.resolve('{}')) },
+  });
   await runTerminal(
     {
       inspect: async () => ({
@@ -77,14 +84,9 @@ if (['home', 'narrow', 'compact', 'tiny'].includes(scenario)) {
         ],
         problems: [],
       }),
-      plan: async request => {
+      plan: (request, signal, progress) => {
         assert.deepEqual(request, { task: 'install', selected: [{ id: 'settings', fields: { language: 'English' } }] });
-        planned = true;
-        return {
-          id: 'settings-plan',
-          problem: null,
-          items: [{ id: 'settings', title: '默认语言', action: 'configure', changes: [], problem: null }],
-        };
+        return ccw.plan(request, signal, progress);
       },
       apply: async () => {
         throw new Error('未确认时不应写入');
@@ -92,38 +94,46 @@ if (['home', 'narrow', 'compact', 'tiny'].includes(scenario)) {
     },
     terminal,
   );
-  assert.equal(planned, true);
+  pending.resolve('{}');
+  assert.equal(reads, 2);
 } else if (scenario === 'suites') {
-  const items = ['mattpocock', 'ssre2'].map(name => ({
-    id: 'skill-set:' + name,
-    title: name,
+  const items = ['skill:amirc-research', 'skill-set:mattpocock', 'skill-set:ssre2'].map(id => ({
+    id,
+    title: id,
     kind: 'skill',
     canInstall: true,
     facts: [],
   }));
-  let planned = false;
+  let previews = 0;
   await runTerminal(
     {
       inspect: async () => ({ items, problems: [] }),
       plan: async request => {
         assert.deepEqual(request.selected, [{ id: 'skill-set:ssre2' }]);
-        planned = true;
         return {
-          id: 'suite-plan',
+          id: 'plan-' + ++previews,
           problem: null,
-          items: [{ id: items[1].id, title: 'SSRE2', action: 'install', changes: [], problem: null }],
+          items: [{ id: request.selected[0].id, title: 'SSRE2', action: 'install', changes: [], problem: null }],
         };
       },
-      apply: async () => {
-        throw new Error('预览快捷键不能确认执行');
+      apply: async (id, signal, progress) => {
+        assert.equal(id, 'plan-2', '只执行确认过的第二次预览');
+        progress({ kind: 'started', id: 'skill-set:ssre2' });
+        await once(signal, 'abort');
+        return {
+          state: 'cancelled',
+          items: [{ id: 'skill-set:ssre2', title: 'SSRE2', state: 'cancelled', effects: [] }],
+        };
       },
     },
     terminal,
+    session.signal,
   );
-  assert.equal(planned, true);
+  assert.equal(session.signal.aborted, false);
 } else if (scenario === 'notes') {
   const page = {
     title: '清理数据\nFIRST_NOTE\nSECOND_NOTE\nLAST_NOTE',
+    backLabel: '返回主菜单',
     rows: Array.from({ length: 24 }, (_, index) => ({ label: 'entry-' + index, checked: false })),
     submitLabel: '查看变更',
   };
@@ -146,7 +156,8 @@ if (['home', 'narrow', 'compact', 'tiny'].includes(scenario)) {
       { symbol: '✕', title: 'LAST_ITEM', status: '安装失败' },
     ],
   };
-  terminal.show(view);
+  const interrupted = Promise.withResolvers();
+  terminal.show(view, interrupted.resolve);
   await interrupted.promise;
   const report = describeRun({ ...view, title: '运行结果 · 部分完成' });
   assert.equal(await terminal.choose(report, ['返回主菜单']), 0);
@@ -180,7 +191,7 @@ if (['home', 'narrow', 'compact', 'tiny'].includes(scenario)) {
   console.log('CHILD_OK');
 } else if (scenario === 'cancel') {
   assert.equal(await terminal.form('CANCEL_READY', [{ key: 'value', label: '文本', value: '' }], () => null), null);
-  assert.equal(wasCancelled, true);
+  assert.equal(session.signal.aborted, true);
   process.exitCode = 130;
 } else if (scenario === 'waiting') {
   const late = Promise.withResolvers();

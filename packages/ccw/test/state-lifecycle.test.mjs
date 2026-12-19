@@ -177,7 +177,11 @@ test('并行准备完成顺序不同，仍按预览顺序执行和复核，漂�
     ids,
   );
   const checked = [];
+  const presentation = createRunPresentation(plan);
+  let verifying;
   const result = await ccw.apply(plan.id, undefined, event => {
+    const view = presentation.progress(event);
+    if (event.kind === 'verifying') verifying = view;
     if (event.kind !== 'checked') return;
     checked.push([event.id, event.result.state]);
     if (event.id === second) {
@@ -191,6 +195,9 @@ test('并行准备完成顺序不同，仍按预览顺序执行和复核，漂�
   ]);
   assert.deepEqual(writes, ids);
   assert.deepEqual(finalReads, ids);
+  assert.equal(verifying.title, '正在复核');
+  assert.match(verifying.summary, /初步结果.*完成 2/);
+  assert.match(presentation.result(result).summary, /完成 1.*部分完成 1/);
   assert.equal(result.state, 'partial');
   assert.deepEqual(
     result.items.map(({ id, state }) => [id, state]),
@@ -363,16 +370,13 @@ test('取消保留此前成功与失败，只停止未执行项目', async testC
   const events = [];
   let stopped;
   const result = await scenario.ccw.apply(plan.id, abort.signal, event => {
-    events.push(event.kind + ':' + event.id);
+    events.push(event.kind);
     const view = progress.progress(event);
     if (event.kind === 'checked' && event.id === 'plugin:serena@claude-plugins-official') stopped = view.rows[2].status;
     if (event.kind === 'started' && event.id === 'plugin:serena@claude-plugins-official') abort.abort();
   });
   assert.match(stopped, /已停止/);
-  assert.ok(
-    events.indexOf('checked:plugin:serena@claude-plugins-official') <
-      events.indexOf('finished:plugin:serena@claude-plugins-official'),
-  );
+  assert.deepEqual(events.slice(-5), ['checked', 'verifying', 'finished', 'finished', 'finished']);
   assert.equal(result.state, 'cancelled');
   assert.deepEqual(
     result.items.map(item => item.state),

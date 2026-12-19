@@ -6,7 +6,8 @@ import type { Context, Domain } from './model.js';
 export function createMcpDomain(ctx: Context): Domain {
   const readRegistrations = async () => object((await json(ctx.machine, ctx.stateFile)).mcpServers);
   return {
-    async inspect() {
+    async inspect(scope) {
+      if (scope === 'install') return { items: [], problems: [] };
       const items = Object.keys(await readRegistrations()).map(name => ({
         id: 'mcp:' + name,
         title: name,

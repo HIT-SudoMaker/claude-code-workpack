@@ -1,8 +1,8 @@
 import os from 'node:os';
 
-import type { Ccw, Item, Pick, Request } from './ccw.js';
-import { skillSuiteFor } from './management-catalog.js';
+import type { Ccw, Inspection, Item, Pick, Plan, Request } from './ccw.js';
 import { errorCode } from './machine.js';
+import { skillInstallOptionFor } from './management-catalog.js';
 import { apiConfigurationProblem, MODEL_FIELDS } from './settings.js';
 import {
   HOME_TITLE,
@@ -20,30 +20,58 @@ import {
   reason,
   safeText,
   createRunPresentation,
+  skillRegistrationPending,
+  skillInspectionAction,
 } from './render.js';
 import type { MenuRow, RunView, SettingsEditor } from './render.js';
 
+const EXIT_LABEL = '退出程序';
+const INSTALL = {
+  id: 'install',
+  label: '安装配置',
+  detail: '安装、更新或配置',
+  scope: 'install',
+  capability: 'canInstall',
+  notice: '',
+  empty: '没有可安装或配置的项目',
+  confirm: '确认应用',
+} as const;
 const HOME_ACTIONS = [
-  { label: '安装配置', id: 'install', detail: '管理工具与偏好' },
-  { label: '检查状态', id: 'inspect', detail: '只读查看工具配置' },
-  { label: '移除程序', id: 'uninstall', detail: '保留会话和个人文件' },
-  { label: '清理数据', id: 'clean', detail: '永久删除所选数据' },
-  { label: '退出程序', id: 'exit', detail: '返回终端' },
-] as const;
-
-const TASK_TEXT = {
-  install: { title: '安装配置', empty: '没有可配置项目', confirm: '确认应用' },
-  uninstall: {
-    title: '移除程序\n保留会话记录和个人文件，移除所选接入配置',
+  INSTALL,
+  { id: 'inspect', label: '检查状态', detail: '只读查看工具配置', scope: 'contents' },
+  {
+    id: 'uninstall',
+    label: '移除程序',
+    detail: '保留会话和个人文件',
+    scope: 'contents',
+    capability: 'canUninstall',
+    notice: '移除所选程序或停用相关功能，保留会话记录和个人文件',
     empty: '没有可移除项目',
     confirm: '确认移除',
   },
-  clean: {
-    title: '清理数据\n删除所选数据，保留程序、配置与凭据',
+  {
+    id: 'clean',
+    label: '清理数据',
+    detail: '永久删除所选数据',
+    scope: 'data',
+    capability: 'canClean',
+    notice: '确认后永久删除所选数据，保留程序、配置与凭据',
     empty: '没有可清理数据',
-    confirm: '确认清理',
+    confirm: '确认永久删除',
   },
+  { id: 'exit', label: EXIT_LABEL, detail: '返回终端' },
+] as const;
+
+const RESTORE = {
+  id: 'restore',
+  label: '恢复已移出项目',
+  capability: 'canRestore',
+  notice: '只恢复到原位置，保留现有入口。技能来源可在检查状态中核对。',
+  empty: '没有可恢复项目',
+  confirm: '确认恢复',
 } as const;
+type Task = Extract<(typeof HOME_ACTIONS)[number], { id: Request['task'] }> | typeof RESTORE;
+type SettingsDraft = NonNullable<Pick['fields']>;
 
 interface TerminalSession {
   readonly ccw: Ccw;
@@ -56,6 +84,9 @@ interface SelectionEntry {
   readonly item: Item;
   readonly key: string;
   readonly editor?: SettingsEditor;
+  readonly suiteKey?: string;
+  readonly row: MenuRow;
+  draft?: SettingsDraft;
 }
 
 /** 多选页面快照 */
@@ -66,6 +97,7 @@ export interface SelectionPage {
     readonly editable?: boolean;
   })[];
   readonly submitLabel: string;
+  readonly backLabel: string;
   readonly focus?: number;
 }
 
@@ -112,8 +144,8 @@ export interface Terminal {
     page: SelectionPage,
     change: (event: SelectionChange) => SelectionPage,
   ): Promise<'submit' | 'cancel' | { readonly kind: 'edit'; readonly index: number }>;
-  /** 更新执行视图 */
-  show(view: RunView): void;
+  /** 更新执行视图，仅在执行阶段允许停止当前批次 */
+  show(view: RunView, stopBatch?: () => void): void;
 }
 
 /** 运行终端交互流程 */
@@ -121,50 +153,82 @@ export async function runTerminal(ccw: Ccw, terminal: Terminal, signal?: AbortSi
   const session = { ccw, terminal, signal, details };
   while (!signal?.aborted) {
     const choice = await terminal.choose(HOME_TITLE, HOME_ACTIONS, 0, { home: true });
-    const action = HOME_ACTIONS[choice]?.id;
-    if (action === undefined || action === 'exit' || signal?.aborted) return;
-    const inspection = await terminal.wait(
-      '检查状态',
-      reading => ccw.inspect(reading, action === 'clean' ? 'data' : action === 'install' ? 'install' : 'contents'),
-      signal,
-    );
+    const action = HOME_ACTIONS[choice];
+    if (!action || action.id === 'exit' || signal?.aborted) return;
+    const isData = action.scope === 'data';
+    let inspection: Inspection | null;
+    try {
+      inspection = await terminal.wait(
+        isData ? '正在统计可清理的数据' : '正在检查本机配置',
+        reading => ccw.inspect(reading, action.scope),
+        signal,
+      );
+    } catch (error) {
+      if (signal?.aborted) return;
+      const title = isData ? '数据统计失败' : '检查失败';
+      await terminal.choose(title + '\n' + describeChange({ code: errorCode(error) }, details), [BACK_TO_HOME]);
+      continue;
+    }
     if (!inspection || signal?.aborted) continue;
-    if (action === 'inspect') {
-      const system = process.platform === 'win32' ? 'Windows' : process.platform === 'darwin' ? 'macOS' : 'Linux';
-      const environment = `系统 ${system} (${os.arch()}) · Node ${process.version}`;
-      const home = details ? '\n主目录 ' + safeText(os.homedir()).replaceAll('\n', ' ') : '';
-      await terminal.choose(`检查状态\n${environment}${home}\n\n${describeInspection(inspection, details)}`, [
-        BACK_TO_HOME,
-      ]);
+    if (action.id === 'inspect') await showInspection(session, inspection);
+    else await runTask(session, action, inspection);
+  }
+}
+
+/** 从检查页预览技能和恢复操作 */
+async function showInspection(session: TerminalSession, inspection: Inspection) {
+  const actions = inspection.items.map(skillInspectionAction).filter(action => action !== undefined);
+  const backups = inspection.items.filter(item => item.canRestore);
+  const choices = actions.map(action => action.label);
+  if (backups.length) choices.push(RESTORE.label);
+  const title = '检查状态\n' + describeSystemInspection(inspection, session.details);
+  while (!session.signal?.aborted) {
+    const index = await session.terminal.choose(title, [...choices, BACK_TO_HOME], choices.length);
+    const selected = actions[index];
+    if (!selected) {
+      if (backups.length && index === actions.length) await runTask(session, RESTORE, { items: backups, problems: [] });
+      return;
+    }
+    if (await previewAndApply(session, INSTALL, [{ id: selected.id }])) return;
+  }
+}
+
+function describeSystemInspection(inspection: Inspection, details: boolean) {
+  const system = process.platform === 'win32' ? 'Windows' : process.platform === 'darwin' ? 'macOS' : 'Linux';
+  const environment = `系统 ${system} (${os.arch()}) · Node ${process.version}`;
+  const home = details ? '\n主目录 ' + safeText(os.homedir()).replaceAll('\n', ' ') : '';
+  return `${environment}${home}\n\n${describeInspection(inspection, details)}`;
+}
+
+/** 展示可操作项目和检查失败原因 */
+async function runTask(session: TerminalSession, task: Task, { items, problems }: Inspection) {
+  const { terminal, signal, details } = session;
+  const available: Item[] = [];
+  const unavailable: Item[] = [];
+  for (const item of items) {
+    if (item[task.capability]) available.push(item);
+    else if (item.problem) unavailable.push(item);
+  }
+  const warning =
+    unavailable.length || problems.length ? describeInspection({ items: unavailable, problems }, details) : '';
+  if (!available.length) {
+    await terminal.choose(task.label + '\n' + (warning || task.empty), [BACK_TO_HOME]);
+    return;
+  }
+  const title = [task.label, task.notice, unavailable.length && '以下项目暂不可操作', warning]
+    .filter(Boolean)
+    .join('\n');
+  const menu = createTaskMenu(terminal, task.id, available, title);
+  while (!signal?.aborted) {
+    const response = await terminal.select(menu.page(), menu.change);
+    if (response === 'cancel') return;
+    if (typeof response === 'object') {
+      await menu.edit(response.index);
       continue;
     }
-    const task: Request['task'] = action;
-    const text = TASK_TEXT[task];
-    const capability = task === 'install' ? 'canInstall' : task === 'clean' ? 'canClean' : 'canUninstall';
-    const items = inspection.items.filter(item => item[capability] === true);
-    const unavailable = {
-      items: inspection.items.filter(item => item.problem && !items.includes(item)),
-      problems: inspection.problems,
-    };
-    const inspectionNotice =
-      unavailable.items.length || unavailable.problems.length
-        ? '\n以下项目检查未完成或暂不可操作\n' + describeInspection(unavailable, details)
-        : '';
-    if (!items.length) {
-      await terminal.choose(inspectionNotice || text.empty, [BACK_TO_HOME]);
-      continue;
-    }
-    const menu = createTaskMenu(terminal, task, items, text.title + inspectionNotice);
-    while (!signal?.aborted) {
-      const response = await terminal.select(menu.page(), menu.change);
-      if (response === 'cancel') break;
-      if (typeof response === 'object') {
-        await menu.edit(response.index);
-        continue;
-      }
-      const selected = await menu.submit();
-      if (selected && (await previewAndApply(session, task, selected))) break;
-    }
+    const selected = await menu.submit();
+    if (!selected) continue;
+    if (await previewAndApply(session, task, selected)) return;
   }
 }
 
@@ -172,69 +236,74 @@ export async function runTerminal(ccw: Ccw, terminal: Terminal, signal?: AbortSi
 function createTaskMenu(terminal: Terminal, task: Request['task'], items: readonly Item[], title: string) {
   const entries = items.flatMap<SelectionEntry>(item => {
     if (task === 'install' && item.kind === 'settings')
-      return SETTINGS_EDITORS.map(editor => ({ item, editor, key: item.id + '/' + editor }));
-    return [{ item, key: item.id }];
+      return SETTINGS_EDITORS.map(editor => ({
+        item,
+        editor,
+        key: item.id + '/' + editor,
+        row: settingsRow(item, editor),
+      }));
+    const suite = task === 'uninstall' && item.skillSet;
+    return [{ item, key: item.id, row: contentRow(item, task), ...(suite ? { suiteKey: 'skill-set:' + suite } : {}) }];
   });
-  const selected = new Map<string, Pick>();
-  const drafts = new Map<string, Pick>();
-  if (task === 'install')
-    for (const entry of entries)
-      if (!entry.item.problem && skillSuiteFor(entry.item.id)) selected.set(entry.key, { id: entry.item.id });
-  const suiteByMember = new Map(
-    entries.flatMap(({ key, item }) =>
-      task === 'uninstall' && item.skillSet ? [[key, 'skill-set:' + item.skillSet] as const] : [],
-    ),
-  );
-  const selectedPicks = () =>
-    [...selected].flatMap(([key, pick]) => {
-      const suite = suiteByMember.get(key);
-      return suite && selected.has(suite) ? [] : [pick];
-    });
-  const remember = (key: string, pick: Pick) => {
-    drafts.set(key, pick);
-    selected.set(key, pick);
-  };
-
+  const selected = new Map<string, SelectionEntry>();
+  let shouldShowEmptyHint = false;
   let focus = 0;
-  const page = (): SelectionPage => ({
-    title,
-    submitLabel: previewLabel(task, selectedPicks()),
-    focus,
-    rows: entries.map(entry => {
-      const draft = drafts.get(entry.key);
-      const row = entry.editor ? settingsRow(entry.item, entry.editor, draft?.fields) : contentRow(entry.item, task);
-      return {
-        ...row,
-        checked: selected.has(entry.key),
-        editable: entry.editor !== undefined,
-      };
-    }),
-  });
+
+  const isCovered = (entry: SelectionEntry) => entry.suiteKey !== undefined && selected.has(entry.suiteKey);
+
+  function page(): SelectionPage {
+    let count = 0;
+    let suites = 0;
+    let settings = 0;
+    let hasDraft = false;
+    const rows = entries.map(entry => {
+      const { key, item, editor, draft } = entry;
+      const isChecked = selected.has(key);
+      if (draft) hasDraft = true;
+      if (isChecked && !isCovered(entry)) {
+        if (editor) settings++;
+        else count++;
+        if (task === 'install' && key.startsWith('skill-set:')) suites++;
+      }
+      const row = isChecked && editor && draft ? settingsRow(item, editor, draft) : entry.row;
+      return { ...row, checked: isChecked, editable: editor !== undefined };
+    });
+    const submitLabel = shouldShowEmptyHint
+      ? reason('empty-selection')
+      : `查看变更 · ${count + (settings ? 1 : 0)} 项` +
+        (suites ? ` · 含 ${suites} 套技能` : '') +
+        (settings > 1 ? ` · ${settings} 项设置合并预览` : '');
+    const backLabel = hasDraft
+      ? '返回主菜单（放弃选择和草稿）'
+      : selected.size
+        ? '返回主菜单（放弃本次选择）'
+        : BACK_TO_HOME;
+    return { title, rows, submitLabel, backLabel, focus };
+  }
 
   function setChecked(entry: SelectionEntry, isChecked: boolean) {
-    if (!isChecked) {
-      selected.delete(entry.key);
-      return;
-    }
-    selected.set(entry.key, drafts.get(entry.key) ?? { id: entry.item.id });
+    shouldShowEmptyHint = false;
+    if (isChecked) selected.set(entry.key, entry);
+    else selected.delete(entry.key);
   }
 
   // 切换单项或整页选择
   function change(event: SelectionChange) {
     if (event.kind === 'all') {
-      const shouldSelectAll = entries.some(entry => !selected.has(entry.key));
+      const shouldSelectAll = selected.size !== entries.length;
       for (const entry of entries) setChecked(entry, shouldSelectAll);
       return page();
     }
     const entry = entries[event.index];
     if (!entry) return page();
+    focus = event.index;
     const isChecked = !selected.has(entry.key);
     setChecked(entry, isChecked);
     if (task === 'uninstall') {
-      const suite = suiteByMember.get(entry.key);
+      const suite = entry.suiteKey;
       if (suite && !isChecked) selected.delete(suite);
       if (entry.key.startsWith('skill-set:'))
-        for (const member of entries) if (suiteByMember.get(member.key) === entry.key) setChecked(member, isChecked);
+        for (const member of entries) if (member.suiteKey === entry.key) setChecked(member, isChecked);
     }
     return page();
   }
@@ -243,96 +312,60 @@ function createTaskMenu(terminal: Terminal, task: Request['task'], items: readon
     focus = index;
     const entry = entries[index];
     if (!entry?.editor) return;
-    const pick = await configure(entry.item, entry.editor, terminal, drafts.get(entry.key));
-    if (pick) remember(entry.key, pick);
+    const draft = await configure(entry.item, entry.editor, terminal, entry.draft);
+    if (draft) {
+      entry.draft = draft;
+      setChecked(entry, true);
+    }
   }
 
   // 补齐设置并提交选择
   async function submit() {
-    if (!selected.size) return;
-    for (const { item, key, editor } of entries) {
-      if (!editor || !selected.has(key) || selected.get(key)?.fields) continue;
-      const pick = savedSelection(item, editor) ?? (await configure(item, editor, terminal, drafts.get(key)));
-      if (!pick) return;
-      remember(key, pick);
+    if (!selected.size) {
+      shouldShowEmptyHint = true;
+      return;
     }
-    return selectedPicks();
+    for (const entry of entries) {
+      const { item, key, editor } = entry;
+      if (!editor || entry.draft || !selected.has(key)) continue;
+      const draft = savedSettings(item, editor) ?? (await configure(item, editor, terminal));
+      if (!draft) return;
+      entry.draft = draft;
+    }
+    const picks = new Map<string, Pick>();
+    for (const entry of selected.values()) {
+      if (isCovered(entry)) continue;
+      const { id } = entry.item;
+      const { draft } = entry;
+      picks.set(id, draft ? { id, fields: { ...picks.get(id)?.fields, ...draft } } : { id });
+    }
+    return [...picks.values()];
   }
   return { page, change, edit, submit };
 }
 
-/** 预览并执行已确认的计划 */
-async function previewAndApply(
-  { ccw, terminal, signal, details }: TerminalSession,
-  task: Request['task'],
-  selected: readonly Pick[],
-) {
-  try {
-    const picks = mergeSelections(selected);
-    const plan = await terminal.wait(
-      '准备变更',
-      (reading, update) => ccw.plan({ task, selected: picks }, reading, event => update?.(describePreparation(event))),
-      signal,
-    );
-    if (!plan) return false;
-    const isBlocked = !!plan.problem || plan.items.every(item => item.problem !== null);
-    const confirmation = await terminal.choose(
-      '变更预览\n' + describePlan(plan, details),
-      isBlocked ? ['返回修改'] : [TASK_TEXT[task].confirm, '返回修改'],
-      isBlocked ? 0 : 1,
-    );
-    if (isBlocked || confirmation !== 0) return false;
-    const presentation = createRunPresentation(plan, task, details);
-    terminal.show(presentation.progress());
-    const result = await ccw.apply(plan.id, signal, event => {
-      if (task === 'clean' && event.kind === 'effect') return;
-      terminal.show(presentation.progress(event));
-    });
-    await terminal.choose(describeRun(presentation.result(result)), [BACK_TO_HOME]);
-    return true;
-  } catch (error) {
-    if (signal?.aborted) return false;
-    await terminal.choose('操作失败：' + describeChange({ code: errorCode(error) }, details), ['返回修改']);
-  }
-  return false;
-}
-
-/** 显示已选项目数和套件数 */
-function previewLabel(task: Request['task'], selected: readonly Pick[]) {
-  const count = task === 'install' ? selected.filter(pick => pick.id.startsWith('skill-set:')).length : 0;
-  return `查看变更 · ${selected.length} 项` + (count ? ` · 含 ${count} 套技能` : '');
-}
-
 /** 复用已有连接和偏好设置 */
-function savedSelection(item: Item, editor: SettingsEditor): Pick | undefined {
+function savedSettings(item: Item, editor: SettingsEditor): SettingsDraft | undefined {
   const values = item.values ?? {};
   if (item.problem) return;
-  if (editor !== 'connection')
-    return { id: item.id, fields: { [editor]: values[editor] ?? PREFERENCE_EDITORS[editor].defaultValue } };
+  if (editor !== 'connection') return { [editor]: values[editor] ?? PREFERENCE_EDITORS[editor].defaultValue };
   if (
     values.mode === 'official' ||
     (effectiveConnection(values, item.facts) === 'api' &&
       apiConfigurationProblem(values.baseUrl, item.hasCredential === true) === null)
   )
-    return { id: item.id, fields: {} };
+    return {};
 }
 
 /** 编辑设置草稿 */
-async function configure(item: Item, editor: SettingsEditor, terminal: Terminal, prior?: Pick): Promise<Pick | null> {
-  const values = { ...item.values, ...prior?.fields };
+async function configure(item: Item, editor: SettingsEditor, terminal: Terminal, prior?: SettingsDraft) {
+  const values = { ...item.values, ...prior };
   if (editor !== 'connection') {
     const { label, choices, defaultValue } = PREFERENCE_EDITORS[editor];
-    const current = values[editor] ?? defaultValue;
-    const index = await terminal.choose(
-      label,
-      [...choices.map(choice => choice.label), '返回'],
-      Math.max(
-        0,
-        choices.findIndex(choice => choice.value === current),
-      ),
-    );
+    const current = choices.findIndex(choice => choice.value === (values[editor] ?? defaultValue));
+    const index = await terminal.choose(label, [...choices.map(choice => choice.label), '返回'], Math.max(0, current));
     const choice = choices[index];
-    return choice ? { id: item.id, fields: { [editor]: choice.value } } : null;
+    return choice ? { [editor]: choice.value } : null;
   }
   const mode = await terminal.choose(
     '模型配置',
@@ -340,14 +373,7 @@ async function configure(item: Item, editor: SettingsEditor, terminal: Terminal,
     effectiveConnection(values, item.facts) === 'api' ? 1 : 0,
   );
   if (mode === 2) return null;
-  if (mode === 0)
-    return {
-      id: item.id,
-      fields: {
-        mode: 'official',
-        login: 'yes',
-      },
-    };
+  if (mode === 0) return { mode: 'official', login: 'yes' };
   const hasSavedCredential = item.hasCredential === true;
   const fields = await terminal.form(
     '第三方 API',
@@ -356,7 +382,7 @@ async function configure(item: Item, editor: SettingsEditor, terminal: Terminal,
       {
         key: 'secret',
         label: 'API Key',
-        value: prior?.fields?.secret ?? '',
+        value: prior?.secret ?? '',
         secret: true,
         placeholder: hasSavedCredential ? '留空保留现有凭据' : '必填',
       },
@@ -374,27 +400,86 @@ async function configure(item: Item, editor: SettingsEditor, terminal: Terminal,
         : null;
     },
   );
-  return fields
-    ? {
-        id: item.id,
-        fields: {
-          ...fields,
-          mode: 'api',
-          auth: fields.secret?.trim() ? 'key' : (values.auth ?? 'key'),
-        },
-      }
-    : null;
+  if (!fields) return null;
+  const auth = fields.secret?.trim() ? 'key' : (item.values?.auth ?? 'key');
+  return { ...fields, mode: 'api', auth };
 }
 
-/** 按字段合并同一对象的草稿 */
-function mergeSelections(selections: Iterable<Pick>): Pick[] {
-  const merged = new Map<string, Pick>();
-  for (const selection of selections) {
-    const prior = merged.get(selection.id);
-    merged.set(selection.id, {
-      ...selection,
-      ...(prior?.fields || selection.fields ? { fields: { ...prior?.fields, ...selection.fields } } : {}),
-    });
+/** 重新预览未完成的技能 */
+async function previewAndApply(session: TerminalSession, task: Task, selected: readonly Pick[]) {
+  let request: readonly Pick[] | undefined = selected;
+  let applied = false;
+  while (request && !session.signal?.aborted) {
+    const plan = await confirmPlan(session, task, request);
+    if (!plan) break;
+    applied = true;
+    request = await applyPlan(session, task.id, plan);
   }
-  return [...merged.values()];
+  return applied;
+}
+
+/** 预览失败或返回修改时保留本次选择 */
+async function confirmPlan(
+  { ccw, terminal, signal, details }: TerminalSession,
+  { id: task, label, confirm }: Task,
+  selected: readonly Pick[],
+) {
+  let plan: Plan | null;
+  try {
+    plan = await terminal.wait(
+      '正在准备变更预览',
+      (reading, update) => ccw.plan({ task, selected }, reading, event => update?.(describePreparation(event))),
+      signal,
+    );
+  } catch (error) {
+    if (!signal?.aborted)
+      await terminal.choose('预览失败 · 未执行变更\n' + describeChange({ code: errorCode(error) }, details), [
+        '返回修改',
+      ]);
+    return;
+  }
+  if (!plan || signal?.aborted) return;
+  const isBlocked = !!plan.problem || plan.items.every(item => item.problem !== null || item.action === 'keep');
+  const submit = plan.items.every(item => item.problem || item.action === 'register' || item.action === 'keep')
+    ? '确认补登记'
+    : confirm;
+  const confirmation = await terminal.choose(
+    '变更预览 · ' + label + '\n' + describePlan(plan, details),
+    isBlocked ? ['返回修改'] : [submit, '返回修改'],
+    isBlocked ? 0 : 1,
+  );
+  if (!isBlocked && confirmation === 0 && !signal?.aborted) return plan;
+}
+
+/** 确认后可能已有写入，查看结果后结束本轮选择 */
+async function applyPlan({ ccw, terminal, signal, details }: TerminalSession, task: Request['task'], plan: Plan) {
+  const presentation = createRunPresentation(plan, task, details);
+  const batch = new AbortController();
+  const stopBatch = () => batch.abort();
+  const execution = signal ? AbortSignal.any([signal, batch.signal]) : batch.signal;
+  terminal.show(presentation.progress(), stopBatch);
+  let report: string;
+  const retry: Pick[] = [];
+  try {
+    const result = await ccw.apply(plan.id, execution, event => {
+      // 批末统一绘制结果
+      if (event.kind === 'finished' || (task === 'clean' && event.kind === 'effect')) return;
+      terminal.show(presentation.progress(event), event.kind === 'verifying' ? undefined : stopBatch);
+    });
+    report = describeRun(presentation.result(result));
+    if (task === 'install' && result.state !== 'cancelled') {
+      for (const item of result.items)
+        if (
+          skillInstallOptionFor(item.id) &&
+          (item.state === 'partial' || item.state === 'failed' || skillRegistrationPending(item))
+        )
+          retry.push({ id: item.id });
+    }
+  } catch (error) {
+    const next = task === 'clean' ? '请重新进入“清理数据”核对剩余内容。' : '请先用“检查状态”核对已生效的变更。';
+    report = '无法确认执行结果\n' + describeChange({ code: errorCode(error) }, details) + '\n' + next;
+  }
+  if (retry.length && !signal?.aborted) {
+    if ((await terminal.choose(report, ['重新预览未完成的技能', BACK_TO_HOME], 1)) === 0) return retry;
+  } else await terminal.choose(report, [signal?.aborted ? EXIT_LABEL : BACK_TO_HOME]);
 }

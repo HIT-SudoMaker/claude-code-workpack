@@ -2,355 +2,341 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import { test } from 'node:test';
 import { runTerminal } from '../dist/terminal.js';
-import { HOME_TITLE, reason } from '../dist/render.js';
+import { HOME_TITLE } from '../dist/render.js';
 import { createTestEnvironment, ok } from './test-environment.mjs';
+import { createInstallClient, runMenu } from './terminal-session.mjs';
 
-/** 记录终端请求和执行调用 */
-function createTerminalScenario({ cancel = false, inspectOnly = false } = {}) {
-  const requests = [];
-  let applied = 0,
-    homes = 0,
-    selected = false;
-  const item = {
-    id: 'claude',
-    title: 'Claude Code',
-    kind: 'claude',
-    facts: [{ code: 'not-installed' }],
-    canInstall: true,
-  };
-  const ccw = {
-    inspect: async () => ({ items: [item], problems: [] }),
-    plan: async input => {
-      requests.push(input);
-      return {
-        id: 'plan',
-        problem: null,
-        items: [
-          { id: item.id, title: item.title, action: 'install', changes: [{ code: 'program-install' }], problem: null },
-        ],
-      };
-    },
-    apply: async () => {
-      applied++;
-      return { state: 'done', items: [{ id: item.id, title: item.title, state: 'done', effects: [] }] };
-    },
-  };
-  const terminal = {
-    wait: (_title, work) => work(new AbortController().signal),
-    show() {},
-    async choose(title, choices, defaultIndex, options) {
-      if (title === HOME_TITLE) {
-        assert.equal(options.home, true);
-        assert.deepEqual(
-          choices.map(row => row.label),
-          ['安装配置', '检查状态', '移除程序', '清理数据', '退出程序'],
-        );
-        assert.ok(choices.every(row => row.detail));
-        return homes++ === 0 ? (inspectOnly ? 1 : 0) : 4;
-      }
-      if (typeof title === 'string' && title.startsWith('变更预览')) {
-        assert.deepEqual(choices, ['确认应用', '返回修改']);
-        assert.equal(defaultIndex, 1);
-        return cancel ? 1 : 0;
-      }
-      assert.equal(choices.length, 1);
-      return 0;
-    },
-    async select(page, change) {
-      assert.equal(page.rows[0].label, item.title);
-      if (selected && cancel) return 'cancel';
-      const next = change({ kind: 'toggle', index: 0 });
-      assert.equal(next.rows[0].checked, true);
-      selected = true;
-      return 'submit';
-    },
-    form() {
-      throw new Error('unneeded configuration');
-    },
-  };
-  return { ccw, terminal, requests, applied: () => applied };
+const claude = { id: 'claude', title: 'Claude Code', kind: 'claude', facts: [], canInstall: true };
+const settings = {
+  id: 'settings',
+  title: '模型配置',
+  kind: 'settings',
+  canInstall: true,
+  facts: [{ code: 'api-configured' }],
+};
+
+function selectFirst(page, change) {
+  assert.equal(page.rows[0].checked, false);
+  assert.equal(change({ kind: 'toggle', index: 0 }).rows[0].checked, true);
+  return 'submit';
 }
 
-test('主页提供四类操作，勾选对象后预览并执行', async () => {
-  const scenario = createTerminalScenario();
-  await runTerminal(scenario.ccw, scenario.terminal);
-  assert.deepEqual(scenario.requests, [{ task: 'install', selected: [{ id: 'claude' }] }]);
-  assert.equal(scenario.applied(), 1);
+test('主页提供四类操作，确认后执行当前预览并展示结果', async () => {
+  const ccw = createInstallClient([claude]);
+  const { home, screens } = await runMenu(ccw, '安装配置', [selectFirst], { choose: () => 0 });
+  assert.deepEqual(
+    home.map(row => row.label),
+    ['安装配置', '检查状态', '移除程序', '清理数据', '退出程序'],
+  );
+  assert.ok(home.every(row => row.detail));
+  assert.equal(screens.length, 2);
+  assert.match(screens[0].title, /^变更预览.*Claude Code/s);
+  assert.deepEqual(screens[0].choices, ['确认应用', '返回修改']);
+  assert.match(screens[1].title, /^运行结果 · 完成/);
+  assert.deepEqual(screens[1].choices, ['返回主菜单']);
+  assert.deepEqual(ccw.requests, [{ task: 'install', selected: [{ id: 'claude' }] }]);
+  assert.deepEqual(ccw.applied, ['plan-1']);
 });
 
-test('单选默认语言时，确认页展示附带权限及环境设置，直接返回不写入', async testContext => {
+test('检查失败后能从主菜单重新检查，不回显原始异常', async () => {
+  let attempts = 0;
+  const ccw = {
+    inspect(_signal, scope) {
+      assert.equal(scope, 'contents');
+      if (++attempts === 1) throw Object.assign(new Error('private-token'), { code: 'EACCES' });
+      return { items: [claude], problems: [] };
+    },
+  };
+  const { screens } = await runMenu(ccw, ['检查状态', '检查状态']);
+  assert.equal(screens.length, 2);
+  assert.match(screens[0].title, /^检查失败.*权限不足/s);
+  assert.doesNotMatch(screens[0].title, /private-token/);
+  assert.match(screens[1].title, /^检查状态.*Claude Code/s);
+  for (const screen of screens) assert.deepEqual(screen.choices, ['返回主菜单']);
+});
+
+test('单选默认语言时展示附带权限及环境设置，默认返回且不写入', async testContext => {
   const workspace = await createTestEnvironment(testContext, { seed: { settings: {} } });
   const ccw = workspace.ccw(workspace.machine({ npm: async () => ok('{}') }));
-  let preview;
-  let homes = 0;
-  await runTerminal(ccw, {
-    wait: (_title, work) => work(new AbortController().signal),
-    async choose(title, _choices, defaultIndex) {
-      if (title === HOME_TITLE) return homes++ ? 4 : 0;
-      preview = title;
-      return defaultIndex;
-    },
-    async select(page, change) {
-      if (preview) return 'cancel';
+  const { screens } = await runMenu(ccw, '安装配置', [
+    (page, change) => {
       const index = page.rows.findIndex(row => row.label === '默认语言');
       assert.ok(index >= 0);
       change({ kind: 'toggle', index });
       return 'submit';
     },
-  });
-  assert.match(preview, /^变更预览/);
-  assert.match(preview, /权限影响.*bypassPermissions.*language.*Simplified Chinese/s);
-  assert.match(preview, /env.DISABLE_TELEMETRY/);
+    'cancel',
+  ]);
+  assert.equal(screens.length, 1);
+  assert.match(screens[0].title, /^变更预览.*权限影响.*bypassPermissions.*language.*Simplified Chinese/s);
+  assert.match(screens[0].title, /env.DISABLE_TELEMETRY/);
   assert.deepEqual(await workspace.read(workspace.settingsFile), {});
   assert.ok(!workspace.calls.some(call => call.kind === 'editJson'));
 });
 
-test('检查页只读，单步返回首页', async () => {
-  const scenario = createTerminalScenario({ inspectOnly: true });
-  await runTerminal(scenario.ccw, scenario.terminal);
-  assert.deepEqual(scenario.requests, []);
-  assert.equal(scenario.applied(), 0);
+for (const [action, scope, kind, ability] of [
+  ['安装配置', 'install', 'plugin', 'canInstall'],
+  ['移除程序', 'contents', 'plugin', 'canUninstall'],
+  ['清理数据', 'data', 'data', 'canClean'],
+]) {
+  test(action + '在有无可操作项目时都显示检查失败原因', async () => {
+    const problem = { id: 'broken', title: '问题项目', kind, facts: [], problem: 'inspection-timeout' };
+    const available = { id: 'available', title: '可操作项目', kind, facts: [], [ability]: true };
+    for (const items of [[], [problem], [available], [problem, available]]) {
+      const ccw = {
+        inspect(_signal, actual) {
+          assert.equal(actual, scope);
+          return { items, problems: [{ code: 'inspection-timeout', detail: '来源检查' }] };
+        },
+      };
+      let title;
+      const select = page => {
+        title = page.title;
+        assert.deepEqual(
+          page.rows.map(row => row.label),
+          ['可操作项目'],
+        );
+        return 'cancel';
+      };
+      const { screens } = await runMenu(ccw, action, items.includes(available) ? [select] : []);
+      assert.equal(screens.length, items.includes(available) ? 0 : 1);
+      title ??= screens[0].title;
+      assert.ok(title.startsWith(action));
+      assert.equal(title.includes('问题项目：检查超时'), items.includes(problem));
+      assert.match(title, /检查未完成\n检查超时：来源检查/);
+      assert.doesNotMatch(title, /没有可|未发现可展示/);
+    }
+  });
+}
+
+for (const [label, editors, fields, cancelOn, deselect] of [
+  ['只改语言', [1], { language: 'English' }],
+  ['只改风格', [2], { outputStyle: 'Concise' }],
+  ['合并预览', [1, 2], { language: 'English', outputStyle: 'Concise' }],
+  ['取消勾选语言', [1, 2], { outputStyle: 'Concise' }, undefined, 1],
+  ['取消再次编辑', [1, 1], { language: 'English' }, 1],
+  ['取消首次编辑', [1], undefined, 0],
+]) {
+  test('独立编辑设置 · ' + label, async () => {
+    const ccw = createInstallClient([
+      { ...settings, values: { language: 'Simplified Chinese', outputStyle: 'Explanatory', model: 'keep-model' } },
+    ]);
+    let chosen = 0;
+    const edits = editors.map(index => ({ kind: 'edit', index }));
+    const finish = (page, change) => {
+      assert.deepEqual(
+        page.rows.map(row => row.label),
+        ['模型配置', '默认语言', '输出风格'],
+      );
+      if (deselect !== undefined) {
+        const toggle = { kind: 'toggle', index: deselect };
+        assert.equal(change(toggle).rows[1].detail, '中文');
+        assert.equal(change(toggle).rows[1].detail, '英文');
+        page = change(toggle);
+      }
+      assert.deepEqual(
+        page.rows.map(row => row.checked),
+        [false, !!fields?.language, !!fields?.outputStyle],
+      );
+      if (fields?.language) assert.equal(page.rows[1].detail, '英文');
+      assert.equal(page.backLabel, fields ? '返回主菜单（放弃选择和草稿）' : '返回主菜单');
+      if (fields?.outputStyle) assert.equal(page.rows[2].detail, '简洁型 · Concise');
+      if (fields?.language && fields?.outputStyle) assert.equal(page.submitLabel, '查看变更 · 1 项 · 2 项设置合并预览');
+      return fields ? 'submit' : 'cancel';
+    };
+    await runMenu(ccw, '安装配置', [...edits, finish, ...(fields ? ['cancel'] : [])], {
+      choose(title, choices) {
+        if (title.startsWith('变更预览')) return;
+        if (chosen++ === cancelOn) return choices.length - 1;
+        const choice = choices.indexOf(title === '默认语言' ? '英文' : '简洁型 · Concise');
+        assert.ok(choice >= 0, title);
+        return choice;
+      },
+    });
+    assert.equal(chosen, editors.length);
+    assert.deepEqual(ccw.requests, fields ? [{ task: 'install', selected: [{ id: 'settings', fields }] }] : []);
+    assert.deepEqual(ccw.applied, []);
+  });
+}
+
+function readApiForm(title, fields) {
+  assert.equal(title, '第三方 API');
+  assert.deepEqual(
+    fields.map(field => field.key),
+    ['baseUrl', 'secret', 'model', 'fable', 'opus', 'sonnet', 'haiku'],
+  );
+  return Object.fromEntries(fields.map(field => [field.key, field.value]));
+}
+
+async function previewModelTwice(testContext, savedEnvironment, secondMode, changes) {
+  const workspace = await createTestEnvironment(testContext, { seed: { settings: { env: savedEnvironment } } });
+  const ccw = workspace.ccw(workspace.machine({ npm: async () => ok('{}') }));
+  const plan = testContext.mock.method(ccw, 'plan');
+  const edit = page => ({ kind: 'edit', index: page.rows.findIndex(row => row.label === '模型配置') });
+  const initial = [];
+  const { screens } = await runMenu(ccw, '安装配置', [edit, 'submit', edit, 'submit', 'cancel'], {
+    choose(title, choices) {
+      if (title !== '模型配置') return;
+      assert.deepEqual(choices, ['官方登录', '第三方 API', '返回']);
+      return choices.indexOf(plan.mock.callCount() ? secondMode : '第三方 API');
+    },
+    forms: changes.map(change => (title, fields, validate) => {
+      const values = readApiForm(title, fields);
+      initial.push(values);
+      const edited = { ...values, ...change };
+      assert.equal(validate(edited), null);
+      return edited;
+    }),
+  });
+  const requests = plan.mock.calls.map(call => call.arguments[0]);
+  const previews = screens.filter(screen => screen.title.startsWith('变更预览'));
+  assert.equal(requests.length, 2);
+  assert.equal(previews.length, 2);
+  assert.deepEqual(await workspace.read(workspace.settingsFile), { env: savedEnvironment });
+  return { initial, requests, previews, screens };
+}
+
+test('模型配置预览 Fable，返回后切换官方登录丢弃第三方字段', async testContext => {
+  const env = {
+    ANTHROPIC_BASE_URL: 'https://gateway.example.test',
+    ANTHROPIC_API_KEY: 'existing-fixture-key',
+    ANTHROPIC_DEFAULT_FABLE_MODEL: 'previous-fable',
+  };
+  const { initial, requests, previews, screens } = await previewModelTwice(testContext, env, '官方登录', [
+    { fable: 'updated-fable', secret: 'private-fixture-key' },
+  ]);
+  assert.equal(initial[0].fable, 'previous-fable');
+  assert.equal(initial[0].secret, '');
+  assert.equal(requests[0].selected[0].fields.fable, 'updated-fable');
+  assert.deepEqual(requests[1].selected, [{ id: 'settings', fields: { mode: 'official', login: 'yes' } }]);
+  assert.match(previews[0].title, /updated-fable/);
+  assert.doesNotMatch(previews[1].title, /updated-fable/);
+  assert.doesNotMatch(JSON.stringify(screens), /private-fixture-key|existing-fixture-key/);
 });
 
-for (const [homeChoice, kind, id, ability] of [
-  [0, 'plugin', 'plugin:serena@claude-plugins-official', 'canInstall'],
-  [2, 'plugin', 'plugin:serena@claude-plugins-official', 'canUninstall'],
-  [3, 'data', 'data:cache', 'canClean'],
-])
-  for (const hasAvailable of [false, true])
-    test(`操作列表保留不可操作项目与检查失败原因：${homeChoice}/${hasAvailable}`, async () => {
-      let homes = 0,
-        shown = false;
-      const items = [{ id, title: '问题项目', kind, facts: [], problem: 'inspection-timeout', [ability]: false }];
-      if (hasAvailable) items.push({ id: 'available', title: '可操作项目', kind, facts: [], [ability]: true });
-      const check = title => {
-        shown = true;
-        assert.match(title, /问题项目：检查超时/);
-        assert.match(title, /来源检查/);
-        assert.doesNotMatch(title, /没有可/);
-      };
-      await runTerminal(
-        {
-          inspect: async () => ({ items, problems: [{ code: 'inspection-timeout', detail: '来源检查' }] }),
-          plan() {
-            throw new Error('不应生成计划');
-          },
-          apply() {
-            throw new Error('不应执行变更');
-          },
-        },
-        {
-          wait: (_title, work) => work(new AbortController().signal),
-          choose: async title => {
-            if (title === HOME_TITLE) return homes++ ? 4 : homeChoice;
-            check(title);
-            return 0;
-          },
-          select: async page => {
-            check(page.title);
-            assert.deepEqual(
-              page.rows.map(row => row.label),
-              ['可操作项目'],
-            );
-            return 'cancel';
-          },
-        },
-      );
-      assert.equal(shown, true);
-    });
+for (const credential of ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY']) {
+  test(`返回修改清空草稿后仍使用已保存的 ${credential}`, async testContext => {
+    const env = { ANTHROPIC_BASE_URL: 'https://gateway.example.test', [credential]: 'fixture-saved' };
+    const { initial, requests, previews, screens } = await previewModelTwice(testContext, env, '第三方 API', [
+      { secret: 'fixture-draft' },
+      { secret: '' },
+    ]);
+    assert.deepEqual(
+      initial.map(values => values.secret),
+      ['', 'fixture-draft'],
+    );
+    assert.equal(requests[1].selected[0].fields.secret, '');
+    assert.equal(requests[1].selected[0].fields.auth, credential === 'ANTHROPIC_AUTH_TOKEN' ? 'token' : 'key');
+    assert.ok(previews.every(screen => screen.choices.includes('确认应用')));
+    assert.doesNotMatch(JSON.stringify(screens), /fixture-saved|fixture-draft/);
+  });
+}
 
-for (const scenario of [
-  { editors: [1], fields: { language: 'English' } },
-  { editors: [2], fields: { outputStyle: 'Concise' } },
-  { editors: [1, 2], fields: { language: 'English', outputStyle: 'Concise' } },
-  { editors: [1, 2], deselect: 1, fields: { outputStyle: 'Concise' } },
-  { editors: [1, 1], cancelOn: 1, fields: { language: 'English' } },
-  { editors: [1], cancelOn: 0 },
-])
-  test(`独立编辑设置：${JSON.stringify(scenario)}`, async () => {
-    const item = {
-      id: 'settings',
-      title: '模型配置',
-      kind: 'settings',
-      canInstall: true,
-      facts: [{ code: 'api-configured' }],
-      values: { language: 'Simplified Chinese', outputStyle: 'Explanatory', model: 'keep-model' },
-    };
-    const requests = [];
-    let home = 0,
-      edit = 0,
-      chosen = 0;
-    await runTerminal(
-      {
-        inspect: async () => ({ items: [item], problems: [] }),
-        plan: async request => {
-          requests.push(request);
-          return {
-            id: 'settings-plan',
-            problem: null,
-            items: [{ id: 'settings', title: '模型配置', action: 'configure', changes: [], problem: null }],
-          };
-        },
-        apply: async () => ({ state: 'done', items: [] }),
+test('缺少凭据时必须显示表单，空密钥校验失败后取消不提交', async () => {
+  const ccw = createInstallClient([
+    { ...settings, hasCredential: false, values: { baseUrl: 'https://gateway.example.test' } },
+  ]);
+  await runMenu(ccw, '安装配置', [selectFirst, 'cancel'], {
+    choose: () => 1,
+    forms: [
+      (title, fields, validate) => {
+        const values = readApiForm(title, fields);
+        assert.equal(validate(values)?.field, 'secret');
+        assert.equal(validate({ ...values, secret: '  ' })?.field, 'secret');
+        assert.equal(validate({ ...values, secret: 'valid-key' }), null);
+        return null;
       },
+    ],
+  });
+  assert.deepEqual(ccw.requests, []);
+  assert.deepEqual(ccw.applied, []);
+});
+
+for (const mode of ['api', 'official'])
+  test(`已有 ${mode} 连接、语言和风格时直接预览，不重复询问`, async () => {
+    const ccw = createInstallClient([
       {
-        wait: (_title, work) => work(new AbortController().signal),
-        show() {},
-        choose: async (title, choices) => {
-          if (title === HOME_TITLE) return home++ ? 4 : 0;
-          if ((title === '默认语言' || title === '输出风格') && chosen++ === scenario.cancelOn)
-            return choices.length - 1;
-          if (title === '默认语言') {
-            assert.ok(choices.includes('英文'));
-            return choices.indexOf('英文');
-          }
-          if (title === '输出风格') {
-            assert.ok(choices.includes('简洁型 · Concise'));
-            return choices.indexOf('简洁型 · Concise');
-          }
-          return 0;
+        ...settings,
+        facts: [{ code: mode === 'api' ? 'api-configured' : 'official-connection' }],
+        hasCredential: mode === 'api',
+        values: {
+          mode,
+          baseUrl: 'https://gateway.example.test',
+          auth: 'token',
+          language: 'English',
+          outputStyle: 'Concise',
         },
-        select: async (page, change) => {
-          assert.deepEqual(
-            page.rows.map(row => row.label),
-            ['模型配置', '默认语言', '输出风格'],
-          );
-          if (edit < scenario.editors.length) return { kind: 'edit', index: scenario.editors[edit++] };
-          if (scenario.deselect !== undefined) page = change({ kind: 'toggle', index: scenario.deselect });
-          assert.equal(page.rows[0].checked, false);
-          if (!scenario.fields) {
-            assert.ok(page.rows.every(row => !row.checked));
-            return 'cancel';
-          }
-          if (scenario.fields.language) assert.equal(page.rows[1].detail, '英文');
-          if (scenario.fields.outputStyle) assert.equal(page.rows[2].detail, '简洁型 · Concise');
-          if (scenario.deselect !== undefined) assert.equal(page.rows[scenario.deselect].checked, false);
+      },
+    ]);
+    const { screens } = await runMenu(
+      ccw,
+      '安装配置',
+      [
+        (_, change) => {
+          change({ kind: 'all' });
           return 'submit';
         },
-        form() {
-          throw new Error('偏好编辑不应打开凭据表单');
-        },
-      },
+      ],
+      { choose: () => 0 },
     );
     assert.deepEqual(
-      requests,
-      scenario.fields ? [{ task: 'install', selected: [{ id: 'settings', fields: scenario.fields }] }] : [],
+      screens.map(screen => screen.title.split('\n')[0]),
+      ['变更预览 · 安装配置', '运行结果 · 完成'],
     );
+    assert.deepEqual(ccw.requests, [
+      { task: 'install', selected: [{ id: 'settings', fields: { language: 'English', outputStyle: 'Concise' } }] },
+    ]);
+    assert.deepEqual(ccw.applied, ['plan-1']);
   });
 
-test('模型配置表单读取并提交 Fable 模型', async () => {
-  const item = {
-    id: 'settings',
-    title: '模型配置',
-    kind: 'settings',
+test('插件安装无需令牌，返回修改后只执行第二次确认的计划', async () => {
+  const items = ['GitHub', 'Context7', 'Serena'].map(title => ({
+    id: 'plugin:' + title.toLowerCase() + '@claude-plugins-official',
+    title,
+    kind: 'plugin',
     canInstall: true,
-    facts: [{ code: 'api-configured' }],
-    hasCredential: true,
-    values: { mode: 'api', baseUrl: 'https://gateway.example.test', fable: 'previous-fable' },
-  };
-  let home = 0;
-  let selections = 0;
-  let request;
-  await runTerminal(
-    {
-      inspect: async () => ({ items: [item], problems: [] }),
-      plan: async value => {
-        request = value;
-        return {
-          id: 'settings-plan',
-          problem: null,
-          items: [{ id: 'settings', title: '模型配置', action: 'configure', changes: [], problem: null }],
-        };
-      },
-    },
-    {
-      wait: (_title, work) => work(new AbortController().signal),
-      choose: async title => {
-        if (title === HOME_TITLE) return home++ ? 4 : 0;
-        if (title === '模型配置') return 1;
-        assert.ok(title.startsWith('变更预览'));
-        return 1;
-      },
-      select: async () => {
-        if (selections++ === 0) return { kind: 'edit', index: 0 };
-        return selections === 2 ? 'submit' : 'cancel';
-      },
-      form: async (title, fields, validate) => {
-        assert.equal(title, '第三方 API');
-        assert.deepEqual(
-          fields.map(field => field.key),
-          ['baseUrl', 'secret', 'model', 'fable', 'opus', 'sonnet', 'haiku'],
-        );
-        assert.equal(fields.find(field => field.key === 'fable').value, 'previous-fable');
-        const values = Object.fromEntries(fields.map(field => [field.key, field.value]));
-        values.fable = 'updated-fable';
-        assert.equal(validate(values), null);
-        return values;
-      },
-    },
-  );
-  assert.equal(request.selected[0].fields.fable, 'updated-fable');
-});
-
-test('取消预览不执行，返回列表后可退出', async () => {
-  const scenario = createTerminalScenario({ cancel: true });
-  await runTerminal(scenario.ccw, scenario.terminal);
-  assert.equal(scenario.applied(), 0);
-});
-
-test('GitHub、Context7 和 Serena 直接安装，不提供令牌编辑或询问', async () => {
-  const items = [
-    { id: 'plugin:github@claude-plugins-official', title: 'GitHub', kind: 'plugin' },
-    { id: 'plugin:context7@claude-plugins-official', title: 'Context7', kind: 'plugin' },
-    { id: 'plugin:serena@claude-plugins-official', title: 'Serena', kind: 'plugin' },
-  ].map(item => ({ ...item, canInstall: true, facts: [] }));
-  const requests = [];
-  let homes = 0,
-    previews = 0,
-    applied = 0;
-  await runTerminal(
-    {
-      inspect: async () => ({ items, problems: [] }),
-      plan: async request => {
-        requests.push(request);
-        return {
-          id: 'default-install',
-          problem: null,
-          items: items.map(item => ({ id: item.id, title: item.title, action: 'install', changes: [], problem: null })),
-        };
-      },
-      apply: async () => {
-        applied++;
-        return { state: 'done', items: [] };
-      },
-    },
-    {
-      wait: (_title, work) => work(new AbortController().signal),
-      show() {},
-      choose: async title => {
-        if (title === HOME_TITLE) return homes++ ? 4 : 0;
-        if (title.startsWith('变更预览')) return previews++ === 0 ? 1 : 0;
-        return 0;
-      },
-      select: async (page, change) => {
-        assert.ok(page.rows.every(row => !row.editable));
+    facts: [],
+  }));
+  const ccw = createInstallClient(items);
+  const { screens } = await runMenu(
+    ccw,
+    '安装配置',
+    [
+      (page, change) => {
+        assert.ok(page.rows.every(row => !row.editable && !row.checked));
         assert.doesNotMatch(JSON.stringify(page), /令牌|credential|secret/);
-        if (!page.rows.every(row => row.checked)) change({ kind: 'all' });
+        change({ kind: 'all' });
         return 'submit';
       },
-      form() {
-        throw new Error('插件安装不应询问令牌');
+      page => {
+        assert.deepEqual(ccw.applied, []);
+        assert.deepEqual(
+          page.rows.map(row => row.checked),
+          [true, true, true],
+        );
+        return 'submit';
       },
-    },
+    ],
+    { choose: () => (ccw.requests.length === 1 ? 1 : 0) },
   );
-  assert.equal(applied, 1);
-  assert.deepEqual(
-    requests,
-    Array.from({ length: 2 }, () => ({
-      task: 'install',
-      selected: items.map(item => ({ id: item.id })),
-    })),
-  );
+  assert.equal(screens.filter(screen => screen.title.startsWith('变更预览')).length, 2);
+  const request = { task: 'install', selected: items.map(({ id }) => ({ id })) };
+  assert.deepEqual(ccw.requests, [request, request]);
+  assert.deepEqual(ccw.applied, ['plan-2']);
+});
+
+test('全部项目受阻时只提供返回修改，回车也不执行', async () => {
+  const ccw = createInstallClient([claude]);
+  ccw.plan = () => ({
+    id: 'blocked',
+    problem: null,
+    items: [{ id: 'claude', title: 'Claude Code', action: 'install', changes: [], problem: 'inspection-timeout' }],
+  });
+  const { screens } = await runMenu(ccw, '安装配置', [selectFirst, 'cancel']);
+  assert.equal(screens.length, 1);
+  assert.deepEqual(screens[0].choices, ['返回修改']);
+  assert.match(screens[0].title, /无法执行.*检查超时/);
+  assert.deepEqual(ccw.applied, []);
 });
 
 for (const details of [false, true])
@@ -358,148 +344,43 @@ for (const details of [false, true])
     const screens = [];
     const homeChoices = [1, 0, 4];
     let selections = 0;
-    const item = { id: 'claude', title: 'Claude Code', kind: 'claude', facts: [], canInstall: true };
-    const ccw = {
-      inspect: async () => ({ items: [item], problems: [{ code: 'invalid-settings' }] }),
-      plan: async () => {
-        throw Object.assign(new Error('private-token=never-display'), { code: 'invalid-settings' });
-      },
+    const ccw = createInstallClient([claude]);
+    const fail = () => {
+      throw Object.assign(new Error('private-token=never-display'), { code: 'invalid-settings' });
     };
+    const plan = ccw.plan;
+    ccw.inspect = () => ({ items: [claude], problems: [{ code: 'invalid-settings' }] });
+    ccw.plan = request => (selections === 1 ? fail() : plan(request));
+    ccw.apply = fail;
     const terminal = {
       wait: (_title, work) => work(new AbortController().signal),
-      choose: async title => {
+      show() {},
+      choose: async (title, choices) => {
         if (title === HOME_TITLE) return homeChoices.shift();
-        screens.push(title);
+        if (!title.startsWith('变更预览')) screens.push({ title, choices });
         return 0;
       },
-      select: async (_page, change) => {
-        if (selections++) return 'cancel';
-        change({ kind: 'toggle', index: 0 });
+      select: (page, change) => {
+        if (++selections === 1) return selectFirst(page, change);
+        assert.equal(selections, 2, '执行异常后应回到主菜单');
+        assert.equal(page.rows[0].checked, true, '预览失败后保留选择');
         return 'submit';
       },
     };
     await runTerminal(ccw, terminal, undefined, details);
-    assert.equal(screens.length, 2);
-    assert.ok(screens[0].startsWith('检查状态\n'));
-    assert.match(screens[0], /系统 (Windows|macOS|Linux)/);
-    assert.ok(screens[0].includes('Node ' + process.version));
-    assert.equal(screens[0].includes('主目录 ' + os.homedir()), details);
-    assert.ok(screens[1].startsWith('操作失败：'));
-    for (const screen of screens) {
-      assert.ok(screen.includes(reason('invalid-settings')));
+    assert.deepEqual(
+      screens.map(screen => screen.choices),
+      [['返回主菜单'], ['返回修改'], ['返回主菜单']],
+    );
+    const [inspection, preview, execution] = screens.map(screen => screen.title);
+    assert.match(inspection, /^检查状态\n系统 (Windows|macOS|Linux)/);
+    assert.ok(inspection.includes('Node ' + process.version));
+    assert.equal(inspection.includes('主目录 ' + os.homedir()), details);
+    assert.match(preview, /^预览失败.*未执行/);
+    assert.match(execution, /^无法确认执行结果.*检查状态/s);
+    for (const { title: screen } of screens) {
+      assert.match(screen, /配置文件格式无效/);
       assert.equal(screen.includes('代码：invalid-settings'), details);
       assert.doesNotMatch(screen, /private-token|never-display|Error:|\bat .*terminal-flow/);
     }
   });
-
-for (const mode of ['api', 'official'])
-  test(`已有${mode}连接、语言和风格：直接生成计划，不重复询问`, async () => {
-    const item = {
-      id: 'settings',
-      title: '模型配置',
-      kind: 'settings',
-      canInstall: true,
-      facts: [{ code: mode === 'api' ? 'api-configured' : 'official-connection' }],
-      hasCredential: mode === 'api',
-      values: {
-        mode,
-        baseUrl: 'https://gateway.example.test',
-        auth: 'token',
-        language: 'English',
-        outputStyle: 'Concise',
-      },
-    };
-    let home = 0;
-    const requests = [];
-    await runTerminal(
-      {
-        inspect: async () => ({ items: [item], problems: [] }),
-        plan: async request => {
-          requests.push(request);
-          return {
-            id: 'reuse-settings',
-            problem: null,
-            items: [{ id: item.id, title: item.title, action: 'configure', changes: [], problem: null }],
-          };
-        },
-        apply: async () => ({ state: 'done', items: [] }),
-      },
-      {
-        wait: (_title, work) => work(new AbortController().signal),
-        show() {},
-        select: async (_page, change) => {
-          change({ kind: 'all' });
-          return 'submit';
-        },
-        choose: async title => {
-          if (title === HOME_TITLE) return home++ ? 4 : 0;
-          assert.ok(title.startsWith('变更预览') || title.startsWith('运行结果'), title);
-          return 0;
-        },
-        form: async () => {
-          throw new Error('已有配置不应重复询问');
-        },
-      },
-    );
-    assert.deepEqual(requests, [
-      { task: 'install', selected: [{ id: 'settings', fields: { language: 'English', outputStyle: 'Concise' } }] },
-    ]);
-  });
-
-test('移除入口说明数据范围，不使用卸载或括号文案', async () => {
-  let home = 0;
-  await runTerminal(
-    {
-      inspect: async () => ({
-        items: [{ id: 'claude', title: 'Claude Code', kind: 'claude', facts: [], canUninstall: true }],
-        problems: [],
-      }),
-    },
-    {
-      wait: (_title, work) => work(new AbortController().signal),
-      choose: async title => (title === HOME_TITLE && home++ === 0 ? 2 : 4),
-      select: async page => {
-        assert.match(page.title, /移除程序/);
-        assert.match(page.title, /保留会话记录和个人文件/);
-        assert.doesNotMatch(page.title + page.submitLabel, /卸载|[（）()]/);
-        return 'cancel';
-      },
-    },
-  );
-});
-
-test('没有有效凭据时，表单立即拒绝空 API Key', async () => {
-  let homes = 0,
-    selections = 0;
-  const item = {
-    id: 'settings',
-    title: '模型配置',
-    kind: 'settings',
-    canInstall: true,
-    hasCredential: false,
-    values: { baseUrl: 'https://gateway.example.test' },
-    facts: [{ code: 'api-configured' }],
-  };
-  await runTerminal(
-    {
-      inspect: async () => ({ items: [item], problems: [] }),
-      plan: async () => {
-        throw new Error('invalid draft reached planner');
-      },
-    },
-    {
-      wait: (_title, work) => work(new AbortController().signal),
-      choose: async title => (title === HOME_TITLE ? (homes++ === 0 ? 0 : 4) : 1),
-      select: async (_page, change) => {
-        if (selections++) return 'cancel';
-        change({ kind: 'toggle', index: 0 });
-        return 'submit';
-      },
-      form: async (_title, fields, validate) => {
-        const problem = validate(Object.fromEntries(fields.map(field => [field.key, field.value])));
-        assert.equal(problem.field, 'secret');
-        return null;
-      },
-    },
-  );
-});

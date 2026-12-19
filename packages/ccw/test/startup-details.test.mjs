@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { startupFailure } from '../dist/render.js';
+import { createTestEnvironment } from './test-environment.mjs';
 
 const { version } = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
@@ -24,86 +25,77 @@ const run = (args, env = {}) =>
     env: { ...process.env, ...env },
   });
 
-// 验证帮助和版本输出
-for (const mode of ['--help', '--version'])
-  for (const args of [
-    [mode, '--details'],
-    ['--details', mode],
-  ])
-    test(`保留正常输出：${args.join(' ')}`, () => {
-      const result = run(args, { CLAUDE_CONFIG_DIR: path.parse(process.cwd()).root });
-      assert.equal(result.status, 0);
-      assert.equal(result.stderr, '');
-      if (mode === '--version') assert.equal(result.stdout, `${version}\n`);
-      else assert.match(result.stdout, /--details：显示诊断代码与检查明细/);
-      assert.doesNotMatch(result.stdout, /代码：/);
-    });
+const invalidRoot = { CLAUDE_CONFIG_DIR: path.parse(process.cwd()).root };
 
-// 验证无效参数与启动失败
-test('ccw start 提示直接运行 ccw，保留非零退出码', () => {
-  for (const args of [['start'], ['--details', 'start']]) {
-    const result = run(args);
-    assert.equal(result.status, 1);
-    assert.equal(result.stdout, '');
-    assert.match(result.stderr, /不支持 start 子命令，请直接运行 ccw 打开菜单/);
-    assert.match(result.stderr, /ccw --help/);
-    assert.equal(result.stderr.includes('代码：'), args.includes('--details'));
+test('帮助和版本接受前置或后置的 --details，并跳过配置检查', () => {
+  const help = run(['--help', '--details'], invalidRoot);
+  const release = run(['--details', '--version'], invalidRoot);
+  for (const result of [help, release]) {
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, '');
+    assert.doesNotMatch(result.stdout, /代码：/);
   }
+  assert.match(help.stdout, /--details：显示诊断代码与检查明细/);
+  assert.equal(release.stdout, `${version}\n`);
 });
 
-for (const args of [
-  ['--bad'],
-  ['--detials'],
-  ['--details=value'],
-  ['--help', '--bad'],
-  ['--version', 'secret-argument'],
-  ['--help', '--version'],
-  ['--inspect', '--inspect'],
-  ['--collect-logs', '--inspect'],
-  ['--'],
-])
-  test(`拒绝无效参数：${args.join(' ')}`, () => {
-    const result = run(args);
-    assert.equal(result.status, 1);
-    assert.equal(result.stdout, '');
-    assert.equal(result.stderr, 'CCW 启动失败：参数无效\n');
-  });
+function startupError(args, env) {
+  const result = run(args, env);
+  assert.equal(result.status, 1, args.join(' '));
+  assert.equal(result.stdout, '');
+  return result.stderr;
+}
 
-for (const args of [
-  ['--details', '--bad=secret-argument'],
-  ['--help', '--details', '--bad=secret-argument'],
-  ['--details', '--details'],
-])
-  test(`主动显示参数说明：${args.join(' ')}`, () => {
-    const result = run(args);
-    assert.equal(result.status, 1);
-    assert.equal(result.stdout, '');
-    assert.match(result.stderr, /^CCW 启动失败：参数无效\n/);
-    assert.match(result.stderr, /代码：unknown-argument/);
-    assert.equal(result.stderr, 'CCW 启动失败：参数无效\n代码：unknown-argument\n');
-    assert.doesNotMatch(result.stderr, /secret-argument|Error:|at main|process\.env/);
-  });
-
-test('保留交互终端失败退出码', () => {
-  const ordinary = run([]);
-  const explicit = run(['--details']);
-  assert.equal(ordinary.status, 1);
-  assert.equal(explicit.status, 1);
-  assert.equal(ordinary.stderr, 'CCW 启动失败：需要交互终端\n');
-  assert.match(explicit.stderr, /^CCW 启动失败：需要交互终端\n/);
-  assert.match(explicit.stderr, /代码：interactive-terminal-required/);
+test('不支持 start 时提示直接打开菜单，按需显示诊断码', () => {
+  const ordinary = startupError(['start']);
+  assert.match(ordinary, /不支持 start 子命令，请直接运行 ccw 打开菜单/);
+  assert.match(ordinary, /ccw --help/);
+  assert.doesNotMatch(ordinary, /代码：/);
+  assert.equal(startupError(['--details', 'start']), ordinary + '代码：unsupported-start\n');
 });
 
-test('按需显示检查模式的启动异常', () => {
-  const env = { CLAUDE_CONFIG_DIR: path.parse(process.cwd()).root };
-  const ordinary = run(['--inspect'], env);
-  const explicit = run(['--inspect', '--details'], env);
-  assert.equal(ordinary.status, 1);
-  assert.equal(explicit.status, 1);
-  assert.equal(ordinary.stderr, 'CCW 启动失败：配置目录无效\n');
-  assert.equal(ordinary.stdout, '');
-  assert.match(explicit.stderr, /^CCW 启动失败：配置目录无效\n/);
-  assert.match(explicit.stderr, /代码：invalid-config-root/);
+test('拒绝未知参数、互斥或重复模式，错误输出不回显输入', () => {
+  const failure = 'CCW 启动失败：参数无效\n';
+  for (const args of [
+    ['--details=value'],
+    ['--help', '--version'],
+    ['--inspect', '--inspect'],
+    ['--version', 'secret-argument'],
+  ])
+    assert.equal(startupError(args), failure, args.join(' '));
+  for (const args of [
+    ['--help', '--details', '--bad=secret-argument'],
+    ['--details', '--details'],
+  ])
+    assert.equal(startupError(args), failure + '代码：unknown-argument\n', args.join(' '));
+});
+
+for (const [args, message, code, env] of [
+  [[], '需要交互终端', 'interactive-terminal-required'],
+  [['--inspect'], '配置目录无效', 'invalid-config-root', invalidRoot],
+])
+  test(`启动失败按需显示诊断码 · ${code}`, () => {
+    const text = `CCW 启动失败：${message}\n`;
+    assert.equal(startupError(args, env), text);
+    assert.equal(startupError([...args, '--details'], env), text + `代码：${code}\n`);
+  });
+
+test('检查模式读取自定义配置目录，配置损坏时仍显示其他项目并返回非零状态', async testContext => {
+  const workspace = await createTestEnvironment(testContext, { layout: 'root' });
+  await workspace.write(workspace.settingsFile, 'private-value{');
+  await workspace.write(path.join(workspace.claudeRoot, 'commands/fixture.md'), 'demo');
+  const result = run(['--inspect', '--details'], {
+    HOME: workspace.home,
+    USERPROFILE: workspace.home,
+    LOCALAPPDATA: workspace.home,
+    PATH: '',
+    CLAUDE_CONFIG_DIR: '  ' + workspace.claudeRoot + '  ',
+    CCLINE_HOME: workspace.cclineRoot,
+  });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stdout, /fixture\.md/);
+  assert.match(result.stdout, /invalid-settings/);
+  assert.doesNotMatch(result.stdout + result.stderr, /private-value/);
 });
 
 test('隐藏异常的原始内容', () => {

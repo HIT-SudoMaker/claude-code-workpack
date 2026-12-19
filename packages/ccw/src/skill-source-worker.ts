@@ -29,8 +29,9 @@ try {
       if (result.failed.length || result.skipped.length || result.installed.length !== members.length)
         throw new Error('skill-command-failed');
     }
+    const commit = source.source.commit;
     await source.dispose();
-    process.stdout.write(JSON.stringify({ members }));
+    process.stdout.write(JSON.stringify({ members, revision: commit }));
   } catch (error) {
     await source.dispose().catch(() => undefined);
     throw error;

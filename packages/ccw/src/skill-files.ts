@@ -7,12 +7,13 @@ import { confirmation, transition } from './transition.js';
 import { treeFilesStamp, isObject, errorCode } from './machine.js';
 import type { FileEntry, TreeFile } from './machine.js';
 import { SKILL_ENTRY } from './management-catalog.js';
-import { isReadStop, json, normalizePath, unchanged } from './model.js';
+import { isReadStop, json, normalizePath, unchanged, verifySkillSeparation } from './model.js';
 import type { Context, Prepared } from './model.js';
 import { jsonFingerprint } from './frozen-json.js';
 import { disableEntry } from './local-entries.js';
 
-const REVISION_DISPLAY_LENGTH = 12;
+/** 提交号的展示字符数 */
+export const REVISION_DISPLAY_LENGTH = 12;
 
 /** 技能目录与来源快照 */
 interface SkillTarget {
@@ -33,10 +34,7 @@ interface SkillSource {
 /** 核对技能、登记和备份目录 */
 export async function verifySkillRoots(ctx: Context, backupRoot?: string) {
   const root = path.join(ctx.claudeRoot, 'skills');
-  const shared = normalizePath(ctx.platform, path.join(ctx.home, '.agents', 'skills'));
-  const target = normalizePath(ctx.platform, root);
-  if (target === shared || target.startsWith(shared + path.sep) || shared.startsWith(target + path.sep))
-    throw new Error('invalid-config-root');
+  verifySkillSeparation(ctx);
   const roots = new Set([root, ctx.storage, path.join(ctx.storage, 'skills')]);
   if (backupRoot) roots.add(backupRoot);
   for (const directory of roots) {
@@ -85,7 +83,7 @@ export function currentSkill(ctx: Context, name: string, directory: string, befo
     unchanged(await ctx.machine.treeStamp(directory), before);
     return [{ state: 'kept', code: 'skill-current', detail: name }];
   });
-  return { ...installed, skillDirectories: [directory] };
+  return { ...installed, entryPaths: [directory] };
 }
 
 /** 准备替换技能目录并登记来源 */
@@ -121,13 +119,13 @@ export function prepareSkillFiles(ctx: Context, target: SkillTarget, source: Ski
     write: () => ctx.effects.replaceTree(directory, source.files, before, destination ?? undefined),
   });
   const recorded = recordSource(ctx, target, source);
-  return { ...sequence([installed, recorded]), skillDirectories: [directory] };
+  return { ...sequence([installed, recorded]), entryPaths: [directory] };
 }
 
 /** 为内容匹配的目录补记来源 */
 export function repairSkillSource(ctx: Context, target: SkillTarget, source: SkillSource): Prepared {
   const recorded = recordSource(ctx, target, source);
-  return { ...recorded, skillDirectories: [target.directory] };
+  return { ...recorded, entryPaths: [target.directory] };
 }
 
 /** 复核并移出技能，清除对应登记 */
@@ -145,7 +143,7 @@ export async function disableSkillEntry(
   const removed = recordSource(ctx, { name: path.basename(directory), directory, stamp: before, sourceRecord });
   return {
     ...sequence([disabled, removed]),
-    skillDirectories: [directory],
+    entryPaths: [directory],
   };
 }
 
@@ -189,14 +187,16 @@ function recordSource(ctx: Context, target: SkillTarget, source?: SkillSource) {
   };
   return step(
     source ? [{ code: 'skill-source-repair', detail: target.name }] : [],
-    async () => {
+    async ({ receipt }) => {
+      if (receipt?.failure) return { state: 'blocked', problem: receipt.failure };
       if (recordChange.source)
         unchanged(await ctx.machine.treeStamp(recordChange.directory), recordChange.source.stamp);
       if (isMetadataUnavailable) return unavailable();
       let current: unknown;
       try {
         current = (await readSkillSources(ctx))[recordChange.directory];
-      } catch {
+      } catch (error) {
+        if (isReadStop(errorCode(error))) throw error;
         return unavailable();
       }
       if (jsonFingerprint(current) === jsonFingerprint(recordChange.source))
@@ -209,7 +209,8 @@ function recordSource(ctx: Context, target: SkillTarget, source?: SkillSource) {
     async () => {
       try {
         await writeSkillSources(ctx, [recordChange]);
-      } catch {
+      } catch (error) {
+        if (isReadStop(errorCode(error))) throw error;
         isMetadataUnavailable = true;
       }
       return {

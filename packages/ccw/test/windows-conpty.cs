@@ -121,25 +121,29 @@ internal static class ConPtyTest
         switch (scenario)
         {
             case "home":
-                WaitFor("██████╗", "╚══╝╚══╝", "Claude Code Workpack");
-                WaitFor("› 安装配置", "管理工具与偏好", "只读查看工具配置", "保留会话和个人文件",
+                WaitFor(new string('═', 62), "██████╗", "╚══╝╚══╝", "Claude Code Workpack", new string('═', 62));
+                WaitFor("› 1  安装配置", "安装、更新或配置", "只读查看工具配置", "保留会话和个人文件",
                         "永久删除所选数据", "退出程序", "返回终端", "Enter 确认", "Esc 退出");
                 if (!Regex.IsMatch(ReadText(), @"v\d+\.\d+\.\d+")) throw new Exception("Missing package version");
-                AssertAbsent("Designed By", "当前环境状态", "主目录", "Node ", "════════");
-                Send(input, "\x1b[B", "› 检查状态");
-                Send(input, "\r", "系统 Windows", "返回主菜单");
+                // ConPTY 可以用两个换行或绝对光标定位跳过空行。
+                if (!Regex.IsMatch(ReadText(), @"═{62}(?:\x1b\[3;1H|\r?\n\r?\n) +██████╗") ||
+                    !Regex.IsMatch(ReadText(), @"v\d+\.\d+\.\d+(?:\x1b\[12;1H|\r?\n\r?\n) +═{62}"))
+                    throw new Exception("Expected one blank line inside each banner rule");
+                AssertAbsent("Designed By", "当前环境状态", "主目录", "Node ", new string('═', 63));
+                Send(input, "\x1b[B", "› 2  检查状态");
+                Send(input, "2", "系统 Windows", "返回主菜单");
                 Send(input, "\r", "██████╗", "安装配置");
-                Send(input, "\x1b");
+                Send(input, "q");
                 break;
             case "narrow":
-                WaitFor("CCW", "Claude Code Workpack", "安装配置", "管理工具与偏好", "退出程序", "返回终端", "Esc 退出");
+                WaitFor("════", "CCW", "Claude Code Workpack", "════", "安装配置", "安装、更新或配置", "退出程序", "返回终端", "Esc 退出");
                 AssertAbsent("██████");
-                Send(input, "\x1b[F", "› 退出程序");
+                Send(input, "\x1b[F", "› Q  退出程序");
                 Send(input, "\x1b");
                 break;
             case "compact":
                 WaitFor("CCW", "安装配置", "退出程序", "Esc 退出");
-                Send(input, "\x1b[A\x1b[A", "› 清理数据");
+                Send(input, "\x1b[A\x1b[A", "› 4  清理数据");
                 Send(input, "\x1b");
                 break;
             case "tiny":
@@ -154,8 +158,10 @@ internal static class ConPtyTest
                 Send(input, "\r");
                 break;
             case "selection":
-                WaitFor("基础配置", "Plugins", "Skills", "附加工具", "EMPTY", "返回主菜单", "P 预览");
+                WaitFor("1  基础配置", "2  Plugins", "3  Skills", "4  附加工具", "EMPTY", "返回主菜单", "P 预览");
                 AssertAbsent("╔", "────");
+                Send(input, "3", "› [ ] SSRE2");
+                Send(input, "1", "› [ ] Claude Code");
                 Send(input, " ", "SINGLE");
                 Send(input, "a", "ALL", "取消全选");
                 for (int i = 0; i < 7; i++) Send(input, "\x1b[B");
@@ -166,6 +172,8 @@ internal static class ConPtyTest
                 Send(input, "\r", "默认语言", "输出风格");
                 Send(input, "\x1b[B\r", "英文");
                 Send(input, "\x1b[B\r", "查看变更 · 1 项");
+                Send(input, "p", "正在检查 · 用户设置");
+                Send(input, "\x1b", "x] 默认语言", "英文");
                 Send(input, "p", "确认应用");
                 Send(input, "\x1b", "输出风格");
                 Send(input, "\x1b", "退出程序");
@@ -173,12 +181,19 @@ internal static class ConPtyTest
                 break;
             case "suites":
                 WaitFor("安装配置");
-                Send(input, "\r", "[x] Matt Pocock", "Software Engineering", "[x] SSRE2", "Design & Review", "P 预览");
-                Send(input, "\r", " ] Matt Pocock", "1 项 · 含 1 套技能");
+                Send(input, "\r", "[ ] AMIRC", "学术调研", "[ ] Matt Pocock", "软件工程",
+                     "[ ] SSRE2", "科学软件设计与评审", "查看变更 · 0 项", "P 预览");
+                Send(input, "p", "请先勾选要操作的项目");
+                Send(input, "\x1b[B\x1b[B\r", "x] SSRE2", "1 项 · 含 1 套技能", "放弃本次选择");
                 AssertAbsent("选分组", "技能分组", "Enter 编辑", "整套");
-                Send(input, "P", "确认应用");
-                Send(input, "p\x1b", "查看变更");
-                Send(input, "\x1b", "退出程序");
+                Send(input, "P", "变更预览 · 安装配置", "确认应用", "Esc 返回修改");
+                Send(input, "p\x1b", "› [x] SSRE2", "查看变更");
+                Send(input, "p", "确认应用");
+                Send(input, "\x1b[A\r", "执行进度", "执行中", "Ctrl+C");
+                Send(input, "\x03", "运行结果 · 已停止", "返回主菜单");
+                Send(input, "\r", "退出程序");
+                Send(input, "\x1b[B\r", "系统 Windows", "返回主菜单");
+                Send(input, "\r", "退出程序");
                 Send(input, "\x1b");
                 break;
             case "notes":

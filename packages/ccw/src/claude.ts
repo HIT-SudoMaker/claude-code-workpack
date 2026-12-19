@@ -41,7 +41,6 @@ async function inspectClaudePrograms(ctx: Context): Promise<Inspection> {
             id: 'claude',
             title: knownTitle('claude'),
             kind: 'claude',
-            location: ctx.settingsFile,
             canInstall: true,
             facts: [{ code: found.problems.length ? 'inspection-incomplete' : 'not-installed' }],
           },
@@ -61,9 +60,6 @@ async function prepareClaudeProgram(ctx: Context, selection: Selection): Promise
   if (found.problems.length && !(action === 'uninstall' && program && program.channel !== 'npm'))
     throw new Error('installation-state-unconfirmed');
   if (action === 'detach') throw new Error('action-unavailable');
-  const programStamp = program ? await ctx.machine.treeStamp(program.binary) : null;
-  if (action === 'install' && program && !program.isMissing && programStamp === null)
-    throw new Error('program-changed');
   const operation = await prepareClaudeInstallation(ctx, action, program);
   if (action !== 'install') return operation;
   const defaultSettings = await prepareDefaultSettings(ctx);
@@ -86,6 +82,7 @@ async function prepareClaudeInstallation(
   const beforeVersion = program?.version ?? null;
   const binary = program?.binary ?? path.join(scope.npmRoot, CLAUDE_PACKAGE, 'cli.js');
   const beforeStamp = await ctx.machine.fingerprint(binary);
+  if (action === 'install' && program && !program.isMissing && beforeStamp === null) throw new Error('program-changed');
   if (action === 'uninstall' && !program) throw new Error('program-not-installed');
   const release = action === 'uninstall' ? null : await stableClaudeVersion(ctx);
   if (action === 'uninstall') await requireClaudeStopped(ctx);

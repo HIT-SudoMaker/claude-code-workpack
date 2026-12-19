@@ -8,6 +8,7 @@ import os from 'node:os';
 import { pipeline } from 'node:stream/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
+import { mapReads } from './concurrent-reads.js';
 import { WINDOWS_CLEANUP_QUERY, WINDOWS_PROCESS_QUERY } from './windows-process-probe.js';
 
 /** 命令退出状态与标准输出 */
@@ -42,6 +43,8 @@ export interface SkillSourceRequest {
 }
 /** 来源成员与按目录索引的候选文件 */
 export interface SkillSourceSnapshot {
+  /** 来源进程实际检出的 Git 提交 */
+  readonly revision?: string;
   readonly members: readonly {
     readonly name: string;
     readonly path: string;
@@ -81,8 +84,8 @@ export interface Machine {
   editJson(file: string, edit: (value: Record<string, unknown>) => void): Promise<void>;
   /** 通过固定入口执行 npm 命令 */
   npm(args: readonly string[], options?: CommandOptions): Promise<CommandResult>;
-  /** 读取入口自身类型 */
-  readEntryKind(file: string): Promise<FileEntry['kind'] | undefined>;
+  /** 读取入口自身类型，精确匹配时核对父目录和原始名称 */
+  readEntryKind(file: string, match?: 'exact-name'): Promise<FileEntry['kind'] | undefined>;
   /** 按名称列出直属条目 */
   entries(directory: string): Promise<readonly FileEntry[]>;
   /** 读取所在文件系统的设备号 */
@@ -191,6 +194,7 @@ export const isGitRevision = (value: string): boolean => /^[a-f0-9]{40}$/.test(v
 
 /** 限制单次读取大小 */
 const FILE_LIMIT_BYTES = 2 * 1024 * 1024;
+const FILE_STAT_CONCURRENCY = 32;
 const OUTPUT_LIMIT_BYTES = 1024 * 1024;
 const TEXT_LIMIT_BYTES = 8 * 1024 * 1024;
 const DOWNLOAD_LIMIT_BYTES = 256 * 1024 * 1024;
@@ -654,14 +658,18 @@ async function unlessCancelled<T>(signal: AbortSignal | undefined, read: () => P
   }
 }
 
-/** 流式计算文件摘要 */
+/** 流式计算普通文件摘要 */
+async function hashFile(file: string, signal?: AbortSignal) {
+  const hash = createHash('sha256');
+  await pipeline(createReadStream(file), hash, { signal });
+  return hash.digest('hex');
+}
+
+/** 核对文件类型并计算摘要 */
 async function fingerprint(file: string, signal?: AbortSignal): Promise<string | null> {
   return unlessCancelled(signal, async () => {
-    const stat = await fileStat(file);
-    if (stat === null) return null;
-    const hash = createHash('sha256');
-    await pipeline(createReadStream(file), hash, { signal });
-    return hash.digest('hex');
+    if ((await fileStat(file)) === null) return null;
+    return hashFile(file, signal);
   });
 }
 
@@ -691,9 +699,17 @@ function classifyFile(stat: BigIntStats): FileEntry['kind'] {
   throw new Error('special-file');
 }
 
+/** 列出非链接目录下的原始名称 */
+async function readChildNames(directory: string) {
+  if ((await fs.lstat(directory)).isSymbolicLink()) throw new Error('linked-parent');
+  return fs.readdir(directory);
+}
+
 /** 查询单个入口 */
-async function readEntryKind(file: string) {
+async function readEntryKind(file: string, match?: 'exact-name') {
   try {
+    if (match === 'exact-name' && !(await readChildNames(path.dirname(file))).includes(path.basename(file)))
+      return undefined;
     return classifyFile(await fs.lstat(file, { bigint: true }));
   } catch (error) {
     if (errorCode(error) === 'ENOENT') return undefined;
@@ -704,12 +720,13 @@ async function readEntryKind(file: string) {
 /** 按名称列出直属条目 */
 async function entries(directory: string): Promise<readonly FileEntry[]> {
   try {
-    if ((await fs.lstat(directory)).isSymbolicLink()) throw new Error('linked-parent');
-    return await Promise.all(
-      (await fs.readdir(directory)).sort().map(async name => {
+    return await mapReads(
+      (await readChildNames(directory)).sort(),
+      async name => {
         const stat = await fs.lstat(path.join(directory, name), { bigint: true });
         return { name, kind: classifyFile(stat), sizeBytes: stat.size };
-      }),
+      },
+      FILE_STAT_CONCURRENCY,
     );
   } catch (error) {
     if (errorCode(error) === 'ENOENT') return [];
@@ -733,12 +750,12 @@ async function treeStamp(file: string, signal?: AbortSignal): Promise<string | n
   return unlessCancelled(signal, async () => {
     try {
       const stat = await fs.lstat(file);
+      if (stat.isFile()) return hashFile(file, signal);
       const hash = createHash('sha256');
       if (stat.isSymbolicLink()) return hash.update(`link:${await fs.readlink(file)}`).digest('hex');
-      if (stat.isFile()) return fingerprint(file, signal);
       if (!stat.isDirectory()) throw new Error('special-file');
-      for (const entry of await entries(file))
-        hash.update(`${entry.name}\0${await treeStamp(path.join(file, entry.name), signal)}\0`);
+      for (const name of (await fs.readdir(file)).sort())
+        hash.update(`${name}\0${await treeStamp(path.join(file, name), signal)}\0`);
       return hash.digest('hex');
     } catch (error) {
       if (errorCode(error) === 'ENOENT') return null;
@@ -936,7 +953,7 @@ async function querySkills(
           payloads.set(entry.name, await readSourceTree(path.join(staged, entry.name), reading, limit));
         }
       }
-      return { members, payloads };
+      return { members, payloads, ...(typeof response.revision === 'string' ? { revision: response.revision } : {}) };
     } finally {
       await fs.rm(root, { recursive: true, force: true, maxRetries: 3 });
     }

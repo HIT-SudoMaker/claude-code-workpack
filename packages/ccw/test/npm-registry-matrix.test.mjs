@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { test } from 'node:test';
-import { createTestEnvironment, fail, ok, npmConfig } from './test-environment.mjs';
+import { assertReadyPlan, createTestEnvironment, fail, ok, npmConfig } from './test-environment.mjs';
 import { compareVersions, resolveNpmView } from '../dist/npm-registry.js';
 import { npmVersion } from '../dist/program-channels.js';
 
@@ -186,7 +186,9 @@ test('安装 CCometixLine：复用镜像与查询期限', async testContext => {
   assert.equal(scopedRegistryOf(installs[0].args, '@cometix'), MIRROR);
   assert.ok(installs[0].args.includes('--fetch-retries=1'));
   assert.ok(installs[0].args.includes('--fetch-timeout=30000'));
-  assert.ok(npmOf(scenario, 'ls').every(call => call.options?.timeoutMs > 0 && call.options.timeoutMs <= 30_000));
+  const checks = npmOf(scenario, 'ls');
+  assert.ok(checks.length > 0);
+  assert.ok(checks.every(call => call.options?.timeoutMs > 0 && call.options.timeoutMs <= 30_000));
 });
 
 test('Claude npm 自动更新：固定 stable 版本', async testContext => {
@@ -221,10 +223,7 @@ test('Claude npm 自动更新：固定 stable 版本', async testContext => {
   const ccw = workspace.ccw(machine, { platform: 'win32' });
 
   const first = await ccw.plan({ task: 'install', selected: [{ id: 'claude' }] });
-  assert.ok(
-    first.items.every(item => item.problem === null),
-    JSON.stringify(first),
-  );
+  assertReadyPlan(first, ['claude']);
   assert.equal((await ccw.apply(first.id)).state, 'done');
   const item = (await ccw.inspect()).items.find(item => item.kind === 'claude');
   world.state.version = '2.1.300';
@@ -252,10 +251,7 @@ test('Claude npm 自动更新：固定 stable 版本', async testContext => {
     false,
   );
   const repeat = await ccw.plan({ task: 'install', selected: [{ id: item.id }] });
-  assert.ok(
-    repeat.items.every(item => item.problem === null),
-    JSON.stringify(repeat),
-  );
+  assertReadyPlan(repeat, ['claude']);
   assert.equal((await ccw.apply(repeat.id)).state, 'done');
   assert.equal(world.state.version, '2.1.321');
 });
@@ -299,25 +295,37 @@ test('npm 读取时限由所在作用域决定：派发前为观察时限，最�
 });
 
 // 验证版本顺序和降级保护
-for (const [left, right, sign] of [
-  ['2.1.1-beta', '2.1.0', 1],
-  ['2.1.1-beta', '2.1.1', -1],
-  ['2.1.1-beta.2', '2.1.1-beta.11', -1],
-  ['2.1.1-1', '2.1.1-beta', -1],
-  ['2.1.1-beta', '2.1.1-beta.1', -1],
-  ['2.1.1-alpha.beta', '2.1.1-beta', -1],
-  ['2.1.1-rc.1', '2.1.1', -1],
-  ['2.1.1+build.5', '2.1.1', 0],
-  ['2.1.1-rc.1+build.5', '2.1.1-rc.1+build.6', 0],
-  ['2.1.1-9007199254740993', '2.1.1-9007199254740992', 1],
-  ['2.9007199254740993.0', '2.9007199254740992.0', 1],
-  ['2.1.1', '2.1.1', 0],
-  ['10.0.0', '9.0.0', 1],
-  ['2.0.1', '2.0.1-beta', 1],
-])
-  test(`比较版本：${left} 对 ${right}`, () => {
-    assert.equal(Math.sign(compareVersions(left, right)), sign);
-  });
+test('版本排序按数字、预发布标识与正式版的优先级比较', () => {
+  const versions = [
+    '2.1.0',
+    '2.1.1-1',
+    '2.1.1-alpha.beta',
+    '2.1.1-beta',
+    '2.1.1-beta.2',
+    '2.1.1-beta.11',
+    '2.1.1-rc.1',
+    '2.1.1',
+    '9.0.0',
+    '10.0.0',
+  ];
+  for (let i = 1; i < versions.length; i++) {
+    assert.ok(compareVersions(versions[i - 1], versions[i]) < 0, versions[i]);
+    assert.ok(compareVersions(versions[i], versions[i - 1]) > 0, versions[i]);
+  }
+  for (const [left, right] of [
+    ['2.1.1-9007199254740993', '2.1.1-9007199254740992'],
+    ['2.9007199254740993.0', '2.9007199254740992.0'],
+  ])
+    assert.ok(compareVersions(left, right) > 0, left);
+});
+
+test('版本比较忽略构建元数据', () => {
+  for (const version of ['2.1.1', '2.1.1-rc.1']) {
+    assert.equal(compareVersions(version, version), 0);
+    assert.equal(compareVersions(version + '+build.5', version), 0);
+    assert.equal(compareVersions(version + '+build.5', version + '+build.6'), 0);
+  }
+});
 
 test('比较版本：不是版本号时拒绝，不返回 NaN', () => {
   for (const value of ['latest', '2.2', '2.1.1 beta', '02.1.1', '2.1.1-beta..x', '2.1.1-01', '2.1.1+build_', ''])

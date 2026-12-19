@@ -58,7 +58,7 @@ export async function npmVersion(ctx: Context, name: string, root?: string): Pro
     isObject(npmResult) &&
     isObject(npmResult.error) &&
     npmResult.error.code === 'ENOENT' &&
-    (await ctx.machine.treeStamp(await npmGlobalRoot(ctx, root))) === null
+    (await ctx.machine.readEntryKind(await npmGlobalRoot(ctx, root))) === undefined
   )
     return null;
   if (result.code !== 0 && result.code !== 1) throw new Error('npm-inspection-failed');

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 
 import { createMachine } from '../dist/machine.js';
+import { resolveConfigPaths } from '../dist/model.js';
 import { createTemporaryDirectory } from './test-environment.mjs';
 
 // 验证命令和环境读取
@@ -41,14 +42,15 @@ test('执行 PowerShell：保留参数字面值', { skip: process.platform !== '
   assert.deepEqual(JSON.parse(result.stdout), args);
 });
 
-for (const name of ['PATH', 'Path', 'path'])
-  test(`定位程序：读取 ${name}`, async testContext => {
-    const root = await createTemporaryDirectory(testContext);
-    const binary = path.join(root, process.platform === 'win32' ? 'officecli.exe' : 'officecli');
-    await fs.writeFile(binary, 'fixture');
+test('定位程序时按系统规则匹配 PATH 大小写', async testContext => {
+  const root = await createTemporaryDirectory(testContext);
+  const binary = path.join(root, process.platform === 'win32' ? 'officecli.exe' : 'officecli');
+  await fs.writeFile(binary, 'fixture');
+  for (const name of ['PATH', 'Path', 'path']) {
     const result = await createMachine({ [name]: root }, root).locate('officecli');
-    assert.deepEqual(result, process.platform === 'win32' || name === 'PATH' ? [binary] : []);
-  });
+    assert.deepEqual(result, process.platform === 'win32' || name === 'PATH' ? [binary] : [], name);
+  }
+});
 
 // 验证环境和配置更新
 test('合并命令环境：遵守系统键规则', async () => {
@@ -75,47 +77,25 @@ test('移除命令环境：覆盖已有键', async () => {
   assert.equal(result.stdout, process.platform === 'win32' ? 'absent' : 'base');
 });
 
-for (const value of ['', '   ', '  custom-config  '])
-  test(`解析配置根：${value.trim() ? '自定义目录' : value ? '空白值' : '空值'}`, async testContext => {
-    const root = await createTemporaryDirectory(testContext);
-    const entry = new URL('../dist/main.js', import.meta.url).href;
-    const core = new URL('../dist/ccw.js', import.meta.url).href;
-    const terminal = new URL('../dist/terminal.js', import.meta.url).href;
-    const view = new URL('../dist/terminal-view.js', import.meta.url).href;
-    const render = new URL('../dist/render.js', import.meta.url).href;
-    const instance = new URL('../dist/instance.js', import.meta.url).href;
-    const replacements = {
-      // 验证配置根解析
-      [instance]: 'export const acquireInstance=async()=>({release:async()=>{}});',
-      [core]:
-        'export const createCcw = options => ({ inspect: async () => { console.log(JSON.stringify({home:options.home,claudeRoot:options.claudeRoot,claudeState:options.claudeState}));return {items:[],problems:[]}; } });',
-      [terminal]: 'export const runTerminal=()=>{};',
-      [view]: 'export const createTerminal=()=>{};',
-      [render]:
-        'export const BRAND={}; export const HELP_TEXT=""; export const describeInspection=()=>""; export const startupFailure=String;',
-    };
-    const script = `
-    import { registerHooks } from 'node:module';
-    const replacements=${JSON.stringify(replacements)};
-    registerHooks({ load(url, context, nextLoad) { return replacements[url] ? {format:'module',shortCircuit:true,source:replacements[url]} : nextLoad(url,context); } });
-    process.argv[2]='--inspect';
-    await import(${JSON.stringify(entry)});
-  `;
-    const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
-      env: { ...process.env, HOME: root, USERPROFILE: root, CLAUDE_CONFIG_DIR: value },
-      cwd: root,
-      encoding: 'utf8',
-      timeout: 5000,
-      windowsHide: true,
-    });
-    assert.equal(child.status, 0, child.stderr);
-    const options = JSON.parse(child.stdout.trim());
-    assert.equal(options.claudeRoot, value.trim() ? path.join(root, 'custom-config') : path.join(root, '.claude'));
-    assert.equal(
-      options.claudeState,
-      value.trim() ? path.join(root, 'custom-config/.claude.json') : path.join(root, '.claude.json'),
-    );
+test('空配置路径使用主目录，自定义路径去除空白并独立定位状态文件', () => {
+  const home = path.resolve('fixture-home');
+  const defaults = {
+    claudeRoot: path.join(home, '.claude'),
+    claudeState: path.join(home, '.claude.json'),
+    cclineRoot: path.join(home, '.claude/ccline'),
+  };
+  for (const value of [undefined, '', '   '])
+    assert.deepEqual(resolveConfigPaths(home, { CLAUDE_CONFIG_DIR: value }), defaults, JSON.stringify(value));
+  assert.deepEqual(resolveConfigPaths(home, { CLAUDE_CONFIG_DIR: '  custom-config  ', CCLINE_HOME: ' bar ' }), {
+    claudeRoot: path.resolve('custom-config'),
+    claudeState: path.resolve('custom-config/.claude.json'),
+    cclineRoot: path.resolve('bar'),
   });
+  assert.equal(
+    resolveConfigPaths(home, { CLAUDE_CONFIG_DIR: defaults.claudeRoot }).claudeState,
+    path.join(defaults.claudeRoot, '.claude.json'),
+  );
+});
 
 for (const shell of ['zsh', 'fish'])
   test(`保存 PATH：遵守 ${shell} 配置根`, async testContext => {

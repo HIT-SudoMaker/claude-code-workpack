@@ -60,62 +60,26 @@ test('获取技能：固定提交并清理目录', async () => {
     [['example/SKILL.md', 'fixture skill']],
   );
   assert.ok(calls.some(args => args.includes('fetch') && args.includes(repository) && args.includes(revision)));
-  assert.equal(
-    await fs.stat(temporary).then(
-      () => true,
-      () => false,
-    ),
-    false,
-  );
+  await assert.rejects(fs.lstat(temporary), { code: 'ENOENT' });
 });
 
-// 验证下载上限与超时
-test('下载文本：拒绝不安全重定向', async testContext => {
-  const original = globalThis.fetch;
-  let cancelled = false;
-  testContext.after(() => {
-    globalThis.fetch = original;
+// 核对拒绝响应时的流回收
+for (const [label, url, headers, message] of [
+  ['不安全重定向', 'http://example.invalid/unsafe', {}, 'invalid-source-url'],
+  ['超大正文', undefined, { 'content-length': String(9 * 1024 * 1024) }, 'source-too-large'],
+]) {
+  test('拒绝' + label + '并释放响应体', async testContext => {
+    const cancel = testContext.mock.fn();
+    testContext.mock.method(globalThis, 'fetch', async () => response(new ReadableStream({ cancel }), url, headers));
+    await assert.rejects(createMachine().fetchText('https://example.invalid/asset'), { message });
+    assert.equal(cancel.mock.callCount(), 1);
   });
-  globalThis.fetch = async () =>
-    response(
-      new ReadableStream({
-        cancel() {
-          cancelled = true;
-        },
-      }),
-      'http://example.invalid/unsafe',
-    );
-  await assert.rejects(createMachine().fetchText('https://example.invalid/asset'), /invalid-source-url/);
-  assert.equal(cancelled, true);
-});
+}
 
-test('下载文本：拒绝超大正文', async testContext => {
-  const original = globalThis.fetch;
-  let cancelled = false;
-  testContext.after(() => {
-    globalThis.fetch = original;
-  });
-  globalThis.fetch = async () =>
-    response(
-      new ReadableStream({
-        cancel() {
-          cancelled = true;
-        },
-      }),
-      undefined,
-      { 'content-length': `${9 * 1024 * 1024}` },
-    );
-  await assert.rejects(createMachine().fetchText('https://example.invalid/asset'), /source-too-large/);
-  assert.equal(cancelled, true);
-});
-
-for (const method of ['fetchText', 'fetchBytes'])
+for (const method of ['fetchText', 'fetchBytes']) {
+  const url = 'https://example.invalid/asset';
   test(`${method}：限制正文读取时长`, async testContext => {
-    const original = globalThis.fetch;
-    testContext.after(() => {
-      globalThis.fetch = original;
-    });
-    globalThis.fetch = async () =>
+    testContext.mock.method(globalThis, 'fetch', async () =>
       response(
         new ReadableStream({
           async start(controller) {
@@ -124,70 +88,45 @@ for (const method of ['fetchText', 'fetchBytes'])
             controller.close();
           },
         }),
-      );
-    await assert.rejects(
-      createMachine()[method]('https://example.invalid/asset', { timeoutMs: 5 }),
-      /^Error: source-timeout$/,
+      ),
     );
+    await assert.rejects(createMachine()[method](url, { timeoutMs: 5 }), { message: 'source-timeout' });
   });
 
-// 验证取消和临时资源回收
-for (const method of ['fetchText', 'fetchBytes'])
   test(`${method}：跳过已取消请求`, async testContext => {
-    const original = globalThis.fetch;
-    let calls = 0;
-    testContext.after(() => {
-      globalThis.fetch = original;
-    });
-    globalThis.fetch = async () => {
-      calls++;
-      return response();
-    };
-    const controller = new AbortController();
-    controller.abort();
-    await assert.rejects(
-      createMachine()[method]('https://example.invalid/asset', { signal: controller.signal }),
-      /^Error: cancelled$/,
-    );
-    assert.equal(calls, 0);
+    const fetch = testContext.mock.method(globalThis, 'fetch', async () => response());
+    await assert.rejects(createMachine()[method](url, { signal: AbortSignal.abort() }), { message: 'cancelled' });
+    assert.equal(fetch.mock.callCount(), 0);
   });
 
-for (const method of ['fetchText', 'fetchBytes'])
   test(`${method}：丢弃取消后响应`, async testContext => {
-    const original = globalThis.fetch;
     const entered = Promise.withResolvers();
     const release = Promise.withResolvers();
-    let discarded = false;
-    testContext.after(() => {
-      globalThis.fetch = original;
-    });
-    globalThis.fetch = async () => {
-      entered.resolve();
+    const cancel = testContext.mock.fn();
+    testContext.mock.method(globalThis, 'fetch', async (_url, { signal }) => {
+      entered.resolve(signal);
       await release.promise;
-      return response(
-        new ReadableStream({
-          cancel() {
-            discarded = true;
-          },
-        }),
-      );
-    };
+      return response(new ReadableStream({ cancel }));
+    });
     const controller = new AbortController();
-    const reading = createMachine()[method]('https://example.invalid/asset', { signal: controller.signal });
-    await entered.promise;
+    const reading = createMachine()[method](url, { signal: controller.signal });
+    const signal = await entered.promise;
     controller.abort();
+    const wasAborted = signal?.aborted;
     release.resolve();
-    await assert.rejects(reading, /^Error: cancelled$/);
-    assert.equal(discarded, true);
+    await assert.rejects(reading, { message: 'cancelled' });
+    assert.equal(wasAborted, true);
+    assert.equal(cancel.mock.callCount(), 1);
   });
+}
 
-test('取消技能获取：跳过 Git', async () => {
-  const controller = new AbortController();
-  controller.abort();
-  await assert.rejects(
-    createMachine(sourceEnvironment).source(repository, revision, 'skills', { signal: controller.signal }),
-    /^Error: cancelled$/,
-  );
+test('取消技能获取：跳过 Git', async testContext => {
+  const machine = createMachine(sourceEnvironment);
+  const execute = testContext.mock.method(machine, 'execute', assert.fail);
+  await assert.rejects(machine.source(repository, revision, 'skills', { signal: AbortSignal.abort() }), {
+    message: 'cancelled',
+  });
+  assert.equal(execute.mock.callCount(), 0);
 });
 
 for (const stop of ['cancel', 'timeout'])
@@ -233,13 +172,7 @@ for (const stop of ['cancel', 'timeout'])
     assert.ok(calls.length >= 3);
     assert.ok(calls.every(call => call.options.signal === calls[0].options.signal));
     assert.ok(calls.every(call => call.options.env.GIT_TERMINAL_PROMPT === '0'));
-    assert.equal(
-      await fs.stat(temporary).then(
-        () => true,
-        () => false,
-      ),
-      false,
-    );
+    await assert.rejects(fs.lstat(temporary), { code: 'ENOENT' });
   });
 
 test('取消 Git 下载：终止 HTTP 子进程', { timeout: 8_000 }, async testContext => {
@@ -290,13 +223,7 @@ test('取消 Git 下载：终止 HTTP 子进程', { timeout: 8_000 }, async test
     controller.abort();
     const result = await within(outcome, 2_000, 'git-subprocess-remains');
     assert.equal(result, 'cancelled');
-    assert.equal(
-      await fs.stat(temporary).then(
-        () => true,
-        () => false,
-      ),
-      false,
-    );
+    await assert.rejects(fs.lstat(temporary), { code: 'ENOENT' });
   } finally {
     server.closeAllConnections();
     await outcome;

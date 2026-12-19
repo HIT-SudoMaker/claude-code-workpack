@@ -67,14 +67,12 @@ export function createOfficecli(ctx: Context): Domain {
       if (selection.action === 'uninstall') {
         const operation = await prepareOfficeRemoval(ctx, program);
         const detach = isOwned && before !== null ? await disableSkillEntry(ctx, directory, before, record) : work([]);
-        const kept = confirmation([], () =>
-          Promise.resolve(
-            before !== null && !isOwned
-              ? [{ state: 'kept', code: 'unmatched-integration-kept', detail: directory }]
-              : [],
-          ),
+        const preserved =
+          before !== null && !isOwned ? [{ code: 'unmatched-integration-kept', detail: directory }] : [];
+        const kept = confirmation(preserved, () =>
+          Promise.resolve(preserved.map(change => ({ ...change, state: 'kept' as const }))),
         );
-        return { ...work([sequence([detach, operation]), kept]), skillDirectories: isOwned ? [directory] : [] };
+        return { ...work([sequence([detach, operation]), kept]), entryPaths: isOwned ? [directory] : [] };
       }
       const operation = await prepareOfficeNative(ctx, program);
       const revision = await officeRevision(ctx, operation.targetVersion);
@@ -100,7 +98,7 @@ export function createOfficecli(ctx: Context): Domain {
       return {
         ...sequence([operation, skill]),
         action: operation.action ?? 'install',
-        skillDirectories: skill.skillDirectories ?? [directory],
+        entryPaths: skill.entryPaths ?? [directory],
       };
     },
   };
@@ -285,7 +283,8 @@ function officeAsset(ctx: Context) {
 async function officePrograms(ctx: Context): Promise<{ items: Item[]; values: Map<string, OfficeProgram> }> {
   const values = new Map<string, OfficeProgram>();
   const native = officeBinary(ctx);
-  if ((await ctx.machine.treeStamp(native)) !== null) values.set('officecli', { channel: 'native', binary: native });
+  if ((await ctx.machine.readEntryKind(native)) !== undefined)
+    values.set('officecli', { channel: 'native', binary: native });
   for (const binary of await ctx.machine.locate('officecli')) {
     const canonical = await ctx.machine.realpath(binary);
     if (
